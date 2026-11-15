@@ -206,8 +206,8 @@ an index always reads back through the pipeline that built it.
 | Chinese | `sag2-zh-v1` | jieba 0.42.1 words (the reference pipeline) | 0.75 | +0.00 | measured |
 | English | `sag2-zh-v1` | ASCII words (the reference pipeline) | 1.00 | +0.00 | measured |
 
-The numbers are measured by `crates/sag2-core/tests/multilingual.rs` on the
-self-authored fixture in `crates/sag2-core/tests/data/multilingual.jsonl`
+The numbers are measured by `crates/sag2-index/tests/multilingual.rs` on the
+self-authored fixture in `crates/sag2-index/tests/data/multilingual.jsonl`
 (thirty packs, ten documents and at least ten labelled queries each).
 `word rate` is
 the share of the pack's content words that survive as one whole token: a
@@ -426,6 +426,13 @@ it look as though a morphological one had been used.
 | `sag2-index` | index access and construction: `metadata.signature`, the §3.4 open decision table, the Python schema/statistics/provenance build, cached statistics and `retrieve` with the reference pruning, LRU and epoch semantics |
 | `sag2` | library facade: `rank_dpp` (§9 R5 compensated sums), the judge payload builder, `search_sag2` (§1.3, §8) and the optional async wrappers |
 | `sag2-cli` | `verify --gate A\|B\|C\|D` (replay of the golden retrieve/search cases and the tokenizer/chunk/index gates), `build` (corpus to index) and `search` (query one index) |
+| `sag2-unicode-tool` | unpublished generator: rewrites `crates/sag2-core/data/unicode/*.bin` from the exporter's `golden/unicode_*.bin.gz`. `sag2-core` ships that output, so a `cargo package`d crate builds without `golden/` |
+
+`sag2-json`, `sag2-rank-sys`, `sag2-core`, `sag2-index`, `sag2` and `sag2-cli`
+are publishable: their edges go through `[workspace.dependencies]` (path plus
+`version`), the shared metadata lives in `[workspace.package]`, and each crate
+carries its own `README.md`.  `sag2-linktest` and `sag2-unicode-tool` are
+`publish = false`.
 
 ```sh
 cargo build --workspace
