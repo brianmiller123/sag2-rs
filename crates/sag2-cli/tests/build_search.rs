@@ -299,6 +299,15 @@ fn an_ambient_dictionary_directory_is_ignored_by_a_dictionary_free_profile() {
 #[test]
 fn a_python_built_index_reads_back_through_the_recorded_profile() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/indexes/C0.sqlite");
+    // The published crate ships no `golden/`; `cargo publish` only builds, so
+    // a downloaded crate's `cargo test` is the first run that meets this path.
+    if !fixture.is_file() {
+        eprintln!(
+            "skipping: golden/indexes/C0.sqlite is not present at {} (it is not part of the crate)",
+            fixture.display()
+        );
+        return;
+    }
     let found = run(&[
         "search",
         "--index",

@@ -10,3 +10,7 @@ cargo install sag2-cli && sag2-cli search --index corpus.sqlite --query "anchor 
 ```
 
 Part of <https://github.com/brianmiller123/sag2-rs>. MIT licensed.
+
+`verify` replays the repository's `golden/` fixtures and, by default, the
+reference checkout at `../SAG-Benchmark/sag2/scripts`; both need a checkout of
+that repository, not the published crate. `build` and `search` are self-contained.

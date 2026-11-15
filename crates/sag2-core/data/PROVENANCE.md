@@ -150,9 +150,12 @@ third-party licence or attribution attached to it.
 
 | field | value |
 | --- | --- |
-| languages | `ru ar hi el vi th pl ja ko de fr zh en` (one JSON line each) |
-| per language | 10 documents (2-4 sentences), 10 labelled queries, 12 content words |
-| states | `measured` (th de fr zh en: pinned word-rate target and baseline), `deferred` (ru ar hi el vi pl: plan §5 batch 2 has the segmenter/stemmer, so only the rate is printed), `dictionary required` (ja ko: asserted to return `AnalysisError::DictionaryMissing`, never a character stream) |
+| packs | 30 (one JSON line each, one language per pack) |
+| languages | `ru ar hi el vi th pl ja ko de fr zh it es ro nl sv da nb pt cs sr et hu fi tr mt bg uk en` |
+| per pack | 10 documents (2-4 sentences), 10-11 labelled queries, 12 content words |
+| states | `measured` 25 (hi th pl ko de fr zh it es ro nl sv da nb pt cs sr et hu fi tr mt bg uk en: pinned word-rate target and `Sag2ZhV1` baseline), `deferred` 4 (ru ar el vi: plan §5 batch 2 owns the Snowball/Arabic/Vietnamese stemmer, so only the rate is printed), `dictionary required` 1 (ja: asserted to return `AnalysisError::DictionaryMissing`, never a character stream) |
+| decoys | `chars` or `words` per pack (which stream the derived decoys reorder) |
+| fold pairs | 8 declared spellings that must collapse onto one term (e.g. `ѝ`/`и`, `İstanbul`/`istanbul`, the Ukrainian apostrophes) |
 | used for | word-rate targets, the pinned `Sag2ZhV1` baseline, and the Lexical-vs-Phrase3 R@10 comparison |
 
 The R@10 evaluation adds decoy documents derived deterministically from the

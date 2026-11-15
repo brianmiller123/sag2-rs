@@ -10,3 +10,7 @@ let result = sag2::search(&index, judge, "query", &options)?;
 ```
 
 Part of <https://github.com/brianmiller123/sag2-rs>. MIT licensed.
+
+The `bm25_only` and `oracle_search` examples open
+`golden/indexes/C0.sqlite`, so they need a checkout of that repository (which
+ships the golden tree); the published crate does not.

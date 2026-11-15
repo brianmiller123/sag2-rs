@@ -1,18 +1,19 @@
 //! The vendored Unicode tables are pinned by digest.
 //!
 //! `data/unicode/*.bin` is generated data (`sag2-unicode-tool`), not hand-edited
-//! source: `data/PROVENANCE.md` records where each file comes from and
-//! `src/unicode.rs` embeds it at compile time.  Editing one of those files
-//! would change every token the crate emits without touching a line of Rust,
-//! so the digests are asserted here instead of trusted.
+//! source: `data/PROVENANCE.md` records where each file comes from, this file
+//! pins its digest, and `src/unicode.rs` embeds it at compile time.  The three
+//! must agree in both directions — a file nothing embeds is dead weight in the
+//! package, a missing pin lets an edit through, and a stale provenance table
+//! describes a crate that no longer exists.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sha2::Digest;
 
-/// `(file, sha256)` for every table `src/unicode.rs` embeds, as recorded in
-/// `data/PROVENANCE.md`.
+/// `(file, sha256)` for every table `src/unicode.rs` embeds.
 const TABLES: [(&str, &str); 12] = [
     (
         "lower.bin",
@@ -64,26 +65,129 @@ const TABLES: [(&str, &str); 12] = [
     ),
 ];
 
+fn table_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("data/unicode")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The `(file, sha256)` rows of `data/PROVENANCE.md`'s `unicode/*.bin` table.
+fn provenance_pins() -> BTreeMap<String, String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/PROVENANCE.md");
+    let text = fs::read_to_string(&path).expect("data/PROVENANCE.md is committed");
+    let mut pins = BTreeMap::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        if line.starts_with("# ") {
+            in_section = line.contains("unicode/*.bin");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        // `| `file.bin` | 24,365 | `sha256` |`
+        let Some(row) = line.strip_prefix("| `") else {
+            continue;
+        };
+        let cells: Vec<&str> = row.split('|').collect();
+        if cells.len() < 3 {
+            continue;
+        }
+        let file = cells[0].trim().trim_end_matches('`');
+        let digest = cells[2].trim().trim_matches('`');
+        if digest.len() == 64
+            && digest
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            pins.insert(file.to_owned(), digest.to_owned());
+        }
+    }
+    pins
+}
+
 #[test]
 fn the_vendored_unicode_tables_match_their_pinned_digests() {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/unicode");
+    let directory = table_dir();
     let mut failures = Vec::new();
     for (file, expected) in TABLES {
         let path = directory.join(file);
         let bytes = fs::read(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-        let hex: String = sha2::Sha256::digest(&bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if hex != expected {
-            failures.push(format!("{}: {hex}, pinned {expected}", path.display()));
+        let found = sha256_hex(&bytes);
+        if found != expected {
+            failures.push(format!("{file}: {found}, pinned {expected}"));
         }
     }
     assert!(
         failures.is_empty(),
-        "vendored Unicode tables changed (regenerate with `cargo run -p \
-         sag2-unicode-tool` and update data/PROVENANCE.md):\n{}",
+        "the vendored tables changed (regenerate with `cargo run -p sag2-unicode-tool`, \
+         then update TABLES here and data/PROVENANCE.md):\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn data_unicode_holds_exactly_the_pinned_tables() {
+    let directory = table_dir();
+    let mut shipped: Vec<String> = fs::read_dir(&directory)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", directory.display()))
+        .map(|entry| {
+            entry
+                .expect("directory entry")
+                .file_name()
+                .into_string()
+                .expect("table names are UTF-8")
+        })
+        .collect();
+    shipped.sort();
+    let mut pinned: Vec<&str> = TABLES.iter().map(|(file, _)| *file).collect();
+    pinned.sort();
+    let extras: Vec<&String> = shipped
+        .iter()
+        .filter(|name| !pinned.contains(&name.as_str()))
+        .collect();
+    let missing: Vec<&&str> = pinned
+        .iter()
+        .filter(|file| !shipped.iter().any(|name| name == *file))
+        .collect();
+    assert!(
+        extras.is_empty() && missing.is_empty(),
+        "data/unicode/ and the pin list disagree: extras {extras:?}, missing {missing:?}. \
+         Delete a stray table (nothing `include_bytes!`s it, so it is only package \
+         weight) or add the new one to TABLES here and to data/PROVENANCE.md."
+    );
+}
+
+#[test]
+fn the_pinned_digests_agree_with_provenance_md() {
+    let documented = provenance_pins();
+    let mut failures = Vec::new();
+    for (file, digest) in TABLES {
+        match documented.get(file) {
+            Some(pinned) if pinned == digest => {}
+            Some(pinned) => failures.push(format!(
+                "{file}: tests/unicode_tables.rs says {digest}, data/PROVENANCE.md says {pinned}"
+            )),
+            None => failures.push(format!("{file}: no row in the data/PROVENANCE.md table")),
+        }
+    }
+    for file in documented.keys() {
+        if !TABLES.iter().any(|(pinned, _)| *pinned == file.as_str()) {
+            failures.push(format!(
+                "{file}: documented in data/PROVENANCE.md but not pinned in tests/unicode_tables.rs"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "tests/unicode_tables.rs and data/PROVENANCE.md disagree — fix whichever side is \
+         stale (regenerate first if the table bytes changed):\n{}",
         failures.join("\n")
     );
 }

@@ -422,6 +422,7 @@ it look as though a morphological one had been used.
 |---|---|
 | `sag2-json` | Python-compatible compact JSON: insertion-ordered values, `py_repr(f64)` identical to CPython 3.12 `repr(float)` |
 | `sag2-rank-sys` | vendored `sag_rank.c` (FTS5 `sag_stats`/`sag_bm25`) built with `-DSQLITE_CORE -DSAG_STATIC` into a static archive, plus a safe `register` wrapper |
+| `sag2-core` | text core: the §4 tokenizer (`NFKC` → `lower` → jieba 0.42.1), the D3 chunker, the UCA 9.0.0 collator and the `multilingual-v1-*` profiles, with the certified dictionaries and compact Unicode tables vendored in `data/` |
 | `sag2-linktest` | independent downstream package proving the static archive links against `rusqlite`'s bundled SQLite 3.50.2 |
 | `sag2-index` | index access and construction: `metadata.signature`, the §3.4 open decision table, the Python schema/statistics/provenance build, cached statistics and `retrieve` with the reference pruning, LRU and epoch semantics |
 | `sag2` | library facade: `rank_dpp` (§9 R5 compensated sums), the judge payload builder, `search_sag2` (§1.3, §8) and the optional async wrappers |
@@ -431,8 +432,14 @@ it look as though a morphological one had been used.
 `sag2-json`, `sag2-rank-sys`, `sag2-core`, `sag2-index`, `sag2` and `sag2-cli`
 are publishable: their edges go through `[workspace.dependencies]` (path plus
 `version`), the shared metadata lives in `[workspace.package]`, and each crate
-carries its own `README.md`.  `sag2-linktest` and `sag2-unicode-tool` are
-`publish = false`.
+carries its own `README.md` and `LICENSE`.  `sag2-linktest` and
+`sag2-unicode-tool` are `publish = false`.
+
+Two surfaces need the repository checkout and are not part of the published
+crates: the `sag2` examples (`golden/indexes/C0.sqlite`) and `sag2-cli verify`
+(the `golden/` fixtures plus the `../SAG-Benchmark/sag2/scripts` reference).
+The packaged tests that read `golden/` print a skip reason instead of failing
+when the tree is absent.
 
 ```sh
 cargo build --workspace
