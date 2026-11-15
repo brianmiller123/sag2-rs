@@ -8,5 +8,5 @@ license.workspace = true
 publish = false
 
 [dependencies]
-sag2-rank-sys = { path = "../sag2-rank-sys" }
+sag2-rank-sys = { workspace = true }
 rusqlite = { version = "0.37", features = ["bundled"] }

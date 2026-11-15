@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "sag2-cli"
@@ -15,10 +19,10 @@ path = "src/main.rs"
 lindera = ["sag2-index/lindera"]
 
 [dependencies]
-sag2 = { path = "../sag2" }
-sag2-core = { path = "../sag2-core" }
-sag2-index = { path = "../sag2-index" }
-sag2-json = { path = "../sag2-json" }
+sag2 = { workspace = true }
+sag2-core = { workspace = true }
+sag2-index = { workspace = true }
+sag2-json = { workspace = true }
 flate2 = "1.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"

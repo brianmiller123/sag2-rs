@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
 
 [features]
 default = ["tiktoken"]
@@ -17,9 +21,9 @@ async = ["dep:tokio", "dep:futures-core"]
 lindera = ["sag2-index/lindera"]
 
 [dependencies]
-sag2-core = { path = "../sag2-core" }
-sag2-index = { path = "../sag2-index" }
-sag2-json = { path = "../sag2-json" }
+sag2-core = { workspace = true }
+sag2-index = { workspace = true }
+sag2-json = { workspace = true }
 serde_json = "1"
 # `o200k_base` is embedded in the crate (`include_str!`), so the token budget
 # needs no network or data file (design §2.4 `tiktoken`).

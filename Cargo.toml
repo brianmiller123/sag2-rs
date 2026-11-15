@@ -17,7 +17,8 @@ edition = "2021"
 rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/brianmiller123/sag2-rs"
-readme = "README.md"
+# `readme` is declared literally in each crate: an inherited value is resolved
+# against the workspace root, so cargo would package the monorepo README.
 keywords = ["search", "full-text-search", "bm25", "tokenizer", "unicode"]
 categories = ["text-processing", "database"]
 
