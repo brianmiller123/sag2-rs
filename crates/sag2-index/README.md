@@ -7,7 +7,7 @@ in the workspace that depends on `rusqlite`, so the `sqlite3` link constraint
 lives in one place.
 
 ```rust
-let index = sag2_index::CorpusIndex::open("corpus.sqlite", &options)?;
+let (index, outcome) = sag2_index::CorpusIndex::open(path, &corpus, &fingerprint, options)?;
 ```
 
 Part of <https://github.com/brianmiller123/sag2-rs>. MIT licensed.
