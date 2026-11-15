@@ -332,14 +332,18 @@ Use it through the library (`SearchOptions::query_mode`,
 
 ## SQLite integration modes
 
-`sag2-index` is the only crate that depends on `rusqlite`; the facade never
-exposes a `rusqlite` type. There are three integration modes:
+Three crates need SQLite — `sag2-index`, `sag2-cli` and `sag2-linktest` all
+depend on `rusqlite`, and cargo resolves one `libsqlite3-sys` for the whole
+graph — while the `sag2` facade never exposes a `rusqlite` type. There are
+three integration modes:
 
 1. **No SQLite at all** — depend on `sag2-core` for the tokenizer, chunker and
    UCA collation, as a host with its own storage does (`chunking.py:1`).
-2. **Bundled SQLite (default)** — `sag2`/`sag2-index` link `rusqlite`'s bundled
-   amalgamation, SQLite 3.50.2. This is the only configuration the gates
-   certify, and there is deliberately no "use the system SQLite" feature.
+2. **Bundled SQLite (default)** — `sag2-index` compiles `rusqlite`'s bundled
+   amalgamation, SQLite 3.50.2, and `sag2`, `sag2-cli` and `sag2-linktest` link
+   that same one (`sag2-linktest` exists to prove the static archive links).
+   This is the only configuration the gates certify, and there is deliberately
+   no "use the system SQLite" feature.
 3. **A host that already links SQLite** — for example via `sqlx` or `diesel`.
    `libsqlite3-sys` declares `links = "sqlite3"`, so cargo refuses any dependency
    graph with two versions of it (`multiple packages link to native library

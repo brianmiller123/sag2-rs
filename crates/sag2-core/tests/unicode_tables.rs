@@ -100,26 +100,36 @@ fn provenance_pins() -> Pins {
     let text = fs::read_to_string(&path).expect("data/PROVENANCE.md is committed");
     let mut pins = Pins::default();
     let mut in_section = false;
+    let mut in_table = false;
     for line in text.lines() {
         // Any heading — `#` or `##` — ends the section the digest table lives in.
         if line.starts_with('#') {
             in_section = line.contains("unicode/*.bin");
+            in_table = false;
             continue;
         }
-        if !in_section || !line.starts_with("| `") {
+        if !in_section {
             continue;
         }
-        // `| `file.bin` | 24,365 | `sha256` |` splits into four cells.
-        let cells: Vec<&str> = line.split('|').collect();
-        let file = cells
-            .get(1)
-            .map(|cell| cell.trim().trim_matches('`'))
-            .unwrap_or_default();
-        let digest = cells
-            .get(3)
-            .map(|cell| cell.trim().trim_matches('`'))
-            .unwrap_or_default();
-        if cells.len() != 5 || file.is_empty() || !is_sha256(digest) {
+        if !in_table {
+            // Anchor on the table's own header, so the `| field | value |` table
+            // above it stays out and a row written without backticks is still
+            // recognised as a row.
+            in_table = table_cells(line) == ["file", "bytes", "sha256"];
+            continue;
+        }
+        if !line.trim_start().starts_with('|') {
+            // The table ended at the first non-row line.
+            in_table = false;
+            continue;
+        }
+        let cells = table_cells(line);
+        if is_separator(&cells) {
+            continue;
+        }
+        let file = cells.first().map(String::as_str).unwrap_or_default();
+        let digest = cells.get(2).map(String::as_str).unwrap_or_default();
+        if cells.len() != 3 || file.is_empty() || !is_sha256(digest) {
             pins.unparsed.push(line.to_owned());
             continue;
         }
@@ -132,6 +142,25 @@ fn provenance_pins() -> Pins {
         }
     }
     pins
+}
+
+/// One Markdown row's cells, without the outer pipes and with the backticks
+/// trimmed, so the same shape check covers a code-formatted and a bare cell.
+fn table_cells(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().trim_matches('`').trim().to_owned())
+        .collect()
+}
+
+/// `| --- | --- | --- |`, which every Markdown table puts under its header.
+fn is_separator(cells: &[String]) -> bool {
+    !cells.is_empty()
+        && cells
+            .iter()
+            .all(|cell| !cell.is_empty() && cell.chars().all(|c| c == '-' || c == ':'))
 }
 
 /// The `table!("<file>")` arguments `src/unicode.rs` embeds.

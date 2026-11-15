@@ -24,6 +24,8 @@ use sag2_index::{
 /// `Some` when it exists; `None` only under the explicit unpacked-crate opt-in.
 /// Anything else panics, naming the file: a missing golden in a checkout is a
 /// repository defect, and "renamed the directory" must not turn into "ok".
+/// The opt-in is exactly `SAG2_SKIP_GOLDEN=1` — `=0`, `=true` or an empty value
+/// still fail, matching what the README documents.
 fn fixture(relative: &str) -> Option<PathBuf> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../golden")
@@ -35,8 +37,8 @@ fn fixture(relative: &str) -> Option<PathBuf> {
         "{} is missing: it belongs to the repository checkout, not to this crate",
         path.display()
     );
-    if std::env::var_os("SAG2_SKIP_GOLDEN").is_some() {
-        eprintln!("skipping: {reason} (SAG2_SKIP_GOLDEN is set)");
+    if std::env::var("SAG2_SKIP_GOLDEN").as_deref() == Ok("1") {
+        eprintln!("skipping: {reason} (SAG2_SKIP_GOLDEN=1)");
         return None;
     }
     panic!("{reason}; testing an unpacked crate requires SAG2_SKIP_GOLDEN=1");

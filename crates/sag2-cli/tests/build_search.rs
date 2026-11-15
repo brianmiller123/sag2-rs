@@ -297,7 +297,8 @@ fn an_ambient_dictionary_directory_is_ignored_by_a_dictionary_free_profile() {
 ///
 /// The goldens are part of the repository, not of the crate: a checkout that
 /// lost `golden/` must fail here rather than quietly pass.  Only a crate
-/// unpacked from its `.crate` may skip, by setting `SAG2_SKIP_GOLDEN=1`; the
+/// unpacked from its `.crate` may skip, and the opt-in is exactly
+/// `SAG2_SKIP_GOLDEN=1` — `=0`, `=true` or an empty value still fail; the
 /// printed reason is libtest-captured and needs `--nocapture` to show.
 fn fixture(relative: &str) -> Option<PathBuf> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -310,8 +311,8 @@ fn fixture(relative: &str) -> Option<PathBuf> {
         "{} is missing: it belongs to the repository checkout, not to this crate",
         path.display()
     );
-    if std::env::var_os("SAG2_SKIP_GOLDEN").is_some() {
-        eprintln!("skipping: {reason} (SAG2_SKIP_GOLDEN is set)");
+    if std::env::var("SAG2_SKIP_GOLDEN").as_deref() == Ok("1") {
+        eprintln!("skipping: {reason} (SAG2_SKIP_GOLDEN=1)");
         return None;
     }
     panic!("{reason}; testing an unpacked crate requires SAG2_SKIP_GOLDEN=1");
