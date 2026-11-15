@@ -1,6 +1,6 @@
 //! Regenerates the compact Unicode tables `sag2-core` embeds.
 //!
-//! The crate's `src/unicode.rs` `include_bytes!`s the 13 files under
+//! The crate's `src/unicode.rs` `include_bytes!`s the 12 files under
 //! `crates/sag2-core/data/unicode/`; this tool is how those files are produced
 //! from the exporter's exhaustive per-code-point tables.  It is the only code
 //! that reads `golden/unicode_*.bin.gz`, so the published crate neither reaches
@@ -14,6 +14,10 @@
 //! The second form is the reproducibility check: the output must be
 //! byte-identical to the committed files (`data/PROVENANCE.md` pins their
 //! digests), so a regeneration diff is a hard failure, not a review note.
+//!
+//! `nfkc.bin` is deliberately not emitted: the runtime derives NFKC from
+//! `nfkd.bin` + `compose.bin`, so the exporter's NFKC sparse table has no
+//! consumer in the crate.
 
 use std::env;
 use std::fs;
@@ -28,10 +32,9 @@ const LOWER: (&str, &[u8], usize) = ("unicode_lower", b"SAG2LOWR", 17);
 const CASEFOLD: (&str, &[u8], usize) = ("unicode_casefold", b"SAG2CASE", 17);
 const COMBINING: (&str, &[u8], usize) = ("unicode_combining", b"SAG2COMB", 5);
 const CATEGORIES: (&str, &[u8], usize) = ("unicode_categories", b"SAG2CATE", 5);
-const SPARSE: [(&str, &[u8]); 4] = [
+const SPARSE: [(&str, &[u8]); 3] = [
     ("unicode_nfd", b"SAG2NFDD"),
     ("unicode_nfkd", b"SAG2NFKD"),
-    ("unicode_nfkc", b"SAG2NFKC"),
     ("unicode_compose", b"SAG2COMP"),
 ];
 
@@ -45,7 +48,7 @@ fn main() {
     fs::create_dir_all(&out_dir)
         .unwrap_or_else(|error| panic!("cannot create {}: {error}", out_dir.display()));
     write_unicode_tables(&golden, &out_dir);
-    println!("wrote the 13 compact tables to {}", out_dir.display());
+    println!("wrote the 12 compact tables to {}", out_dir.display());
 }
 
 fn gunzip(path: &Path) -> Vec<u8> {

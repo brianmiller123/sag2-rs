@@ -95,7 +95,7 @@ stream and invalidates the pinned segmentations in
 
 # Generated data: `unicode/*.bin`
 
-`unicode/` holds the 13 compact tables `crates/sag2-core/src/unicode.rs`
+`unicode/` holds the 12 compact tables `crates/sag2-core/src/unicode.rs`
 `include_bytes!`s. They are derived data, not a third-party download: the only
 input is the exporter's exhaustive per-code-point dump (`golden/unicode_*.bin.gz`,
 `tools/export_golden.py` over CPython 3.12.11's `unicodedata`), which the
@@ -104,9 +104,9 @@ published package cannot reach.
 | field | value |
 | --- | --- |
 | generator | `cargo run -p sag2-unicode-tool` (`crates/sag2-unicode-tool`, `publish = false`) |
-| input | `golden/unicode_{lower,casefold,combining,categories,nfd,nfkd,nfkc,compose}.bin.gz` |
+| input | `golden/unicode_{lower,casefold,combining,categories,nfd,nfkd,compose}.bin.gz` |
 | unicode version | 15.0.0 (`unicodedata.unidata_version` of the reference interpreter) |
-| total bytes | 1,775,614 |
+| total bytes | 1,396,153 |
 
 The crate ships the generated files so `cargo build` reads nothing outside its
 own directory: crates.io packages only the crate's files, and the old build
@@ -128,12 +128,11 @@ edit is a test failure rather than a silent re-tokenisation.
 | `case_ignorable.bin` | 139,264 | `c0b4d8cc568e1d6eb9f7b330fee03706800ce8ca3b6ca782d35c9b52e86c2c8b` |
 | `nfd.bin` | 43,286 | `8cdb77c4e2b89c3fc801e04aa0820019b280b389173ac8ae09d31ee715ed393a` |
 | `nfkd.bin` | 450,994 | `f4b9b4c5833da4ee6c558c0c60f8f114723beaf821c57feb904f7cc17b1f5997` |
-| `nfkc.bin` | 379,461 | `5abf0fa6d38799fe4778fcb9178d6f36c5a3f64af7747ab0dc264b1537cf3365` |
 | `compose.bin` | 11,296 | `681bd579fe4669312a24edd195961a20b5a49552f57decce3472bd6d610eb8ab` |
 
-`nfkc.bin` is the exporter's NFKC sparse table kept for completeness; the
-runtime computes NFKC from `nfkd.bin` + `compose.bin` (see `unicode.rs`), so no
-`include_bytes!` reads it.
+The exporter's NFKC sparse table is **not** vendored: the runtime derives NFKC
+from `nfkd.bin` + `compose.bin` (see `unicode.rs`), so a table nothing
+`include_bytes!`s would be dead weight in the package.
 
 License: the tables are Unicode character data (Unicode 15.0.0) as exposed by
 CPython's `unicodedata`, so they carry the Unicode Terms of Use

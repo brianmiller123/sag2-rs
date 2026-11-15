@@ -13,7 +13,7 @@ use sha2::Digest;
 
 /// `(file, sha256)` for every table `src/unicode.rs` embeds, as recorded in
 /// `data/PROVENANCE.md`.
-const TABLES: [(&str, &str); 13] = [
+const TABLES: [(&str, &str); 12] = [
     (
         "lower.bin",
         "f71da8d2bc3ea70352cd84026ddda2f8f8a2bc7ae6aeaa8a74450aaf076f041e",
@@ -57,10 +57,6 @@ const TABLES: [(&str, &str); 13] = [
     (
         "nfkd.bin",
         "f4b9b4c5833da4ee6c558c0c60f8f114723beaf821c57feb904f7cc17b1f5997",
-    ),
-    (
-        "nfkc.bin",
-        "5abf0fa6d38799fe4778fcb9178d6f36c5a3f64af7747ab0dc264b1537cf3365",
     ),
     (
         "compose.bin",
