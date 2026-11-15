@@ -61,7 +61,7 @@
 //! Run with `--nocapture` to see the per-language table:
 //!
 //! ```sh
-//! cargo test --offline -p sag2-core --test multilingual -- --nocapture
+//! cargo test --offline -p sag2-index --test multilingual -- --nocapture
 //! ```
 
 use std::collections::BTreeSet;

@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
 
 [features]
 # Japanese/Korean morphological segmentation over a runtime dictionary
@@ -28,14 +31,7 @@ lindera = { version = "6.2", default-features = false, optional = true }
 sha2 = { version = "0.10", optional = true }
 
 [dev-dependencies]
-# The multilingual recall fixture builds a real index, so the test needs the
-# storage crate that depends on this one (a dev-dependency cycle cargo allows).
-sag2-index = { path = "../sag2-index" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tempfile = "3"
-# The vendored Thai word list is pinned by digest (`data/PROVENANCE.md`).
+# The vendored Thai word list and the compact Unicode tables are pinned by
+# digest (`data/PROVENANCE.md`).
 sha2 = "0.10"
-
-[build-dependencies]
-flate2 = "1.1"
