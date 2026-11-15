@@ -1,12 +1,14 @@
 //! Read-only access to a SAG2 FTS5 index (design §3, Gate A).
 //!
-//! This is the only crate in the workspace that depends on `rusqlite`, so the
-//! `links = "sqlite3"` constraint and the `Connection` lifetime live in one
-//! place (design §2.3).  P0 covers the read path: the corpus signature and the
-//! §3.4 open decision table, the cached statistics, and the `retrieve` SQL with
-//! its pruning, LRU and epoch semantics.  P1 adds [`CorpusIndex::open`]'s
-//! building branch (design §1.4 D1-D3): the Python schema, the signature, the
-//! cached seven-key statistics and the `rust_index_metadata` provenance rows.
+//! This is where the SQLite schema, the `Connection` lifetime and the retrieval
+//! SQL live (design §2.3); the workspace's other `rusqlite` users (`sag2-cli`,
+//! `sag2-linktest`) build the same `bundled` amalgamation, so one
+//! `libsqlite3-sys` serves the whole graph.  P0 covers the read path: the
+//! corpus signature and the §3.4 open decision table, the cached statistics,
+//! and the `retrieve` SQL with its pruning, LRU and epoch semantics.  P1 adds
+//! [`CorpusIndex::open`]'s building branch (design §1.4 D1-D3): the Python
+//! schema, the signature, the cached seven-key statistics and the
+//! `rust_index_metadata` provenance rows.
 
 #![deny(unsafe_code)]
 #![deny(missing_docs)]

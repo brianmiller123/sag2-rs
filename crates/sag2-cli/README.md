@@ -11,6 +11,9 @@ cargo install sag2-cli && sag2-cli search --index corpus.sqlite --query "anchor 
 
 Part of <https://github.com/brianmiller123/sag2-rs>. MIT licensed.
 
-`verify` replays the repository's `golden/` fixtures and, by default, the
-reference checkout at `../SAG-Benchmark/sag2/scripts`; both need a checkout of
-that repository, not the published crate. `build` and `search` are self-contained.
+`sag2-cli verify` ships in this crate, but its inputs do not: it replays the
+`sag2-rs` repository's `golden/` directory **and** needs a separate
+`SAG-Benchmark` checkout for the reference scripts (`--reference`, default
+`../SAG-Benchmark/sag2/scripts`). The default `--golden` path is relative to
+the working directory, so run it from the repository root or pass `--golden`.
+Installed without those it exits `3`; `build` and `search` are self-contained.

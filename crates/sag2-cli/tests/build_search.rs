@@ -4,7 +4,7 @@
 //! the README shows it, including the exit codes of the failure paths.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn run(arguments: &[&str]) -> Output {
@@ -293,21 +293,38 @@ fn an_ambient_dictionary_directory_is_ignored_by_a_dictionary_free_profile() {
     }
 }
 
+/// `golden/<relative>`, resolved for the one fixture this test reads.
+///
+/// The goldens are part of the repository, not of the crate: a checkout that
+/// lost `golden/` must fail here rather than quietly pass.  Only a crate
+/// unpacked from its `.crate` may skip, by setting `SAG2_SKIP_GOLDEN=1`; the
+/// printed reason is libtest-captured and needs `--nocapture` to show.
+fn fixture(relative: &str) -> Option<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../golden")
+        .join(relative);
+    if path.is_file() {
+        return Some(path);
+    }
+    let reason = format!(
+        "{} is missing: it belongs to the repository checkout, not to this crate",
+        path.display()
+    );
+    if std::env::var_os("SAG2_SKIP_GOLDEN").is_some() {
+        eprintln!("skipping: {reason} (SAG2_SKIP_GOLDEN is set)");
+        return None;
+    }
+    panic!("{reason}; testing an unpacked crate requires SAG2_SKIP_GOLDEN=1");
+}
+
 /// The committed `golden/indexes/C0.sqlite` was written by `sag2.py`, which
 /// predates `rust_index_metadata.analysis`; `search` must read it back through
 /// the reference pipeline rather than refuse or guess.
 #[test]
 fn a_python_built_index_reads_back_through_the_recorded_profile() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/indexes/C0.sqlite");
-    // The published crate ships no `golden/`; `cargo publish` only builds, so
-    // a downloaded crate's `cargo test` is the first run that meets this path.
-    if !fixture.is_file() {
-        eprintln!(
-            "skipping: golden/indexes/C0.sqlite is not present at {} (it is not part of the crate)",
-            fixture.display()
-        );
+    let Some(fixture) = fixture("indexes/C0.sqlite") else {
         return;
-    }
+    };
     let found = run(&[
         "search",
         "--index",

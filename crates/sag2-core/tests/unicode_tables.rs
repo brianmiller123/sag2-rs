@@ -1,11 +1,14 @@
 //! The vendored Unicode tables are pinned by digest.
 //!
 //! `data/unicode/*.bin` is generated data (`sag2-unicode-tool`), not hand-edited
-//! source: `data/PROVENANCE.md` records where each file comes from, this file
-//! pins its digest, and `src/unicode.rs` embeds it at compile time.  The three
-//! must agree in both directions — a file nothing embeds is dead weight in the
-//! package, a missing pin lets an edit through, and a stale provenance table
-//! describes a crate that no longer exists.
+//! source.  Four things must agree, and this file checks all four directions:
+//!
+//! * every table `src/unicode.rs` embeds has a digest pin here,
+//! * every pin has a file on disk whose bytes hash to it,
+//! * `data/unicode/` holds exactly those tables and nothing else (a file nothing
+//!   `include_bytes!`s is only package weight — the `nfkc.bin` class),
+//! * the digest table in `data/PROVENANCE.md` says the same thing, row for row,
+//!   including the rows it cannot parse.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -76,39 +79,76 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The `(file, sha256)` rows of `data/PROVENANCE.md`'s `unicode/*.bin` table.
-fn provenance_pins() -> BTreeMap<String, String> {
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|character| character.is_ascii_hexdigit())
+}
+
+/// The `unicode/*.bin` rows of `data/PROVENANCE.md`.
+///
+/// The parse is deliberately lossy-free: a row that starts like a table row but
+/// does not have the documented shape, and a name that appears twice, are both
+/// reported, so the doc↔pin check cannot pass by ignoring what it cannot read.
+#[derive(Default)]
+struct Pins {
+    map: BTreeMap<String, String>,
+    unparsed: Vec<String>,
+    duplicates: Vec<String>,
+}
+
+fn provenance_pins() -> Pins {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/PROVENANCE.md");
     let text = fs::read_to_string(&path).expect("data/PROVENANCE.md is committed");
-    let mut pins = BTreeMap::new();
+    let mut pins = Pins::default();
     let mut in_section = false;
     for line in text.lines() {
-        if line.starts_with("# ") {
+        // Any heading — `#` or `##` — ends the section the digest table lives in.
+        if line.starts_with('#') {
             in_section = line.contains("unicode/*.bin");
             continue;
         }
-        if !in_section {
+        if !in_section || !line.starts_with("| `") {
             continue;
         }
-        // `| `file.bin` | 24,365 | `sha256` |`
-        let Some(row) = line.strip_prefix("| `") else {
-            continue;
-        };
-        let cells: Vec<&str> = row.split('|').collect();
-        if cells.len() < 3 {
+        // `| `file.bin` | 24,365 | `sha256` |` splits into four cells.
+        let cells: Vec<&str> = line.split('|').collect();
+        let file = cells
+            .get(1)
+            .map(|cell| cell.trim().trim_matches('`'))
+            .unwrap_or_default();
+        let digest = cells
+            .get(3)
+            .map(|cell| cell.trim().trim_matches('`'))
+            .unwrap_or_default();
+        if cells.len() != 5 || file.is_empty() || !is_sha256(digest) {
+            pins.unparsed.push(line.to_owned());
             continue;
         }
-        let file = cells[0].trim().trim_end_matches('`');
-        let digest = cells[2].trim().trim_matches('`');
-        if digest.len() == 64
-            && digest
-                .chars()
-                .all(|character| character.is_ascii_hexdigit())
+        if pins
+            .map
+            .insert(file.to_owned(), digest.to_owned())
+            .is_some()
         {
-            pins.insert(file.to_owned(), digest.to_owned());
+            pins.duplicates.push(file.to_owned());
         }
     }
     pins
+}
+
+/// The `table!("<file>")` arguments `src/unicode.rs` embeds.
+fn embedded_tables() -> Vec<String> {
+    let source = include_str!("../src/unicode.rs");
+    let needle = "table!(\"";
+    let mut names = Vec::new();
+    let mut rest = source;
+    while let Some(start) = rest.find(needle) {
+        rest = &rest[start + needle.len()..];
+        let Some(end) = rest.find('"') else {
+            break;
+        };
+        names.push(rest[..end].to_owned());
+        rest = &rest[end..];
+    }
+    names
 }
 
 #[test]
@@ -133,18 +173,35 @@ fn the_vendored_unicode_tables_match_their_pinned_digests() {
 }
 
 #[test]
+fn the_pin_list_matches_the_statics_in_src_unicode_rs() {
+    let mut embedded = embedded_tables();
+    embedded.sort();
+    let mut pinned: Vec<&str> = TABLES.iter().map(|(file, _)| *file).collect();
+    pinned.sort();
+    assert!(
+        embedded == pinned,
+        "src/unicode.rs embeds {embedded:?} but tests/unicode_tables.rs pins {pinned:?} — \
+         a pinned table with no `table!` static is package weight, and a static with no \
+         pin is unverified; fix whichever side is missing the entry"
+    );
+}
+
+#[test]
 fn data_unicode_holds_exactly_the_pinned_tables() {
     let directory = table_dir();
-    let mut shipped: Vec<String> = fs::read_dir(&directory)
+    let mut shipped: Vec<String> = Vec::new();
+    let mut unexpected: Vec<String> = Vec::new();
+    for entry in fs::read_dir(&directory)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", directory.display()))
-        .map(|entry| {
-            entry
-                .expect("directory entry")
-                .file_name()
-                .into_string()
-                .expect("table names are UTF-8")
-        })
-        .collect();
+    {
+        let entry = entry.expect("directory entry");
+        let name = entry.file_name();
+        match name.into_string() {
+            Ok(name) if name.ends_with(".bin") && entry.path().is_file() => shipped.push(name),
+            Ok(name) => unexpected.push(name),
+            Err(name) => unexpected.push(name.to_string_lossy().into_owned()),
+        }
+    }
     shipped.sort();
     let mut pinned: Vec<&str> = TABLES.iter().map(|(file, _)| *file).collect();
     pinned.sort();
@@ -157,19 +214,29 @@ fn data_unicode_holds_exactly_the_pinned_tables() {
         .filter(|file| !shipped.iter().any(|name| name == *file))
         .collect();
     assert!(
-        extras.is_empty() && missing.is_empty(),
-        "data/unicode/ and the pin list disagree: extras {extras:?}, missing {missing:?}. \
-         Delete a stray table (nothing `include_bytes!`s it, so it is only package \
-         weight) or add the new one to TABLES here and to data/PROVENANCE.md."
+        unexpected.is_empty() && extras.is_empty() && missing.is_empty(),
+        "data/unicode/ must hold exactly the pinned `.bin` tables.\n\
+         unexpected entries (not `.bin` files — move or delete them): {unexpected:?}\n\
+         stray tables (a `.bin` nothing `include_bytes!`s — delete it or pin it): {extras:?}\n\
+         missing tables (pinned but absent): {missing:?}"
     );
 }
 
 #[test]
 fn the_pinned_digests_agree_with_provenance_md() {
-    let documented = provenance_pins();
+    let pins = provenance_pins();
     let mut failures = Vec::new();
+    for line in &pins.unparsed {
+        failures.push(format!(
+            "unreadable row {line:?} — every `| ` row in that table must read \
+             `| `file.bin` | bytes | `64 hex digits` |`"
+        ));
+    }
+    for file in &pins.duplicates {
+        failures.push(format!("{file}: listed twice in data/PROVENANCE.md"));
+    }
     for (file, digest) in TABLES {
-        match documented.get(file) {
+        match pins.map.get(file) {
             Some(pinned) if pinned == digest => {}
             Some(pinned) => failures.push(format!(
                 "{file}: tests/unicode_tables.rs says {digest}, data/PROVENANCE.md says {pinned}"
@@ -177,7 +244,7 @@ fn the_pinned_digests_agree_with_provenance_md() {
             None => failures.push(format!("{file}: no row in the data/PROVENANCE.md table")),
         }
     }
-    for file in documented.keys() {
+    for file in pins.map.keys() {
         if !TABLES.iter().any(|(pinned, _)| *pinned == file.as_str()) {
             failures.push(format!(
                 "{file}: documented in data/PROVENANCE.md but not pinned in tests/unicode_tables.rs"
@@ -186,8 +253,9 @@ fn the_pinned_digests_agree_with_provenance_md() {
     }
     assert!(
         failures.is_empty(),
-        "tests/unicode_tables.rs and data/PROVENANCE.md disagree — fix whichever side is \
-         stale (regenerate first if the table bytes changed):\n{}",
+        "tests/unicode_tables.rs and data/PROVENANCE.md disagree ({} rows parsed) — fix \
+         whichever side is stale, after regenerating if the table bytes changed:\n{}",
+        pins.map.len(),
         failures.join("\n")
     );
 }

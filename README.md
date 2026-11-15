@@ -435,11 +435,15 @@ are publishable: their edges go through `[workspace.dependencies]` (path plus
 carries its own `README.md` and `LICENSE`.  `sag2-linktest` and
 `sag2-unicode-tool` are `publish = false`.
 
-Two surfaces need the repository checkout and are not part of the published
-crates: the `sag2` examples (`golden/indexes/C0.sqlite`) and `sag2-cli verify`
-(the `golden/` fixtures plus the `../SAG-Benchmark/sag2/scripts` reference).
-The packaged tests that read `golden/` print a skip reason instead of failing
-when the tree is absent.
+The `sag2` examples (`examples/bm25_only.rs`, `examples/oracle_search.rs`) and
+`sag2-cli verify` **are** part of the published crates; it is their *data* that
+is not. Both read the repository's `golden/` tree, `verify` additionally needs
+a separate `SAG-Benchmark` checkout for the reference scripts (`--reference`,
+default `../SAG-Benchmark/sag2/scripts`), and `verify`'s default `--golden`
+path is relative to the working directory — so run it from the repository root
+or pass `--golden`. Tests that read `golden/` **fail** when it is absent;
+`SAG2_SKIP_GOLDEN=1` is the documented opt-in for an unpacked crate, and the
+skip line it prints is only visible with `--nocapture`.
 
 ```sh
 cargo build --workspace

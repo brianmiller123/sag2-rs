@@ -2,8 +2,12 @@
 //!
 //! These tests read the committed goldens, so they exercise the same files the
 //! `sag2-cli verify --gate A` replay walks, without duplicating 221 cases.
-//! A packaged crate ships no `golden/`, so every test that needs it skips with
-//! a printed reason rather than panicking on a path outside the tarball.
+//!
+//! The goldens are part of the repository, not of the crate: a checkout that
+//! lost `golden/` must **fail** here rather than quietly pass.  Only a crate
+//! unpacked from its `.crate` is allowed to skip, and it has to say so by
+//! setting `SAG2_SKIP_GOLDEN=1`; the printed reason is libtest-captured, so it
+//! shows up only with `--nocapture`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -15,28 +19,33 @@ use sag2_index::{
     CHUNK_POLICY, INDEX_SCHEMA,
 };
 
-/// The repository's `golden/` tree, or `None` when this test binary runs from
-/// the published package, which ships no `golden/`.
+/// `golden/<relative>`, resolved for the one fixture this test reads.
 ///
-/// `cargo publish` verification only builds the package, so a downloaded
-/// crate's `cargo test` is the first thing that touches these paths: skipping
-/// with a reason keeps that run green instead of panicking on a missing file.
-fn golden_tree() -> Option<PathBuf> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden");
-    if path.is_dir() {
-        Some(path)
-    } else {
-        eprintln!(
-            "skipping: golden/ is not present at {} (it is not part of the crate)",
-            path.display()
-        );
-        None
+/// `Some` when it exists; `None` only under the explicit unpacked-crate opt-in.
+/// Anything else panics, naming the file: a missing golden in a checkout is a
+/// repository defect, and "renamed the directory" must not turn into "ok".
+fn fixture(relative: &str) -> Option<PathBuf> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../golden")
+        .join(relative);
+    if path.is_file() {
+        return Some(path);
     }
+    let reason = format!(
+        "{} is missing: it belongs to the repository checkout, not to this crate",
+        path.display()
+    );
+    if std::env::var_os("SAG2_SKIP_GOLDEN").is_some() {
+        eprintln!("skipping: {reason} (SAG2_SKIP_GOLDEN is set)");
+        return None;
+    }
+    panic!("{reason}; testing an unpacked crate requires SAG2_SKIP_GOLDEN=1");
 }
 
-/// The `metadata.signature` the exporter recorded for `fixture`.
-fn signature_of(golden: &Path, fixture: &str) -> String {
-    let text = fs::read_to_string(golden.join("index_dump.jsonl")).expect("index_dump");
+/// The `metadata.signature` the exporter recorded for `fixture`, read from the
+/// resolved `index_dump.jsonl`.
+fn signature_of(dump: &Path, fixture: &str) -> String {
+    let text = fs::read_to_string(dump).expect("index_dump");
     for line in text.lines() {
         let value: serde_json::Value = serde_json::from_str(line).expect("dump line");
         if value["type"] == "metadata" && value["fixture"] == fixture {
@@ -46,16 +55,17 @@ fn signature_of(golden: &Path, fixture: &str) -> String {
     panic!("no signature for {fixture}");
 }
 
-fn fixture_path(golden: &Path, fixture: &str) -> PathBuf {
-    golden.join("indexes").join(format!("{fixture}.sqlite"))
-}
-
 #[test]
 fn opens_a_python_built_index_and_loads_its_statistics() {
-    let Some(golden) = golden_tree() else { return };
+    let Some(c0) = fixture("indexes/C0.sqlite") else {
+        return;
+    };
+    let Some(dump) = fixture("index_dump.jsonl") else {
+        return;
+    };
     let index = open_readonly(
-        &fixture_path(&golden, "C0"),
-        &signature_of(&golden, "C0"),
+        &c0,
+        &signature_of(&dump, "C0"),
         Profile::Sag2ZhV1,
         QueryOptions::default(),
     )
@@ -76,9 +86,11 @@ fn opens_a_python_built_index_and_loads_its_statistics() {
 
 #[test]
 fn rejects_a_signature_from_another_corpus() {
-    let Some(golden) = golden_tree() else { return };
+    let Some(c0) = fixture("indexes/C0.sqlite") else {
+        return;
+    };
     let error = open_readonly(
-        &fixture_path(&golden, "C0"),
+        &c0,
         &sag2_index::signature("not-fixture", 2200, None),
         Profile::Sag2ZhV1,
         QueryOptions::default(),
@@ -92,12 +104,17 @@ fn rejects_a_signature_from_another_corpus() {
 
 #[test]
 fn a_python_built_fixture_reads_only_as_the_reference_profile() {
-    let Some(golden) = golden_tree() else { return };
+    let Some(c0) = fixture("indexes/C0.sqlite") else {
+        return;
+    };
+    let Some(dump) = fixture("index_dump.jsonl") else {
+        return;
+    };
     // `golden/indexes/*.sqlite` predate `rust_index_metadata.analysis`; they
     // were tokenised by the reference pipeline and nothing else.
     let error = open_readonly(
-        &fixture_path(&golden, "C0"),
-        &signature_of(&golden, "C0"),
+        &c0,
+        &signature_of(&dump, "C0"),
         Profile::Multilingual {
             language: Language::De,
         },
@@ -120,10 +137,15 @@ fn a_python_built_fixture_reads_only_as_the_reference_profile() {
 
 #[test]
 fn workers_one_and_eight_produce_identical_hits() {
-    let Some(golden) = golden_tree() else { return };
-    let signature = signature_of(&golden, "C1-rare140");
+    let Some(rare) = fixture("indexes/C1-rare140.sqlite") else {
+        return;
+    };
+    let Some(dump) = fixture("index_dump.jsonl") else {
+        return;
+    };
+    let signature = signature_of(&dump, "C1-rare140");
     let single = open_readonly(
-        &fixture_path(&golden, "C1-rare140"),
+        &rare,
         &signature,
         Profile::Sag2ZhV1,
         QueryOptions {
@@ -133,7 +155,7 @@ fn workers_one_and_eight_produce_identical_hits() {
     )
     .expect("single reader");
     let many = open_readonly(
-        &fixture_path(&golden, "C1-rare140"),
+        &rare,
         &signature,
         Profile::Sag2ZhV1,
         QueryOptions {
@@ -183,10 +205,12 @@ fn workers_one_and_eight_produce_identical_hits() {
 
 #[test]
 fn format_version_mismatch_is_refused_and_never_rebuilds() {
-    let Some(golden) = golden_tree() else { return };
+    let Some(c0) = fixture("indexes/C0.sqlite") else {
+        return;
+    };
     let temp = tempfile::tempdir().expect("temp dir");
     let tampered = temp.path().join("C0.sqlite");
-    fs::copy(fixture_path(&golden, "C0"), &tampered).expect("copy fixture");
+    fs::copy(&c0, &tampered).expect("copy fixture");
 
     let db = Connection::open(&tampered).expect("open for tampering");
     db.execute_batch(
@@ -282,10 +306,12 @@ fn foreign_database_is_refused_instead_of_dropped() {
 
 #[test]
 fn signature_mismatch_follows_the_policy() {
-    let Some(golden) = golden_tree() else { return };
+    let Some(c0) = fixture("indexes/C0.sqlite") else {
+        return;
+    };
     let temp = tempfile::tempdir().expect("temp dir");
     let copy = temp.path().join("C0.sqlite");
-    fs::copy(fixture_path(&golden, "C0"), &copy).expect("copy fixture");
+    fs::copy(&c0, &copy).expect("copy fixture");
 
     // The stored signature is `["fixture",2200,...]`; ask for another corpus.
     let strict = IndexOptions {
