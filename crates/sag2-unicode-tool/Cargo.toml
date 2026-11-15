@@ -1,0 +1,12 @@
+[package]
+name = "sag2-unicode-tool"
+description = "Regenerates the compact Unicode tables vendored in sag2-core/data/unicode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# A build-time data tool, never a dependency of the published crates.
+publish = false
+
+[dependencies]
+flate2 = "1.1"

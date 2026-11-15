@@ -8,6 +8,7 @@ members = [
     "crates/sag2",
     "crates/sag2-cli",
     "crates/sag2-linktest",
+    "crates/sag2-unicode-tool",
 ]
 
 [workspace.package]
@@ -15,3 +16,17 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
+repository = "https://github.com/brianmiller123/sag2-rs"
+readme = "README.md"
+keywords = ["search", "full-text-search", "bm25", "tokenizer", "unicode"]
+categories = ["text-processing", "database"]
+
+# The published crates depend on each other by path; crates.io requires the
+# matching version requirement on every one of those edges.
+[workspace.dependencies]
+sag2-json = { path = "crates/sag2-json", version = "0.1.0" }
+sag2-rank-sys = { path = "crates/sag2-rank-sys", version = "0.1.0" }
+sag2-core = { path = "crates/sag2-core", version = "0.1.0" }
+sag2-index = { path = "crates/sag2-index", version = "0.1.0" }
+sag2 = { path = "crates/sag2", version = "0.1.0" }
+sag2-cli = { path = "crates/sag2-cli", version = "0.1.0" }

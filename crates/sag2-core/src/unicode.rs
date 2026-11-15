@@ -1,7 +1,10 @@
 //! Unicode tables generated from the Python 3.12.11 exporter output (design §4.5).
 //!
-//! Every table is a compile-time `include_bytes!` of data `build.rs` derived
-//! from `golden/unicode_*.bin.gz`; nothing is parsed at run time.
+//! Every table is a compile-time `include_bytes!` of a vendored file under
+//! `data/unicode/`; nothing is parsed at run time.  `sag2-unicode-tool` is the
+//! workspace member that derives those files from the exporter's
+//! `golden/unicode_*.bin.gz`, and `data/PROVENANCE.md` pins their digests, so
+//! the published crate builds without the repository's golden corpus.
 //!
 //! * `lower.bin` / `casefold.bin`: `u32 count` then `count` 17-byte records
 //!   `cp:u32le, len:u8, cps:[u32le;3]`, holding only non-identity mappings and
@@ -27,18 +30,25 @@
 //! 15.0.0, and the difference is observable in the reference corpus.  Gate D
 //! requires zero differences over all 0x110000 code points.
 
-static LOWER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lower.bin"));
-static CASEFOLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/casefold.bin"));
-static COMBINING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/combining.bin"));
-static LETTERS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/letters.bin"));
-static NUMBERS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/numbers.bin"));
-static UPPERCASE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uppercase.bin"));
-static MARKS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/marks.bin"));
-static CASED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cased.bin"));
-static CASE_IGNORABLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/case_ignorable.bin"));
-static NFKD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nfkd.bin"));
-static NFD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nfd.bin"));
-static COMPOSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compose.bin"));
+/// `include_bytes!` of one compact table under `data/unicode/`.
+macro_rules! table {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data/unicode/", $name))
+    };
+}
+
+static LOWER: &[u8] = table!("lower.bin");
+static CASEFOLD: &[u8] = table!("casefold.bin");
+static COMBINING: &[u8] = table!("combining.bin");
+static LETTERS: &[u8] = table!("letters.bin");
+static NUMBERS: &[u8] = table!("numbers.bin");
+static UPPERCASE: &[u8] = table!("uppercase.bin");
+static MARKS: &[u8] = table!("marks.bin");
+static CASED: &[u8] = table!("cased.bin");
+static CASE_IGNORABLE: &[u8] = table!("case_ignorable.bin");
+static NFKD: &[u8] = table!("nfkd.bin");
+static NFD: &[u8] = table!("nfd.bin");
+static COMPOSE: &[u8] = table!("compose.bin");
 
 const MAPPING_RECORD: usize = 17;
 const COMBINING_RECORD: usize = 5;

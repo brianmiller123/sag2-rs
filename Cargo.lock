@@ -1267,13 +1267,9 @@ dependencies = [
 name = "sag2-core"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "jieba-rs",
  "lindera",
  "nlpo3",
- "sag2-index",
- "serde",
- "serde_json",
  "sha2",
  "tempfile",
 ]
@@ -1286,6 +1282,7 @@ dependencies = [
  "sag2-core",
  "sag2-json",
  "sag2-rank-sys",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1312,6 +1309,13 @@ name = "sag2-rank-sys"
 version = "0.1.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "sag2-unicode-tool"
+version = "0.1.0"
+dependencies = [
+ "flate2",
 ]
 
 [[package]]
