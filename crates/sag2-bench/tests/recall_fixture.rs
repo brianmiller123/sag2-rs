@@ -35,14 +35,15 @@
 //! ```
 //!
 //! Russian: the tokenizer dual-emits a word run *and* its code points for
-//! scripts the reference classifier cannot split, so every Cyrillic query
-//! carries single-letter terms that every Russian document contains.  Each of
-//! the four ru queries therefore retrieves every Russian document, and the
-//! qrels names the twelve real documents (25..36) as relevant.  The four
-//! one-word distractor notes (37..40, ru-13..16) are not relevant and match at
-//! most a couple of single-letter terms, so they rank below all twelve qrels
-//! documents.  That makes the metric order-sensitive: the twelve relevant
-//! documents occupy the first twelve ranks in any internal order, so
+//! scripts the reference classifier cannot split, so each Cyrillic query
+//! carries single-letter terms that all twelve real Russian documents contain.
+//! Each of the four ru queries therefore retrieves those twelve, and the qrels
+//! names them (25..36) as relevant.  The four one-word distractor notes
+//! (37..40, ru-13..16) are not relevant and match only a few of the query
+//! letters -- so a given query may not even retrieve them -- and when retrieved
+//! they rank below all twelve qrels documents.  That makes the metric
+//! order-sensitive: the twelve relevant documents occupy the first twelve ranks
+//! in any internal order, so
 //!
 //! ```text
 //! good order: R@1  = 1/12   (4 queries * the value / 4)
@@ -63,10 +64,18 @@
 //! MRR  = (4*3/4   + 4*3/4   + 4*1)     / 12 = 5/6
 //! ```
 //!
-//! `fused` and `baseline` have the same membership at hop 0, hence the same
-//! values: the fused list is the DPP-reordered head of the same set.  They can
-//! only diverge once expansion adds candidates, which this hop-0 arithmetic
-//! deliberately excludes.
+//! # What this fixture does *not* pin
+//!
+//! At `--max-hops 0` `fused` and `baseline` hold the same candidate set; they
+//! differ only by the `rank_dpp` permutation of the first ten.  On this corpus
+//! that permutation is value-neutral: every retrieved Latin candidate is
+//! relevant, and the Russian head of ten is entirely relevant, so no
+//! permutation inside the window can change a prefix set (`R@k`) or the
+//! first-hit rank (MRR).  The two columns are therefore *forced* equal here,
+//! and the equality assertion below is a consistency check, not coverage of the
+//! baseline path.  `dpp_separates_fused_from_baseline` builds the corpus that
+//! separates them (a distractor inside the hop-0 head, at a cutoff below ten):
+//! this fixture pins the arithmetic, that one pins the ordering.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -94,14 +103,20 @@ fn run(arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("the report is UTF-8")
 }
 
-/// Build the fixture index once into `CARGO_TARGET_TMPDIR` and return the file.
+/// Build the three-language fixture index and return it with the fixtures dir.
 fn fixture_index(label: &str) -> (PathBuf, PathBuf) {
+    corpus_index(label, "corpus")
+}
+
+/// Build `fixtures/<corpus>` once into `CARGO_TARGET_TMPDIR` and return the
+/// index file with the fixtures dir.
+fn corpus_index(label: &str, name: &str) -> (PathBuf, PathBuf) {
     let fixtures = manifest_dir().join("fixtures");
     let output = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("recall-fixture-{label}"));
     if output.exists() {
         fs::remove_dir_all(&output).expect("clear the previous fixture output");
     }
-    let corpus = fixtures.join("corpus");
+    let corpus = fixtures.join(name);
     let output_text = output.to_string_lossy().to_string();
     run(&[
         "build",
@@ -152,6 +167,27 @@ fn assert_row(report: &str, scope: &str, ranked: &str, n: usize, expected: &[f64
             position
         );
     }
+}
+
+/// `fused` and `baseline` are *forced* to agree on the three-language fixture,
+/// so state that invariant instead of letting two copies of one expected array
+/// imply the columns were measured independently.
+///
+/// At `--max-hops 0` both lists hold the same hop-0 candidates and `rank_dpp`
+/// only permutes the first ten.  Every Latin candidate is relevant and the
+/// Russian head of ten is entirely relevant, so a permutation inside that
+/// window cannot move a document across a cutoff (< 10) or change the
+/// first-hit rank.  A `baseline` accidentally computed from the fused list
+/// would still pass here; `dpp_separates_fused_from_baseline` is what fails in
+/// that case.
+fn assert_ranked_columns_equal(report: &str, scope: &str) {
+    let fused = row(report, scope, "fused");
+    let baseline = row(report, scope, "baseline");
+    assert_eq!(
+        fused[2..],
+        baseline[2..],
+        "{scope}: fused and baseline are forced equal on this fixture"
+    );
 }
 
 #[test]
@@ -212,6 +248,65 @@ fn fixture_recall_matches_the_hand_computed_values() {
     ];
     assert_row(&report, "total", "fused", 12, &total);
     assert_row(&report, "total", "baseline", 12, &total);
+
+    // Same candidate set with a DPP-permuted head: on this fixture the
+    // permutation is value-neutral, so the columns must be identical (see the
+    // helper's comment -- this is an invariant, not separate measurement).
+    for scope in ["de", "en", "ru", "total"] {
+        assert_ranked_columns_equal(&report, scope);
+    }
+}
+
+/// A corpus whose only job is to make `baseline` and `fused` disagree.
+///
+/// ```text
+/// sep-01  "alpha alpha alpha ."  docid 1, relevant
+/// sep-02  "alpha alpha alpha ."  docid 2, relevant (byte-identical to sep-01)
+/// sep-03  "alpha beta beta ."    docid 3, not relevant (the distractor)
+/// ```
+///
+/// `alpha` retrieves all three; the judge stub scores them 1, 2/3, 1/3 in
+/// retrieval order, so `baseline` is `[1, 2, 3]`.  `rank_dpp` takes 1 first,
+/// then 2's residual collapses to zero (identical content, cosine 1) while 3
+/// keeps a positive residual (it shares only `alpha`), so the fused list is
+/// `[1, 3, 2]`.  With qrels `{1, 2}`:
+///
+/// ```text
+///            R@1   R@2   R@3   MRR@3
+/// baseline   1/2   2/2   2/2   1
+/// fused      1/2   1/2   2/2   1
+/// ```
+///
+/// R@2 separates the two lists.  R@1 and R@3 agree, which shows the difference
+/// is the head permutation and not a different candidate set -- exactly the
+/// distinction the three-language fixture cannot exercise.
+#[test]
+fn dpp_separates_fused_from_baseline() {
+    let (index, fixtures) = corpus_index("dpp", "corpus-dpp");
+    let qrels = fixtures.join("qrels-dpp.tsv");
+    let report = run(&[
+        "recall",
+        "--index",
+        &index.to_string_lossy(),
+        "--qrels",
+        &qrels.to_string_lossy(),
+        "--k",
+        "1,2,3",
+        "--max-hops",
+        "0",
+        "--format",
+        "tsv",
+    ]);
+
+    assert_row(&report, "-", "baseline", 1, &[1.0 / 2.0, 1.0, 1.0, 1.0]);
+    assert_row(&report, "-", "fused", 1, &[1.0 / 2.0, 1.0 / 2.0, 1.0, 1.0]);
+
+    let fused = row(&report, "-", "fused");
+    let baseline = row(&report, "-", "baseline");
+    assert_ne!(
+        fused[4], baseline[4],
+        "R@2 must separate the DPP-reordered head from the hop-0 order: {report}"
+    );
 }
 
 #[test]

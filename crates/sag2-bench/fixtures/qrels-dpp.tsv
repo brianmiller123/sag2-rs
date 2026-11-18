@@ -1,0 +1,29 @@
+# qid<TAB>query<TAB>docids<TAB>lang
+#
+# The separating qrels for `fixtures/corpus-dpp`, where `baseline` and `fused`
+# are *required* to disagree.  Document ids are again 1-based build order over
+# the sorted paths:
+#   1 = sep-01.txt   `alpha alpha alpha .`   relevant
+#   2 = sep-02.txt   `alpha alpha alpha .`   relevant (byte-identical to sep-01)
+#   3 = sep-03.txt   `alpha beta beta .`     not relevant (the distractor)
+#
+# `alpha` retrieves all three.  The judge stub scores them 1, 2/3, 1/3 in
+# retrieval order, so the baseline list is [1, 2, 3].  `rank_dpp` picks 1
+# first (highest score); 2 is byte-identical to 1, so its residual
+# `s² · (1 - cos²)` is zero, while 3 keeps a positive residual (it shares only
+# `alpha`).  The fused list is therefore [1, 3, 2] -- the DPP permutation moves
+# the distractor across the k=2 boundary.
+#
+# Expected values for the single query (tests/recall_fixture.rs asserts them):
+#
+#            R@1   R@2   R@3   MRR@3
+#   baseline 1/2   2/2   2/2   1
+#   fused    1/2   1/2   2/2   1
+#
+# R@2 is the separating column: 1.0 vs 0.5.  Without a corpus like this one the
+# three-language fixture cannot tell the two lists apart, because every candidate
+# in its hop-0 head is relevant.
+#
+# Do not fold this row into qrels.tsv: it needs its own corpus, so its ids
+# would collide with the three-language mapping.
+sep	alpha	1,2

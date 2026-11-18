@@ -16,14 +16,15 @@
 #
 # Cyrillic queries behave differently: the tokenizer dual-emits every word run
 # *and* its code points for scripts the reference classifier cannot split, so
-# each Cyrillic query token contains single-letter terms that every Russian
-# document carries.  The whole Russian set is therefore retrieved for every ru
-# query, and the twelve real documents (25..36) are the relevant set the
-# fixture asserts against.  ru-13..16 are short, deliberately weak notes: they
-# match at most a couple of single-letter terms, so they rank below all twelve
-# qrels documents.  If a ranking change lifts one into the top k, R@k drops
-# below k/12 and the fixture fails; without them every Russian order would
-# score min(k,12)/12 and a ranking regression would be invisible.
+# each Cyrillic query token contains single-letter terms that every one of the
+# twelve real Russian documents (25..36) carries.  Those twelve are retrieved
+# for every ru query, and they are the relevant set the fixture asserts
+# against.  ru-13..16 (37..40) are short, deliberately weak one-word notes that
+# are *not* relevant: they carry only a few of the same single letters, so a
+# given ru query may or may not retrieve them, and when retrieved they rank
+# below all twelve qrels documents.  If a ranking change lifts one into the
+# top k, R@k drops below k/12 and the fixture fails; without them every Russian
+# order would score min(k,12)/12 and a ranking regression would be invisible.
 # Expected metrics are derived in tests/recall_fixture.rs at --max-hops 0;
 # expansion above hop 0 adds candidates outside these relevant sets.
 de-a	leuchtturm schimmert	1,2,3	de
