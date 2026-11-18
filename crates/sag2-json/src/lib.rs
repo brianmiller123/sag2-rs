@@ -178,7 +178,7 @@ impl Object {
     pub fn push(&mut self, key: impl Into<String>, value: Value) {
         let key = key.into();
         debug_assert!(
-            self.entries.last().map_or(true, |(last, _)| last < &key),
+            self.entries.last().is_none_or(|(last, _)| last < &key),
             "Object::push requires a strictly ascending, absent key"
         );
         self.entries.push((key, value));
