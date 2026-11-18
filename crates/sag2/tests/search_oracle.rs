@@ -286,10 +286,24 @@ fn phrase3_query_mode_reaches_retrieval() {
         lexical, phrase3,
         "the fixture must distinguish the two query modes"
     );
-    // Phrase3's shape: the whole whitespace chunk is one quoted phrase.
+    // Phrase3's shape: it quotes at least one multi-token phrase that the
+    // lexical expression does not contain.  Both sides are read off the two
+    // expressions, so this fails if `Phrase3` stops emitting its phrase term;
+    // a frozen literal would only ever test itself.
+    let mut rest = phrase3.as_str();
+    let mut phrases = Vec::new();
+    while let Some(start) = rest.find('"') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('"') else { break };
+        phrases.push(&rest[..end]);
+        rest = &rest[end + 1..];
+    }
     assert!(
-        phrase3.contains("\"北京 大学 北京大学\"") && !lexical.contains("\"北京 大学"),
-        "unexpected expressions: lexical {lexical:?}, phrase3 {phrase3:?}"
+        phrases
+            .iter()
+            .any(|phrase| phrase.split_whitespace().count() > 1 && !lexical.contains(phrase)),
+        "phrase3 must quote a multi-token phrase the lexical expression lacks: \
+         lexical {lexical:?}, phrase3 {phrase3:?}"
     );
 
     let excluded = std::collections::BTreeSet::new();

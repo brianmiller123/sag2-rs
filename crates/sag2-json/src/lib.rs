@@ -176,7 +176,12 @@ impl Object {
     /// the last appended key, so this reproduces the entry sequence of
     /// [`Object::insert`] on ascending, unique input.
     pub fn push(&mut self, key: impl Into<String>, value: Value) {
-        self.entries.push((key.into(), value));
+        let key = key.into();
+        debug_assert!(
+            self.entries.last().map_or(true, |(last, _)| last < &key),
+            "Object::push requires a strictly ascending, absent key"
+        );
+        self.entries.push((key, value));
     }
 
     /// Insert or replace `key`. Returns the previous value, if any.

@@ -159,7 +159,9 @@ pub fn build(
     // leave the artifact corrupt instead.  `temp_store=MEMORY` and the 64 MiB
     // page cache are the parts that only buy bulk-load speed.  `journal_mode`
     // is connection state, not a persistent file property (unlike WAL), and no
-    // gate compares page layout or journal mode.
+    // gate compares page layout or journal mode.  A clean build therefore
+    // leaves a zero-byte `<index>-journal` beside the artifact; it has no
+    // header and is not a hot journal, so it is inert.
     db.execute_batch(
         "PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
     )?;

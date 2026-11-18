@@ -258,6 +258,9 @@ pub(crate) fn materialize(db: &Connection, ranked: &[(i64, f64)]) -> Result<Vec<
 /// The light `chunks` projection keeps the ranked order and still reports a
 /// ranked id that has no row as [`QueryError::MissingChunk`], exactly like
 /// [`materialize`]; only the columns that would be discarded are never read.
+/// A ranked row this projection discards is therefore never decoded, so
+/// [`QueryError::MalformedRow`] is not raised for it: that error reaches a
+/// caller only for the rows [`materialize`] is later handed.
 pub(crate) fn rank_rows(
     db: &Connection,
     ranked: &[(i64, f64)],

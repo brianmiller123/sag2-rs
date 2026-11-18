@@ -57,11 +57,15 @@ pub fn normalize(language: Language, text: &str) -> String {
 /// `unicode61` with `remove_diacritics=1`, which folds the marks on both sides
 /// of a match, so tone-exact queries are not available and the recall comes
 /// from word-token distinctiveness rather than from preserved index terms.
-/// The fold is one diacritic deep, not total: the generated table maps a letter
-/// carrying a single mark (`á/à/ả/ã/ạ`, `ă`, `ơ`, `ư` to the base letter) and
-/// flags the two-or-more entries (`ỗ`, `ờ`, `ự`), which `remove_diacritics=1`
-/// returns unchanged.  So `an` reaches `ăn` while `pho` does not reach `phở`,
-/// and that residue is the ASCII-typing gap the multilingual plan measures.
+/// The fold is one diacritic deep, not total: SQLite's generated diacritic
+/// table maps a letter carrying a single mark (`á/à/ả/ã/ạ`, `ă`, `ơ`, `ư`) to
+/// the base letter and flags the two-or-more entries (`ỗ`, `ờ`, `ự`), which
+/// `remove_diacritics=1` returns unchanged.  So `an` reaches `ăn` while `pho`
+/// does not reach `phở`, and that residue is the ASCII-typing gap the
+/// multilingual plan measures.  Those examples are word-token behaviour: the
+/// default [`crate::Profile::Sag2ZhV1`], which never enters this module, splits
+/// the text per code point, so `ăn` is the tokens `a` and `n` and a one-token
+/// `an` query matches neither.
 pub fn fold_script(language: Language, text: &str) -> String {
     let folded = fold_latin(text);
     match language {

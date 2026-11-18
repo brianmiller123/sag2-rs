@@ -745,9 +745,13 @@ impl CorpusIndex {
                 bm25_rank: rank + 1,
                 bm25_score: row.score,
             });
+            // `id` and `document_id` come from the materialised row, not from
+            // `row`: the ranking read and this body read are separate
+            // statements, so a concurrent rebuild could otherwise pair a
+            // rank-time document id with a body from a later snapshot.
             hits.push(ExpansionHit {
                 id: hit.id,
-                document_id: row.document_id,
+                document_id: hit.document_id,
                 score: row.score,
                 expansion_term: resolved[position].term.clone(),
                 expansion_term_rank: position + 1,

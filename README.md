@@ -223,9 +223,12 @@ word in the body, so `bibliotheque` reaches `bibliothèque`, `reka` reaches
 `remove_diacritics=1` maps a letter carrying a single mark (`á/à/ả/ã/ạ`, `ă`,
 `ơ`, `ư`) to its base letter and leaves a letter carrying two or more (`ỗ`,
 `ờ`, `ữ`) as it is, so `an` reaches `ăn` and `ma` reaches `má`, while `pho`
-does not reach `phở` and `truong` does not reach `trường`.  That residue is the
-gap the plan's batch-2 table measures for ASCII-typed Vietnamese queries (0.716
-R@10 on the default profile).
+does not reach `phở` and `truong` does not reach `trường`.  Those matches were
+probed on the bundled SQLite 3.50.2, and they are word-token behaviour: a
+`sag2-zh-v1` index splits non-ASCII text per code point, so `ăn` is the tokens
+`a` and `n` there and a one-token `an` query matches neither.  That residue is
+the ASCII-typing gap the plan's §5.3 (batch 3, `c46bbf4`) measures for
+Vietnamese: 0.238 R@10 on the default profile, 0.716 on `multilingual-v1-vi`.
 Stripping the marks in `normalize` would still be wrong for Vietnamese: `ma`,
 `má`, `mà`, `mả`, `mã` and `mạ` are six words, and the fold would merge them
 before the index sees them.  That distinction survives in the **token stream**,
