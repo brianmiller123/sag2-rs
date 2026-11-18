@@ -58,9 +58,13 @@ pub struct SearchOptions {
     /// `context` (`sag2.py:939`): `Some` turns on the history branches of the
     /// judge state.
     pub context: Option<SearchContext>,
-    /// How the query becomes the hop-0 FTS5 expression
-    /// ([`QueryMode::Lexical`] unless a word-level analysis profile asks for
-    /// phrase recall).
+    /// How the query becomes the hop-0 FTS5 expression ([`QueryMode`]).
+    ///
+    /// [`QueryMode::Lexical`] is the default and the only mode any gate
+    /// replays; [`QueryMode::Phrase3`] is opt-in and nothing derives it from
+    /// the index profile - a caller that wants phrase recall asks for it here.
+    /// The mode is query-side only: the index is never touched, so switching
+    /// it needs no rebuild.
     pub query_mode: QueryMode,
 }
 

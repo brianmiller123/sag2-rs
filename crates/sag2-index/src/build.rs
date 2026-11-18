@@ -145,16 +145,21 @@ pub fn build(
     );
     let mut db = Connection::open(path)?;
     // Build-only pragmas (P-4): this connection writes one covering
-    // transaction and is then dropped.  `journal_mode=TRUNCATE` keeps that
-    // transaction crash-safe: the rollback pre-images live in the journal file
+    // transaction and is then dropped.  `journal_mode=TRUNCATE` makes that
+    // transaction recoverable: the rollback pre-images live in the journal file
     // (truncated at commit, not deleted), so a process crash or power loss
-    // leaves either the previous commit or a file SQLite rolls back on the
-    // next open — never a half-written database.  A MEMORY journal would drop
-    // those on-disk pre-images entirely and could leave the artifact corrupt
-    // instead.  `temp_store=MEMORY` and the 64 MiB page cache are the parts
-    // that only buy bulk-load speed.  `journal_mode` is connection state, not
-    // a persistent file property (unlike WAL), and no gate compares page
-    // layout or journal mode.
+    // leaves the pair mid-write — recoverable, not consistent on disk.  The
+    // roll-back itself happens on the next **write-capable** open, and only
+    // `build` makes one: every other open this workspace performs (`inspect`,
+    // `CorpusIndex::open`, `verify`, the query pool) is
+    // `SQLITE_OPEN_READ_ONLY`, and SQLite refuses hot-journal play-back on a
+    // read-only pager (`SQLITE_READONLY_ROLLBACK`).  A reader therefore reports
+    // that error and the artifact must be deleted or rebuilt by hand.  A
+    // MEMORY journal would drop those on-disk pre-images entirely and could
+    // leave the artifact corrupt instead.  `temp_store=MEMORY` and the 64 MiB
+    // page cache are the parts that only buy bulk-load speed.  `journal_mode`
+    // is connection state, not a persistent file property (unlike WAL), and no
+    // gate compares page layout or journal mode.
     db.execute_batch(
         "PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
     )?;

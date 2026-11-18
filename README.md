@@ -215,11 +215,17 @@ multilingual profile emits a run's code points *and* the run, so "exactly one
 token in the stream" would score a correctly segmented `bibliothèque` as a
 miss.
 
-Typing without diacritics does not need a fold for French, Polish, Vietnamese or
-the Latin-script profiles batch 4 adds: FTS5 `unicode61` removes diacritics by
+Typing without diacritics does not need a fold for French, Polish or the
+Latin-script profiles batch 4 adds: FTS5 `unicode61` removes diacritics by
 default, and the whole-word token the word run stores is what puts the accented
 word in the body, so `bibliotheque` reaches `bibliothèque`, `reka` reaches
-`řeka`, `osz` reaches `ősz` and `truong dai hoc` reaches `trường đại học`.
+`řeka` and `osz` reaches `ősz`.  That removal is one diacritic deep, not total:
+`remove_diacritics=1` maps a letter carrying a single mark (`á/à/ả/ã/ạ`, `ă`,
+`ơ`, `ư`) to its base letter and leaves a letter carrying two or more (`ỗ`,
+`ờ`, `ữ`) as it is, so `an` reaches `ăn` and `ma` reaches `má`, while `pho`
+does not reach `phở` and `truong` does not reach `trường`.  That residue is the
+gap the plan's batch-2 table measures for ASCII-typed Vietnamese queries (0.716
+R@10 on the default profile).
 Stripping the marks in `normalize` would still be wrong for Vietnamese: `ma`,
 `má`, `mà`, `mả`, `mã` and `mạ` are six words, and the fold would merge them
 before the index sees them.  That distinction survives in the **token stream**,
@@ -327,8 +333,20 @@ agglutinative particles.  On the fixture above Phrase3 never trails Lexical;
 both reach 1.000 on every pack since the `multilingual-v1` profiles gained word
 tokens, so the fixture no longer shows the separation the plan's PUD numbers do.
 
-Use it through the library (`SearchOptions::query_mode`,
-`CorpusIndex::match_query_with`) or the CLI (`--query-mode phrase3`).
+`Phrase3` is **opt-in**: `SearchOptions::default()` and the CLI both start at
+`Lexical`, and nothing derives the mode from the index profile, so it has to be
+requested - `SearchOptions::query_mode` in the library (or
+`CorpusIndex::match_query_with` for the expression alone), or the CLI's
+`--query-mode phrase3`.  It is query-side only: the expression is the only
+thing that changes, so an existing index needs no rebuild.  The mode is what
+recovers non-English recall on a **default-profile** (`sag2-zh-v1`) index, where
+`Lexical`'s per-character `OR` is too broad: the plan's §5.1 PUD baseline table
+(*PUD 基线*, `98385d2`, UD PUD test, 100 content-word queries per language,
+R@10) measures ru 0.160 → 0.989, ar 0.064 → 1.000 and hi 0.130 → 0.933 under
+`Phrase3`.  A `multilingual-v1` index already closes most of that gap with
+`Lexical` alone (ru and ar reach 1.000 in the plan's L1 result table), so the
+flag is the default-profile fallback rather than a multilingual-profile
+requirement.
 
 ## SQLite integration modes
 
@@ -355,7 +373,8 @@ three integration modes:
 
 ```sh
 sag2-cli build --input <jsonl|dir> --output <index> \
-               [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>]
+               [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
+               [--index-workers <n>]
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>]
 ```
@@ -364,7 +383,11 @@ sag2-cli search --index <path> --query <text> \
 object per line) or a directory of UTF-8 files (title = file stem, `path` =
 relative path), and fingerprints the corpus: `sha256` of the file, or of the
 sorted `relpath\0sha256` list for a directory.  `--profile` defaults to
-`sag2-zh-v1`; the identifier is recorded in the index.  `search` opens the
+`sag2-zh-v1`; the identifier is recorded in the index.  `--index-workers <n>`
+(default 1) sets how many workers chunk and tokenise the corpus; it is
+throughput-only, not an analysis option: Gate C builds the same golden corpus at
+`index_workers` 1 and 4 and compares the payload bytes and returned candidates,
+so the parallel build is proven equivalent.  `search` opens the
 index **as the profile it records** and tokenises the query with that same
 pipeline.  Exit codes: `0` success, `3` a usage, build or open failure (the
 message is the typed error, never a panic).

@@ -1,20 +1,21 @@
 #![cfg(feature = "tiktoken")]
 
 //! Search-level behaviour the goldens cannot reach: `max_hops = 0` still calls
-//! the judge (design §8.4), and the multi-turn context branches of the payload
-//! builder (`sag2.py:831-846`), which no fixture exercises.
+//! the judge (design §8.4), the multi-turn context branches of the payload
+//! builder (`sag2.py:831-846`), which no fixture exercises, and a non-default
+//! [`sag2::QueryMode`] reaching the retrieval expression.
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use sag2::{
     search, Answer, BatchedJudge, Candidate, CorpusIndex, Hit, Judge, JudgeError, OracleJudge,
-    Payload, Response, SearchContext, SearchOptions, Transport,
+    Payload, QueryMode, Response, SearchContext, SearchOptions, Transport,
 };
 use sag2_index::{Document, IndexOptions, Profile, RebuildPolicy};
 use sag2_json::Value;
 
-fn corpus() -> [Document<'static>; 5] {
+fn corpus() -> [Document<'static>; 6] {
     [
         Document {
             title: "Anchor",
@@ -43,6 +44,16 @@ fn corpus() -> [Document<'static>; 5] {
         Document {
             title: "Series",
             text: "Series orders the remaining passages.",
+            path: None,
+            idx: None,
+        },
+        // A whitespace-free Han document: the only shape whose `Phrase3`
+        // expression differs from `Lexical` (`phrase_terms` splits on
+        // whitespace first, so an English query's "phrases" dedupe against
+        // its own unigrams).
+        Document {
+            title: "Han",
+            text: "北京大学位于北京市海淀区。",
             path: None,
             idx: None,
         },
@@ -249,4 +260,80 @@ fn context_state_uses_the_history_branches_in_reference_order() {
         .as_str()
         .expect("note")
         .contains("tentative judgments"));
+}
+
+/// `QueryMode::Phrase3` is opt-in (`SearchOptions::default()` is `Lexical`),
+/// and `search` must hand it to `match_query_with` instead of always building
+/// the lexical expression.
+///
+/// The assertion is on the expression's own output, not on a frozen payload: a
+/// whitespace-free Han query is the one shape whose `Phrase3` expression adds a
+/// real phrase term on this fixture, and the resulting score is what separates
+/// the two modes.  Anything that drops the mode (or resets it to `Lexical`)
+/// makes the fixture's scores indistinguishable and fails the test.
+#[test]
+fn phrase3_query_mode_reaches_retrieval() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let query = "北京大学";
+    let lexical = index
+        .match_query_with(QueryMode::Lexical, query)
+        .expect("the lexical expression");
+    let phrase3 = index
+        .match_query_with(QueryMode::Phrase3, query)
+        .expect("the phrase3 expression");
+    assert_ne!(
+        lexical, phrase3,
+        "the fixture must distinguish the two query modes"
+    );
+    // Phrase3's shape: the whole whitespace chunk is one quoted phrase.
+    assert!(
+        phrase3.contains("\"北京 大学 北京大学\"") && !lexical.contains("\"北京 大学"),
+        "unexpected expressions: lexical {lexical:?}, phrase3 {phrase3:?}"
+    );
+
+    let excluded = std::collections::BTreeSet::new();
+    let expected = index
+        .retrieve(&phrase3, &excluded, 100, None)
+        .expect("retrieve the phrase3 expression");
+    let ignored = index
+        .retrieve(&lexical, &excluded, 100, None)
+        .expect("retrieve the lexical expression");
+    assert!(!expected.is_empty(), "the fixture query must match");
+    assert_eq!(expected[0].id, ignored[0].id);
+    assert_ne!(
+        expected[0].score, ignored[0].score,
+        "the phrase term must change the score, or the mode would be unobservable"
+    );
+
+    let judge = BatchedJudge::new(OracleJudge::new());
+    let result = search(
+        &index,
+        &judge,
+        query,
+        &SearchOptions {
+            max_hops: 0,
+            query_mode: QueryMode::Phrase3,
+            ..SearchOptions::default()
+        },
+    )
+    .expect("search");
+    // `baseline` is hop 0's BM25 order before any judge touched it, i.e. what
+    // `retrieve` returned for the expression `search` built.
+    let retrieved: Vec<i64> = result
+        .baseline
+        .iter()
+        .map(|candidate| candidate.hit.id)
+        .collect();
+    assert_eq!(
+        retrieved,
+        expected.iter().map(|hit| hit.id).collect::<Vec<_>>(),
+        "search must retrieve with the phrase3 expression"
+    );
+    assert_eq!(result.baseline[0].hit.score, expected[0].score);
+    assert!(!result.candidates.is_empty());
+    assert!(result
+        .candidates
+        .iter()
+        .all(|candidate| candidate.jev_model.as_deref() == Some("oracle-jev")));
 }

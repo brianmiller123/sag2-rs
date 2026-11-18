@@ -19,7 +19,9 @@ use crate::options;
 
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli search --index <path> --query <text> \
-[--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>]";
+[--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>]\n\
+--query-mode phrase3 is opt-in: phrase terms are added to the query-side \
+expression, the index is unchanged (default lexical)";
 
 /// Run `search`.  Errors are returned as text; the caller prints them and
 /// exits with code 3.
