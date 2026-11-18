@@ -1,0 +1,248 @@
+# sag2-bench
+
+An offline benchmark harness for the SAG2 build and query paths. It answers one
+question — *did this change make the machine do less work?* — with numbers that
+come from two committed revisions measured on one machine, and it deliberately
+refuses to answer any other.
+
+```text
+sag2-bench build  (--input <jsonl|dir> | --synthetic docs=N,words=M[,seed=S]) --output <dir> [options]
+sag2-bench query  --index <path> --queries <tsv> [options]
+sag2-bench recall --index <path> --qrels <tsv> [options]
+```
+
+`--help` on any subcommand prints the authoritative option list. The harness has
+**no external dependencies** — only `sag2` by path — and every run works offline
+(`cargo build --offline`).
+
+## What each subcommand measures
+
+### `build`
+
+Builds a corpus into a fresh index `--repeat` times (the first pass is warmup and
+is discarded) and reports, per repeat:
+
+| metric | meaning |
+|---|---|
+| `wall_ms` | wall clock for the build of one index |
+| `documents`, `chunks`, `freq_keys` | deterministic counts from the public corpus API |
+| `index_bytes` | bytes the index occupies on disk |
+| `rss_peak_kib` | absolute peak RSS (`VmHWM`), so it never decreases |
+| `rss_hwm_growth_kib` | how much the peak grew during that repeat (legitimately `0` once nothing new peaks) |
+
+The deterministic counts are compared against the warmup. A difference prints
+`DETERMINISM: MISMATCH` and exits `3`: a rebuild that produces a different index
+is a correctness regression, not a measurement. `--repeat 1` has nothing to
+compare and says so.
+
+`--keep` keeps the last index at `<output>/index/` so `query` and `recall` can
+use it. The index **file** is `<output>/index/index.sqlite`; `--index` wants the
+file, not the directory.
+
+### `query`
+
+Runs a query set against an existing index. One warmup pass over the whole set is
+discarded, then `--repeat` measured passes are timed. Per query it reports
+nearest-rank `p50_ms`/`p95_ms`, `hops` (distinct hop labels in the trace), the
+mean `retrieval_count`, the `expansion_queries` total, `judge_candidates`, and
+the mean `elapsed_ms` the library itself reported. The `# qps` metadata line is
+total measured query executions over summed measured wall time.
+
+Counts are deterministic and are checked for drift across passes; a drift exits
+`3` rather than reporting the first pass.
+
+### `recall`
+
+Scores a qrels file against the ranked lists the search loop produces: `R@k`
+for every requested cutoff and `MRR@k` at the largest cutoff, per language, once
+for the fused list and once for the hop-0 baseline. Each query is scored once;
+consecutive repeats of the same document are collapsed first.
+
+**Relevance is keyed by `document_id`** — the corpus build-order position, not a
+path — because `Hit` exposes no path and `source_files.path` has no public
+reader. Reordering the corpus invalidates a qrels file. `--match title` compares
+exact `Hit.title` values instead.
+
+## What it deliberately does not do
+
+- **No cold cache.** Every number is warm-page-cache, warm-process. Dropping the
+  page cache needs root and a controlled machine; a `build` that reads the same
+  files twice is not comparable to one that reads them once. Compare revisions,
+  never machines.
+- **No page-cache control, no CPU pinning, no isolation.** These are the
+  caller's job (`taskset`, a quiet machine). The harness reports what it saw.
+- **No latency assertions and no CI gating.** Wall clock on a shared machine
+  moves by tens of percent between runs; a threshold would encode the machine,
+  not the code. Only the deterministic quantities (counts, bytes, metric maths)
+  are assertable, and only those are asserted in tests.
+- **No single published number.** A lone timing is not a result. Protocol:
+  discard one warmup pass, collect `--repeat` samples (default 3), and report
+  min/median/max. Anything below the observed spread is noise.
+- **No relevance claim.** `query` and `recall` drive the real search loop with
+  `RankJudge`, a deterministic stub that scores candidate *i* of *n* as
+  `1.0 - i/n` and makes no model call. `R@k` under it measures the search loop's
+  ordering, not retrieval quality. `judge_candidates` (how many candidates were
+  scored) is the honest judge-path counter; token and batch totals are not.
+
+## Why zero dependencies, and why no library counters
+
+`criterion` is not vendored and the point of the harness is to run on an *old*
+revision: `ab.sh` copies this crate into a worktree at the base revision, where
+only the API subset both revisions share exists. A crate with `sag2` as its only
+dependency resolves offline anywhere the library itself builds. The TSV outputs
+are machine-readable already; `awk` is enough for the comparison table.
+
+There is no instrumentation inside the library (plan decision DB-4). The most
+valuable counter — rows materialised per hop (audit finding Q-1) — stopped being
+observable once the fix landed: the waste *was* building ~2000 rows and keeping
+~100, so after the fix the number is 100 by construction and a trace counter
+cannot attribute time. Instrumenting the hot path would also touch the bytes the
+gates pin. What remains measurable from public API only is:
+
+- latency (`SearchResult.elapsed_ms`, outer wall clock, p50/p95, QPS),
+- peak RSS and index bytes,
+- `RetrievalTrace.count`, `expansion_queries.len()`, the distinct hops,
+- `JudgeTrace.count` (candidates scored).
+
+That is the trade: counts and latency, no per-instruction attribution. If
+latency noise ever swallows the signal, a feature-gated counter is the escape
+hatch, and it is a new decision, not a silent one.
+
+## Profiles
+
+`--profile` accepts the identifiers `Profile::from_str` accepts:
+
+- `sag2-zh-v1` — the certified reference pipeline (NFKC + lower + jieba with the
+  post-rules and stopword filter). This is the default and the stream the
+  goldens pin.
+- `multilingual-v1-<language>` — the word-level pipeline for that language:
+  `ja`, `ko`, `th`, `ar`, `ru`, `el`, `vi`, `de`, `fr`, `pl`, `hi`, `he`, `it`,
+  `es`, `ro`, `nl`, `sv`, `da`, `nb`, `pt`, `cs`, `sr`, `et`, `hu`, `fi`, `tr`,
+  `mt`, `bg`, `uk`, `other`.
+
+Any other string is an error: a profile the build cannot name is a provenance
+mismatch, never a default. Building with a profile and querying with a different
+one is not a valid comparison.
+
+## TSV formats
+
+`build` (`--format tsv`, the default):
+
+```text
+# sag2-bench build
+# corpus: synthetic docs=200 words=60 seed=7
+# fingerprint: synthetic:docs=200,words=60,seed=7
+# profile: sag2-zh-v1
+metric	repeat	value
+wall_ms	warmup	167.126
+documents	warmup	200
+chunks	warmup	200
+freq_keys	warmup	2008
+index_bytes	warmup	376832
+rss_peak_kib	warmup	59908
+rss_hwm_growth_kib	warmup	54248
+wall_ms	r1	56.237
+...
+wall_ms	r2	56.231
+...
+wall_ms	summary_n	2
+wall_ms	summary_min	56.231
+wall_ms	summary_median	56.234
+wall_ms	summary_max	56.237
+wall_ms	summary_mean	56.234
+index: target/bench-probe/b/index/index.sqlite
+DETERMINISM: OK (samples compared: 2; documents=200 chunks=200 freq_keys=2008 index_bytes=376832)
+```
+
+`#` lines are metadata; the body is `metric<TAB>repeat<TAB>value`, with
+`repeat` ∈ `warmup | r1..rN | summary_*`. Everything after the header is machine
+readable. The trailing `index:`/`DETERMINISM:` lines are for humans.
+
+`query`:
+
+```text
+# qps: 393.537
+qid	query	hops	p50_ms	p95_ms	retrieval_count	expansion_queries	judge_candidates	elapsed_ms
+de-a	leuchtturm schimmert	3.000	2.392	6.383	4.000	40.000	26.000	3.333
+...
+mean	-	2.667	1.570	4.521	3.722	28.167	19.583	2.028
+```
+
+`--queries` expects `qid<TAB>query`; `#` comments and blank lines are skipped.
+
+`recall`:
+
+```text
+scope	ranked	n	R@1	R@2	R@5	R@10	MRR@10
+total	fused	12	0.291667	0.416667	0.638889	0.777778	0.833333
+total	baseline	12	0.291667	0.416667	0.638889	0.777778	0.833333
+```
+
+`--qrels` expects `qid<TAB>query<TAB>docid[,docid...][<TAB>lang]`; with
+`--match title` the third column holds exact titles separated by `|`.
+
+## Against a real corpus
+
+```bash
+# 1. index it once, keeping the index for the query phases
+target/release/sag2-bench build \
+  --input data/pud/corpus --repeat 3 --keep \
+  --output target/bench/pud --format tsv
+
+# 2. the same qrels over two query modes
+target/release/sag2-bench query \
+  --index target/bench/pud/index/index.sqlite \
+  --queries data/pud/queries.tsv --max-hops 2 --repeat 5 --format tsv
+target/release/sag2-bench recall \
+  --index target/bench/pud/index/index.sqlite \
+  --qrels data/pud/qrels.tsv --k 1,5,10 --max-hops 0 --format tsv
+```
+
+Use `--input golden/sources` (directory loader, fingerprint identical to
+`sag2-cli build`) when you want the same bytes the CLI builds, and `--synthetic`
+when you want a corpus whose size you control. Recall cutoffs above `--max-hops 0`
+pull in candidates your qrels never saw, so only compare `R@k` runs that share
+`--max-hops`.
+
+## A/B: two revisions on one machine
+
+```bash
+bash crates/sag2-bench/ab.sh 78bfdf9 5d7b6c6   # writes target/bench-ab/report.md
+bash crates/sag2-bench/ab.sh 5d7b6c6 5d7b6c6   # the same revision twice = the noise band
+```
+
+The script refuses a dirty tree (two committed states are the point; untracked
+`target/`, `vendor/` and `.cargo/` artifacts only warn), adds one detached
+worktree per revision under `target/bench-ab/` with its own
+`CARGO_TARGET_DIR`, copies this crate in (it does not exist at old revisions) and
+inserts its workspace member line — verified, because a silent miss would build
+another crate — then builds both offline in release mode and runs one identical
+command matrix against each binary. Worktrees are re-created on every run, so a
+re-run is idempotent.
+
+The report has one table per workload with `base | head | delta | delta% |
+noise`:
+
+- `base`/`head` are the median of the samples of that revision (build: the
+  `--repeat` measured passes; query: the whole command run three times, because
+  QPS is a single aggregate per invocation).
+- `delta` is `head − base`; `delta%` is relative to base.
+- `noise` is each revision's min–max and `(max−min)/median` as a band. The band
+  used for judging is the larger of the two revisions'.
+
+**Reading it:** if `|delta%|` is inside the band, the cell says `(noise)` and
+there is no result — the two revisions differ by less than the machine differs
+from itself. A `(head 78bfdf9, head 78bfdf9)` self-comparison is the only honest
+calibration of that band; run it before believing any win.
+
+One metric cannot be judged this way: `rss_peak_kib` is a high-water mark, so it
+never decreases inside a process and repeats cannot spread it. Read its delta as
+a single observation and quantify the cross-process spread with the
+self-comparison.
+
+## Reproduce
+
+```bash
+cargo test --offline -p sag2-bench          # metric maths, recall fixture, determinism
+bash crates/sag2-bench/ab.sh <base> <head>  # numbers in target/bench-ab/report.md
+```
