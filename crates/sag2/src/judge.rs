@@ -14,7 +14,7 @@
 //! string inside the payload), and `estimated_input_tokens`.
 
 #[cfg(feature = "tiktoken")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "tiktoken")]
 use std::sync::Mutex;
 
@@ -71,6 +71,21 @@ pub trait Judge: Send + Sync {
         evidence: &[Candidate],
         context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError>;
+
+    /// [`score`](Self::score) for a caller that hands over the candidate list.
+    ///
+    /// `search` owns the pool it scored, so the default takes it by value and
+    /// forwards; [`BatchedJudge`] overrides this to set `jev_score` in place
+    /// instead of cloning each candidate's chunk.
+    fn score_owned(
+        &self,
+        query: &str,
+        candidates: Vec<Candidate>,
+        evidence: &[Candidate],
+        context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        self.score(query, &candidates, evidence, context)
+    }
 }
 
 /// A failure of the judge.  Transport retry classes belong to P3; the payload
@@ -174,16 +189,17 @@ pub struct Payload {
     pub model: String,
     /// The compact JSON state, carried as a string exactly like the reference.
     pub state: String,
-    /// `candidate_{id}` -> question, in candidate order.
-    pub questions: Vec<(String, Question)>,
+    /// `candidate_{id}` -> question value, in candidate order.  Each value is
+    /// built once and reused for its token estimate and its wire bytes.
+    pub questions: Vec<(String, Value)>,
 }
 
 #[cfg(feature = "tiktoken")]
 impl Payload {
     fn to_value(&self) -> Value {
-        let mut questions = Object::new();
-        for (key, question) in &self.questions {
-            questions.insert(key.clone(), question.to_value());
+        let mut questions = Object::with_capacity(self.questions.len());
+        for (key, value) in &self.questions {
+            questions.insert(key.clone(), value.clone());
         }
         let mut object = Object::new();
         object.insert("model", Value::Str(self.model.clone()));
@@ -447,6 +463,21 @@ fn question(candidate: &Candidate) -> Question {
     }
 }
 
+/// The `candidate_title` of a built question value.
+#[cfg(feature = "tiktoken")]
+fn question_title(question: &Value) -> Option<&str> {
+    let Value::Object(object) = question else {
+        return None;
+    };
+    let Some(Value::Object(instructions)) = object.get("instructions") else {
+        return None;
+    };
+    match instructions.get("candidate_title") {
+        Some(Value::Str(title)) => Some(title),
+        _ => None,
+    }
+}
+
 #[cfg(feature = "tiktoken")]
 impl<T: Transport> Judge for BatchedJudge<T> {
     fn score(
@@ -456,14 +487,26 @@ impl<T: Transport> Judge for BatchedJudge<T> {
         evidence: &[Candidate],
         context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        self.score_owned(query, candidates.to_vec(), evidence, context)
+    }
+
+    fn score_owned(
+        &self,
+        query: &str,
+        candidates: Vec<Candidate>,
+        evidence: &[Candidate],
+        context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
         let state = self.state(query, evidence, context);
         let state_tokens = self.token_count(&state) + STATE_OVERHEAD;
-        let mut batches: Vec<(Vec<(String, Question)>, usize)> = Vec::new();
-        let mut questions: Vec<(String, Question)> = Vec::new();
+        let judgments = candidates.len();
+        let mut batches: Vec<(Vec<(String, Value)>, usize)> = Vec::new();
+        let mut questions: Vec<(String, Value)> = Vec::new();
         let mut estimated = state_tokens;
-        for candidate in candidates {
-            let question = question(candidate);
-            let tokens = self.token_count(&compact_json(&question.to_value())) + QUESTION_OVERHEAD;
+        for candidate in &candidates {
+            // One `Value` per candidate: measured here, sent below.
+            let question = question(candidate).to_value();
+            let tokens = self.token_count(&compact_json(&question)) + QUESTION_OVERHEAD;
             if state_tokens + tokens > CONTEXT_BUDGET {
                 return Err(JudgeError::Contract {
                     detail: format!(
@@ -485,7 +528,7 @@ impl<T: Transport> Judge for BatchedJudge<T> {
             batches.push((questions, estimated));
         }
 
-        let mut answers: Vec<(String, (f64, String))> = Vec::new();
+        let mut answers: HashMap<String, (f64, String)> = HashMap::new();
         let mut details: Vec<BatchDetail> = Vec::new();
         for (questions, estimated) in batches {
             let payload = Payload {
@@ -520,7 +563,7 @@ impl<T: Transport> Judge for BatchedJudge<T> {
                         detail: "Jev returned an invalid noul score".to_owned(),
                     });
                 }
-                answers.push((key.clone(), (answer.noul, response.model.clone())));
+                answers.insert(key.clone(), (answer.noul, response.model.clone()));
             }
             details.push(BatchDetail {
                 candidate_count: payload.questions.len(),
@@ -534,29 +577,23 @@ impl<T: Transport> Judge for BatchedJudge<T> {
             });
         }
 
-        let find = |id: i64| {
-            let key = format!("candidate_{id}");
-            answers
-                .iter()
-                .find(|(existing, _)| *existing == key)
-                .map(|(_, value)| value.clone())
-        };
         let mut scored = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            let (score, model) = find(candidate.hit.id).ok_or_else(|| JudgeError::Contract {
+            let key = format!("candidate_{}", candidate.hit.id);
+            let (score, model) = answers.remove(&key).ok_or_else(|| JudgeError::Contract {
                 detail: format!("Jev returned no answer for candidate {}", candidate.hit.id),
             })?;
             scored.push(Candidate {
                 jev_score: score,
                 jev_model: Some(model),
-                ..candidate.clone()
+                ..candidate
             });
         }
         Ok((
             scored,
             RoundUsage {
                 requests: details.iter().map(|detail| detail.request_attempts).sum(),
-                judgments: candidates.len(),
+                judgments,
                 input_tokens: details.iter().map(|detail| detail.input_tokens).sum(),
                 output_tokens: details.iter().map(|detail| detail.output_tokens).sum(),
                 batches: details,
@@ -620,25 +657,24 @@ impl Transport for OracleJudge {
             .unwrap_or_default();
         let mut answers = Vec::with_capacity(payload.questions.len());
         for (key, question) in &payload.questions {
-            let title = question.instructions.candidate_title.as_str();
-            let score = match title {
-                "Anchor" => 0.8,
-                "Multiple" => {
+            let score = match question_title(question) {
+                Some("Anchor") => 0.8,
+                Some("Multiple") => {
                     if evidence.iter().any(|title| title == "Anchor") {
                         0.95
                     } else {
                         0.1
                     }
                 }
-                "Bridge" => {
+                Some("Bridge") => {
                     if evidence.iter().any(|title| title == "Multiple") {
                         0.99
                     } else {
                         0.05
                     }
                 }
-                "High" => 0.7,
-                "Series" => 0.08,
+                Some("High") => 0.7,
+                Some("Series") => 0.08,
                 _ => 0.01,
             };
             answers.push((

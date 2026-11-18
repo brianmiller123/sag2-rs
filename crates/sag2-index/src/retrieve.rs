@@ -30,6 +30,11 @@ pub const SAG_STATS_SQL: &str =
 const CHUNKS_SQL: &str = "SELECT id,document_id,title,heading,content,full_doc,spans,characters,\
                           source_id FROM chunks WHERE id IN (SELECT value FROM json_each(?))";
 
+/// The projection `retrieve_expansion` needs to interleave on, without the row
+/// body (`retrieve.rs` Q-1).
+const CHUNK_DOCUMENTS_SQL: &str =
+    "SELECT id,document_id FROM chunks WHERE id IN (SELECT value FROM json_each(?))";
+
 /// A retrieved chunk with its BM25 score (`sag2.py:525-532`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
@@ -192,6 +197,21 @@ pub(crate) fn pruned_sql() -> String {
     BASE_SQL.replace(PRUNE_NEEDLE, PRUNE_REPLACEMENT)
 }
 
+/// One ranked row without the chunk body: `(id, document_id, score)`.
+///
+/// `retrieve_expansion` interleaves on these triples and materialises only the
+/// rows it keeps, so the discarded rows never decode `content`, `full_doc` or
+/// `spans`.  `score` is the per-term `sag_bm25` value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RankedRow {
+    /// The chunk id (`chunk_fts.rowid`).
+    pub(crate) id: i64,
+    /// The document the chunk belongs to.
+    pub(crate) document_id: i64,
+    /// The per-term `sag_bm25` score.
+    pub(crate) score: f64,
+}
+
 /// `sag2.py:525-532`: read the `chunks` rows for `ranked` and attach scores.
 pub(crate) fn materialize(db: &Connection, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
     if ranked.is_empty() {
@@ -199,7 +219,7 @@ pub(crate) fn materialize(db: &Connection, ranked: &[(i64, f64)]) -> Result<Vec<
     }
     let ids: Vec<Value> = ranked.iter().map(|(id, _)| Value::Int(*id)).collect();
     let ids_json = compact_json(&Value::Array(ids));
-    let mut statement = db.prepare(CHUNKS_SQL)?;
+    let mut statement = db.prepare_cached(CHUNKS_SQL)?;
     let mut rows = statement.query([ids_json])?;
     let mut by_id = HashMap::with_capacity(ranked.len());
     while let Some(row) = rows.next()? {
@@ -230,6 +250,39 @@ pub(crate) fn materialize(db: &Connection, ranked: &[(i64, f64)]) -> Result<Vec<
         hits.push(hit);
     }
     Ok(hits)
+}
+
+/// [`materialize`] without the row body: the interleaver needs only
+/// `id`/`document_id`/`score`.
+///
+/// The light `chunks` projection keeps the ranked order and still reports a
+/// ranked id that has no row as [`QueryError::MissingChunk`], exactly like
+/// [`materialize`]; only the columns that would be discarded are never read.
+pub(crate) fn rank_rows(
+    db: &Connection,
+    ranked: &[(i64, f64)],
+) -> Result<Vec<RankedRow>, QueryError> {
+    if ranked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Value> = ranked.iter().map(|(id, _)| Value::Int(*id)).collect();
+    let ids_json = compact_json(&Value::Array(ids));
+    let mut statement = db.prepare_cached(CHUNK_DOCUMENTS_SQL)?;
+    let mut rows = statement.query([ids_json])?;
+    let mut by_id = HashMap::with_capacity(ranked.len());
+    while let Some(row) = rows.next()? {
+        by_id.insert(row.get::<_, i64>(0)?, row.get::<_, i64>(1)?);
+    }
+    let mut ranked_rows = Vec::with_capacity(ranked.len());
+    for (id, score) in ranked {
+        let document_id = *by_id.get(id).ok_or(QueryError::MissingChunk(*id))?;
+        ranked_rows.push(RankedRow {
+            id: *id,
+            document_id,
+            score: *score,
+        });
+    }
+    Ok(ranked_rows)
 }
 
 #[cfg(test)]

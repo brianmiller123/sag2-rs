@@ -22,11 +22,13 @@ mod retrieve;
 mod signature;
 mod statistics;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sag2_json::{compact_json, Value};
+
+use crate::retrieve::RankedRow;
 
 pub use build::{BuildError, Document};
 pub use expand::{
@@ -102,6 +104,59 @@ pub fn sqlite_version() -> &'static str {
     rusqlite::version()
 }
 
+/// The tokeniser memo capacity (`sag2.py:69` `lru_cache(maxsize=8192)`).
+const TOKEN_CACHE_ENTRIES: usize = 8192;
+
+/// One memo key: the index's analysis identity plus the input text.
+///
+/// The identity is the analysis profile id and dictionary fingerprint the index
+/// was opened with, so two indexes over different pipelines never share a
+/// vector even if they shared one process.
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct TokenCacheKey {
+    identity: Arc<str>,
+    text: String,
+}
+
+/// A bounded memo over the query-side tokeniser.
+///
+/// The token vector is a pure function of `(profile, dictionary, text)`, so a
+/// hit is bit-identical to an uncached call; eviction is FIFO because the cache
+/// only affects how often the pipeline runs, never what it returns.
+struct TokenCache {
+    capacity: usize,
+    entries: HashMap<TokenCacheKey, Arc<Vec<String>>>,
+    order: VecDeque<TokenCacheKey>,
+}
+
+impl TokenCache {
+    fn new(capacity: usize) -> Self {
+        TokenCache {
+            capacity,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &TokenCacheKey) -> Option<Arc<Vec<String>>> {
+        self.entries.get(key).map(Arc::clone)
+    }
+
+    fn put(&mut self, key: TokenCacheKey, tokens: Arc<Vec<String>>) {
+        if self.capacity == 0 || self.entries.contains_key(&key) {
+            return;
+        }
+        self.entries.insert(key.clone(), tokens);
+        self.order.push_back(key);
+        while self.entries.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
 /// One opened index: statistics, a read-only connection pool, the signature it
 /// was validated against and the analysis profile it was built with
 /// (`sag2.py:174-206` `CorpusIndex`).
@@ -117,6 +172,11 @@ pub struct CorpusIndex {
     pool: pool::QueryPool,
     /// `self.frequencies`, the mutable frequency memo (`sag2.py:551-583`).
     frequencies: Mutex<BTreeMap<String, i64>>,
+    /// The analysis identity every [`TokenCacheKey`] carries.
+    token_identity: Arc<str>,
+    /// The query-side tokeniser memo (`sag2.py:69`), shared by every thread
+    /// that queries this index.
+    token_cache: Mutex<TokenCache>,
     /// `self.name_pattern`, compiled on first use from the corpus aliases.
     name_pattern: OnceLock<Option<expand::NamePattern>>,
 }
@@ -131,6 +191,11 @@ impl CorpusIndex {
         pool: pool::QueryPool,
     ) -> Self {
         let frequencies = statistics.frequencies.clone();
+        let token_identity: Arc<str> =
+            match dictionary.as_deref().map(DictionaryAnalysis::fingerprint) {
+                Some(fingerprint) => format!("{profile}|{fingerprint}").into(),
+                None => format!("{profile}|").into(),
+            };
         CorpusIndex {
             path,
             signature,
@@ -139,6 +204,8 @@ impl CorpusIndex {
             statistics,
             pool,
             frequencies: Mutex::new(frequencies),
+            token_identity,
+            token_cache: Mutex::new(TokenCache::new(TOKEN_CACHE_ENTRIES)),
             name_pattern: OnceLock::new(),
         }
     }
@@ -173,14 +240,36 @@ impl CorpusIndex {
             .map(DictionaryAnalysis::fingerprint)
     }
 
-    /// Tokenise `text` with this index's own pipeline.
+    /// Tokenise `text` with this index's own pipeline, memoised per index.
     ///
     /// This is the only query-side tokenisation entry point: it uses the
     /// dictionary opened for the index, so name repair, query construction and
     /// `expansion_terms` cannot drift from the stored token stream.  The only
-    /// failure is the dictionary itself.
-    pub(crate) fn tokenize(&self, text: &str) -> Result<Vec<String>, AnalysisError> {
-        sag2_core::tokenize_with_segmenter(self.profile, text, self.dictionary.as_deref())
+    /// failure is the dictionary itself; a cached hit returns the same vector
+    /// the pipeline produced and allocates nothing beyond the key.
+    pub(crate) fn tokenize(&self, text: &str) -> Result<Arc<Vec<String>>, AnalysisError> {
+        let key = TokenCacheKey {
+            identity: Arc::clone(&self.token_identity),
+            text: text.to_owned(),
+        };
+        if let Some(cached) = self
+            .token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+        {
+            return Ok(cached);
+        }
+        let tokens = Arc::new(sag2_core::tokenize_with_segmenter(
+            self.profile,
+            text,
+            self.dictionary.as_deref(),
+        )?);
+        self.token_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .put(key, Arc::clone(&tokens));
+        Ok(tokens)
     }
 
     /// Corpus statistics loaded from `index_statistics`.
@@ -214,5 +303,26 @@ impl CorpusIndex {
         ));
         self.pool
             .retrieve(expression, &excluded_ids, &excluded_json, limit, term)
+    }
+
+    /// [`retrieve`](Self::retrieve) without the row body: the per-term
+    /// `retrieve_expansion` ranking (`retrieve.rs` Q-1).
+    ///
+    /// Same SQL, `LIMIT`, order, exclusion and snapshot as [`retrieve`]; the
+    /// returned rows carry `id`, `document_id` and the score only, so the
+    /// interleave can discard most of them without decoding a chunk body.
+    pub(crate) fn retrieve_rows(
+        &self,
+        expression: &str,
+        excluded: &BTreeSet<i64>,
+        limit: usize,
+        term: Option<&str>,
+    ) -> Result<Vec<RankedRow>, QueryError> {
+        let excluded_ids: Vec<i64> = excluded.iter().copied().collect();
+        let excluded_json = compact_json(&Value::Array(
+            excluded_ids.iter().copied().map(Value::Int).collect(),
+        ));
+        self.pool
+            .retrieve_rows(expression, &excluded_ids, &excluded_json, limit, term)
     }
 }

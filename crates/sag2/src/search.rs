@@ -15,7 +15,7 @@
 //!
 //! `max_hops = 0` still scores once (`sag2.py:1007`); see design §8.4.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use crate::judge::{BatchDetail, Judge, JudgeError, RoundUsage};
@@ -227,12 +227,14 @@ impl From<DppError> for SearchError {
 /// (a key keeps its first position when its value is replaced).
 struct IdMap {
     entries: Vec<(i64, Candidate)>,
+    positions: HashMap<i64, usize>,
 }
 
 impl IdMap {
     fn new() -> Self {
         IdMap {
             entries: Vec::new(),
+            positions: HashMap::new(),
         }
     }
 
@@ -243,13 +245,13 @@ impl IdMap {
     }
 
     fn insert(&mut self, candidate: Candidate) {
-        match self
-            .entries
-            .iter_mut()
-            .find(|(id, _)| *id == candidate.hit.id)
-        {
-            Some((_, existing)) => *existing = candidate,
-            None => self.entries.push((candidate.hit.id, candidate)),
+        let id = candidate.hit.id;
+        match self.positions.get(&id) {
+            Some(&position) => self.entries[position].1 = candidate,
+            None => {
+                self.positions.insert(id, self.entries.len());
+                self.entries.push((id, candidate));
+            }
         }
     }
 
@@ -264,7 +266,7 @@ impl IdMap {
     }
 
     fn contains(&self, id: i64) -> bool {
-        self.entries.iter().any(|(existing, _)| *existing == id)
+        self.positions.contains_key(&id)
     }
 
     fn values(&self) -> impl Iterator<Item = &Candidate> {
@@ -274,9 +276,10 @@ impl IdMap {
 
 /// `sorted(retained.values(), key=lambda c: (-c["jev_score"],
 /// -c["fusion_score"], c["id"]))`.  `slice::sort_by` is stable, like
-/// Python's `list.sort`.
-fn ranked(retained: &IdMap) -> Vec<Candidate> {
-    let mut candidates: Vec<Candidate> = retained.values().cloned().collect();
+/// Python's `list.sort`.  Returns references so the caller clones only the
+/// candidates it keeps.
+fn ranked(retained: &IdMap) -> Vec<&Candidate> {
+    let mut candidates: Vec<&Candidate> = retained.values().collect();
     candidates.sort_by(|left, right| {
         right
             .jev_score
@@ -293,19 +296,35 @@ fn ranked(retained: &IdMap) -> Vec<Candidate> {
     candidates
 }
 
-/// `{c["id"]: c for c in [*a, *b]}.values()`: `a`'s order, then `b`'s new ids.
-fn merged(first: &[Candidate], second: &[Candidate]) -> Vec<Candidate> {
-    let mut map = IdMap::from_candidates(first.iter().cloned());
-    map.extend(second.iter().cloned());
-    map.entries.into_iter().map(|(_, c)| c).collect()
+/// `{c["id"]: c for c in [*a, *b]}.values()`: `a`'s order, then `b`'s new ids,
+/// with a duplicate keeping its first position and the later value.
+fn merged<'a>(
+    first: impl IntoIterator<Item = &'a Candidate>,
+    second: impl IntoIterator<Item = &'a Candidate>,
+) -> Vec<&'a Candidate> {
+    let mut positions: HashMap<i64, usize> = HashMap::new();
+    let mut merged: Vec<&Candidate> = Vec::new();
+    for candidate in first.into_iter().chain(second) {
+        match positions.get(&candidate.hit.id) {
+            Some(&position) => merged[position] = candidate,
+            None => {
+                positions.insert(candidate.hit.id, merged.len());
+                merged.push(candidate);
+            }
+        }
+    }
+    merged
 }
 
 /// The pool of a non-zero hop.
 fn merged_pool(protected: &IdMap, carried: &IdMap, candidates: &[Candidate]) -> Vec<Candidate> {
-    let mut map = IdMap::from_candidates(protected.values().cloned());
-    map.extend(carried.values().cloned());
-    map.extend(candidates.iter().cloned());
-    map.entries.into_iter().map(|(_, c)| c).collect()
+    merged(
+        protected.values(),
+        carried.values().chain(candidates.iter()),
+    )
+    .into_iter()
+    .cloned()
+    .collect()
 }
 
 fn seeds(frontier: &[Candidate]) -> Vec<Seed> {
@@ -422,32 +441,34 @@ pub fn search(
             protected = IdMap::from_candidates(candidates.iter().take(5).cloned());
         }
         carried.extend(frontier.iter().cloned());
-        let mut pool = if hop > 0 {
-            merged_pool(&protected, &carried, &candidates)
-        } else {
-            candidates.clone()
-        };
         let mut evidence = if hop > 0 {
             merged(
-                &carried.values().cloned().collect::<Vec<_>>(),
-                &candidates[..options.seed_k.min(candidates.len())],
+                carried.values(),
+                candidates[..options.seed_k.min(candidates.len())].iter(),
             )
+            .into_iter()
+            .cloned()
+            .collect()
         } else {
             Vec::new()
         };
+        let mut pool = if hop > 0 {
+            merged_pool(&protected, &carried, &candidates)
+        } else {
+            // Hop 0 has no other reader of the list: it moves into the pool.
+            candidates
+        };
         if hop == 2 {
-            let carried_candidates: Vec<Candidate> = pool
+            let carried_candidates: Vec<&Candidate> = pool
                 .iter()
                 .filter(|candidate| latest.contains(candidate.hit.id))
-                .cloned()
                 .collect();
-            let incoming: Vec<Candidate> = pool
+            let incoming: Vec<&Candidate> = pool
                 .iter()
                 .filter(|candidate| !latest.contains(candidate.hit.id))
                 .take(20)
-                .cloned()
                 .collect();
-            let mut previous: Vec<Candidate> = latest.values().cloned().collect();
+            let mut previous: Vec<&Candidate> = latest.values().collect();
             previous.sort_by(|left, right| {
                 right
                     .jev_score
@@ -455,36 +476,41 @@ pub fn search(
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| left.hit.id.cmp(&right.hit.id))
             });
-            let history = merged(&carried_candidates, &previous);
+            let history = merged(carried_candidates.iter().copied(), previous.iter().copied());
             let keep = pool.len().saturating_sub(incoming.len()).min(history.len());
-            let mut next = history[..keep].to_vec();
-            next.extend(incoming);
+            let mut next: Vec<Candidate> = history[..keep]
+                .iter()
+                .map(|candidate| (*candidate).clone())
+                .collect();
+            next.extend(incoming.iter().map(|candidate| (*candidate).clone()));
             pool = next;
             evidence = ranked(&retained)
                 .into_iter()
                 .take(10)
-                .map(|mut candidate| {
+                .map(|candidate| {
+                    let mut candidate = candidate.clone();
                     candidate.previous_jev_score = Some(candidate.jev_score);
                     candidate
                 })
                 .collect();
         }
         let (scored, round_usage) =
-            judge.score(query, &pool, &evidence, options.context.as_ref())?;
-        latest.extend(scored.iter().cloned());
-        accumulate(&mut usage, hop, &round_usage);
-        retained = IdMap::from_candidates(scored.iter().cloned());
+            judge.score_owned(query, pool, &evidence, options.context.as_ref())?;
+        let judged = scored.len();
         for candidate in &scored {
             seen.insert(candidate.hit.id);
         }
+        retained = IdMap::from_candidates(scored.iter().cloned());
+        latest.extend(scored);
+        accumulate(&mut usage, hop, &round_usage);
         trace.push(TraceEntry::Judge(JudgeTrace {
             hop,
-            count: scored.len(),
+            count: judged,
             carried_seed_count: carried.len(),
             protected_bm25_count: protected.len(),
             evidence_ids: evidence.iter().map(|candidate| candidate.hit.id).collect(),
             scores: ranked(&retained)
-                .iter()
+                .into_iter()
                 .map(|candidate| TraceScore {
                     id: candidate.hit.id,
                     score: candidate.jev_score,
@@ -496,6 +522,7 @@ pub fn search(
             .into_iter()
             .filter(|candidate| !expanded.contains(&candidate.hit.id))
             .take(options.seed_k)
+            .cloned()
             .collect();
         expanded.extend(frontier.iter().map(|candidate| candidate.hit.id));
     }
@@ -527,14 +554,19 @@ fn finish(
     started: Instant,
     options: &SearchOptions,
 ) -> Result<SearchResult, SearchError> {
-    let final_candidates: Vec<Candidate> = ranked(retained)
-        .into_iter()
-        .take(options.candidate_k)
+    let ordered = ranked(retained);
+    let take = ordered.len().min(options.candidate_k);
+    let head = take.min(10);
+    let mut reordered: Vec<Candidate> = ordered[..head]
+        .iter()
+        .map(|candidate| (*candidate).clone())
         .collect();
-    let head = final_candidates.len().min(10);
-    let mut reordered = final_candidates[..head].to_vec();
     rank_dpp(&mut reordered, &index.statistics().diversity_idf)?;
-    reordered.extend(final_candidates[head..].iter().cloned());
+    reordered.extend(
+        ordered[head..take]
+            .iter()
+            .map(|candidate| (*candidate).clone()),
+    );
     Ok(SearchResult {
         candidates: reordered,
         baseline,

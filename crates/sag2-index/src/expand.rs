@@ -27,7 +27,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::pool::QUERY_WORKERS;
-use crate::retrieve::QueryError;
+use crate::retrieve::{QueryError, RankedRow};
 use crate::CorpusIndex;
 
 /// `sag2.py:590,612` `" ".join(tokenize(...))`, with the index's own pipeline.
@@ -274,14 +274,19 @@ impl NamePattern {
         if start > 0 && is_letter_or_number(characters[start - 1]) {
             return None;
         }
+        // One fold per input character per position, shared by every alias;
+        // the vector grows only as far as the comparisons actually reach.
+        let mut folded: Vec<String> = Vec::new();
         for alias in &self.aliases {
             if start + alias.len() > characters.len() {
                 continue;
             }
             let mut matched = true;
-            for (offset, folded) in alias.iter().enumerate() {
-                let character = characters[start + offset];
-                if sag2_core::casefold(&character.to_string()) != *folded {
+            for (offset, expected) in alias.iter().enumerate() {
+                if folded.len() <= offset {
+                    folded.push(sag2_core::casefold(&characters[start + offset].to_string()));
+                }
+                if folded[offset] != *expected {
                     matched = false;
                     break;
                 }
@@ -438,8 +443,8 @@ impl CorpusIndex {
         for texts in &sentences {
             for text in texts {
                 let text: &str = text;
-                for word in self.tokenize(text)? {
-                    unknown.insert(word);
+                for word in self.tokenize(text)?.iter() {
+                    unknown.insert(word.clone());
                 }
                 for range in names::names(text) {
                     unknown.insert(tokenized_phrase(self, &text[range])?);
@@ -504,7 +509,9 @@ impl CorpusIndex {
                     ungrouped.push(' ');
                     end = range.end;
                 }
-                let mut words = self.tokenize(&format!("{ungrouped}{}", &text[end..]))?;
+                let mut words = self
+                    .tokenize(&format!("{ungrouped}{}", &text[end..]))?
+                    .to_vec();
                 words.extend(sentence_names);
                 parsed.push(Sentence {
                     text: text.to_owned(),
@@ -532,14 +539,14 @@ impl CorpusIndex {
             for sentence in &parsed {
                 let mut context = 0.0_f64;
                 let mut visited: BTreeSet<String> = BTreeSet::new();
-                for term in self.tokenize(&sentence.text)? {
+                for term in self.tokenize(&sentence.text)?.iter() {
                     if !visited.insert(term.clone()) {
                         continue;
                     }
-                    if !original.contains(&term) {
+                    if !original.contains(term) {
                         continue;
                     }
-                    let frequency = self.frequency(&term)?;
+                    let frequency = self.frequency(term)?;
                     let ratio = (self.statistics.total - frequency) as f64 + 0.5;
                     context += (1.0 + ratio / (frequency as f64 + 0.5)).ln();
                 }
@@ -561,8 +568,12 @@ impl CorpusIndex {
             for (term, term_frequency) in &counts {
                 let document_frequency = self.frequency(term)?;
                 let term_tokens = self.tokenize(term)?;
-                if term_in_query(self.profile(), &term_tokens, &query_tokens, &original)
-                    || document_frequency == 0
+                if term_in_query(
+                    self.profile(),
+                    term_tokens.as_slice(),
+                    query_tokens.as_slice(),
+                    &original,
+                ) || document_frequency == 0
                 {
                     continue;
                 }
@@ -675,10 +686,12 @@ impl CorpusIndex {
                 .collect::<Vec<_>>()
                 .join(" OR ")
         );
-        // `sag2.py:699-710`: one list per term, in term order.
-        let mut lists: Vec<Vec<crate::retrieve::Hit>> = Vec::with_capacity(resolved.len());
+        // `sag2.py:699-710`: one list per term, in term order.  Each list is
+        // ranking-only (`id`, `document_id`, `score`); the rows the interleave
+        // keeps are materialised once, below.
+        let mut lists: Vec<Vec<RankedRow>> = Vec::with_capacity(resolved.len());
         for term in &resolved {
-            lists.push(self.retrieve(&ranking, excluded, limit, Some(&term.term))?);
+            lists.push(self.retrieve_rows(&ranking, excluded, limit, Some(&term.term))?);
         }
         let mut queries: Vec<ExpansionQuery> = resolved
             .iter()
@@ -694,8 +707,9 @@ impl CorpusIndex {
             })
             .collect();
 
-        // `sag2.py:734-753`: round-robin by rank, then by term.
-        let mut hits: Vec<ExpansionHit> = Vec::new();
+        // `sag2.py:734-753`: round-robin by rank, then by term.  The
+        // interleave only needs ids, so it records the survivors first.
+        let mut selected: Vec<(usize, usize, RankedRow)> = Vec::new();
         let mut seen: BTreeSet<i64> = BTreeSet::new();
         let mut done = false;
         for rank in 0..limit {
@@ -703,33 +717,43 @@ impl CorpusIndex {
                 if done {
                     break;
                 }
-                let Some(hit) = rows.get(rank) else {
+                let Some(row) = rows.get(rank) else {
                     continue;
                 };
-                if !seen.insert(hit.id) {
+                if !seen.insert(row.id) {
                     continue;
                 }
-                hits.push(ExpansionHit {
-                    id: hit.id,
-                    document_id: hit.document_id,
-                    score: hit.score,
-                    expansion_term: resolved[position].term.clone(),
-                    expansion_term_rank: position + 1,
-                    expansion_bm25_rank: rank + 1,
-                    hit: hit.clone(),
-                });
-                queries[position].selected.push(Selected {
-                    document_id: hit.document_id,
-                    bm25_rank: rank + 1,
-                    bm25_score: hit.score,
-                });
-                if hits.len() == limit {
+                selected.push((position, rank, *row));
+                if selected.len() == limit {
                     done = true;
                 }
             }
             if done {
                 break;
             }
+        }
+
+        let ranked: Vec<(i64, f64)> = selected
+            .iter()
+            .map(|(_, _, row)| (row.id, row.score))
+            .collect();
+        let materialised = self.pool.materialize(&ranked)?;
+        let mut hits: Vec<ExpansionHit> = Vec::with_capacity(materialised.len());
+        for ((position, rank, row), hit) in selected.into_iter().zip(materialised) {
+            queries[position].selected.push(Selected {
+                document_id: row.document_id,
+                bm25_rank: rank + 1,
+                bm25_score: row.score,
+            });
+            hits.push(ExpansionHit {
+                id: hit.id,
+                document_id: row.document_id,
+                score: row.score,
+                expansion_term: resolved[position].term.clone(),
+                expansion_term_rank: position + 1,
+                expansion_bm25_rank: rank + 1,
+                hit,
+            });
         }
         Ok((hits, queries))
     }
