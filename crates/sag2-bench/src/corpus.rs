@@ -1,0 +1,563 @@
+//! Corpus inputs for `sag2-bench build`.
+//!
+//! Three forms:
+//!
+//! * **JSONL** - one object per line, `{"title": ..., "text": ..., "path"?,
+//!   "idx"?}`.  The fingerprint is the SHA-256 of the file, exactly as
+//!   `sag2-cli build` computes it.
+//! * **directory** - every regular file below it, recursively, sorted by
+//!   relative path.  The title is the file stem, `path` is the relative path,
+//!   and the fingerprint is the SHA-256 of `relpath\0sha256(bytes)\n` over the
+//!   sorted list: the same tree fingerprints the same way as in `sag2-cli`.
+//! * **synthetic** - [`Corpus::synthetic`], a deterministic corpus generated
+//!   from `(docs, words, seed)` by a xorshift64* stream, so the same triple
+//!   produces the same rows (and therefore the same counts) on every machine.
+//!
+//! The JSONL parser is a deliberate subset of JSON: every value must be a
+//! string or `null`, unknown keys are ignored (as `serde` ignores them in
+//! `sag2-cli`), and `\uXXXX` escapes are limited to the Basic Multilingual
+//! Plane - a surrogate pair is reported as an error instead of being decoded.
+//! `idx` is accepted and ignored: benchmark rows never name a source file, and
+//! [`Document::idx`] is left `None`.
+//!
+//! SHA-256 is implemented here (about seventy lines, no `unsafe`) because
+//! `sha2` is a dependency of `sag2-cli`, not of `sag2`, and this crate adds no
+//! dependencies.  It is the FIPS 180-4 digest, so the fingerprints are
+//! byte-compatible with the ones `sag2-cli build` records.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sag2::Document;
+
+/// Words in a synthetic document title.
+const SYNTHETIC_TITLE_WORDS: usize = 4;
+
+/// One corpus row.
+pub struct Row {
+    /// The document title.
+    pub title: String,
+    /// The document text.
+    pub text: String,
+    /// The relative path the index records, when the row has one.
+    pub path: Option<String>,
+}
+
+/// A loaded corpus and the fingerprint its index records.
+pub struct Corpus {
+    /// The value passed to `CorpusIndex::open` as `fingerprint`.
+    pub fingerprint: String,
+    /// The rows, in build order.
+    pub docs: Vec<Row>,
+}
+
+impl Corpus {
+    /// Load `input`, deciding between the JSONL and the directory form.
+    pub fn load(input: &Path) -> Result<Corpus, String> {
+        if input.is_dir() {
+            Self::from_directory(input)
+        } else if input.is_file() {
+            Self::from_jsonl(input)
+        } else {
+            Err(format!("corpus input {} does not exist", input.display()))
+        }
+    }
+
+    /// Generate `docs` documents of `words` tokens each from `seed`.
+    ///
+    /// The vocabulary is 2000 distinct lowercase ASCII words plus ten CJK
+    /// words, so both the ASCII tokeniser and the CJK segmenter see their own
+    /// kind of input, and the number of distinct terms grows with
+    /// `docs * words` in a predictable way.  The generator is xorshift64*, not
+    /// an RNG crate: identical `(docs, words, seed)` always produce identical
+    /// rows.
+    pub fn synthetic(docs: usize, words: usize, seed: u64) -> Corpus {
+        let vocabulary = vocabulary();
+        let mut stream = Xorshift64Star::new(seed);
+        let mut rows = Vec::with_capacity(docs);
+        for index in 0..docs {
+            let title = (0..SYNTHETIC_TITLE_WORDS)
+                .map(|_| pick(&vocabulary, &mut stream))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = (0..words)
+                .map(|_| pick(&vocabulary, &mut stream))
+                .collect::<Vec<_>>()
+                .join(" ");
+            rows.push(Row {
+                title,
+                text,
+                path: Some(format!("doc-{index:04}.txt")),
+            });
+        }
+        Corpus {
+            fingerprint: format!("synthetic:docs={docs},words={words},seed={seed}"),
+            docs: rows,
+        }
+    }
+
+    /// Borrow the rows as the documents the index build takes.
+    pub fn documents(&self) -> Vec<Document<'_>> {
+        self.docs
+            .iter()
+            .map(|row| Document {
+                title: &row.title,
+                text: &row.text,
+                path: row.path.as_deref(),
+                idx: None,
+            })
+            .collect()
+    }
+
+    fn from_jsonl(input: &Path) -> Result<Corpus, String> {
+        let bytes =
+            fs::read(input).map_err(|error| format!("cannot read {}: {error}", input.display()))?;
+        let fingerprint = sha256_hex(&bytes);
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{} is not valid UTF-8", input.display()))?;
+        let mut docs = Vec::new();
+        for (line_number, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let row = parse_row(line)
+                .map_err(|error| format!("{}:{}: {error}", input.display(), line_number + 1))?;
+            docs.push(row);
+        }
+        if docs.is_empty() {
+            return Err(format!(
+                "{} holds no corpus rows (one JSON object per line)",
+                input.display()
+            ));
+        }
+        Ok(Corpus { fingerprint, docs })
+    }
+
+    fn from_directory(input: &Path) -> Result<Corpus, String> {
+        let mut files = Vec::new();
+        collect_files(input, &mut files)?;
+        files.sort();
+        if files.is_empty() {
+            return Err(format!("{} holds no corpus files", input.display()));
+        }
+        // `relpath\0sha256(bytes)\n` over the sorted list, one digest for the
+        // tree - the same construction `sag2-cli` uses.
+        let mut fingerprint_input = Vec::new();
+        let mut docs = Vec::with_capacity(files.len());
+        for file in files {
+            let bytes = fs::read(&file)
+                .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+            let relative = file
+                .strip_prefix(input)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .into_owned();
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|_| format!("{} is not valid UTF-8", file.display()))?;
+            fingerprint_input.extend_from_slice(relative.as_bytes());
+            fingerprint_input.push(0);
+            fingerprint_input.extend_from_slice(sha256_hex(&bytes).as_bytes());
+            fingerprint_input.push(b'\n');
+            let title = file
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or_else(|| relative.clone());
+            docs.push(Row {
+                title,
+                text,
+                path: Some(relative),
+            });
+        }
+        Ok(Corpus {
+            fingerprint: sha256_hex(&fingerprint_input),
+            docs,
+        })
+    }
+}
+
+/// Every regular file below `directory`, recursively (symlinks are not
+/// followed: `Path::is_dir` is false for them, so they are taken as files).
+fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(directory)
+        .map_err(|error| format!("cannot list {}: {error}", directory.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("cannot list {}: {error}", directory.display()))?;
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            collect_files(&entry, files)?;
+        } else {
+            files.push(entry);
+        }
+    }
+    Ok(())
+}
+
+/// The synthetic vocabulary: 2000 distinct ASCII words (consonant, vowel,
+/// consonant - injective by position) plus ten CJK words.
+fn vocabulary() -> Vec<String> {
+    const ONSETS: [char; 20] = [
+        'b', 'c', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'm', 'n', 'p', 'r', 's', 't', 'v', 'w', 'x',
+        'y', 'z',
+    ];
+    const VOWELS: [char; 5] = ['a', 'e', 'i', 'o', 'u'];
+    const CJK: [&str; 10] = [
+        "检索",
+        "索引",
+        "中文",
+        "語料",
+        "日本語",
+        "検索",
+        "데이터",
+        "검색",
+        "查询",
+        "語彙",
+    ];
+    let mut vocabulary = Vec::with_capacity(ONSETS.len() * VOWELS.len() * ONSETS.len() + CJK.len());
+    for onset in ONSETS {
+        for vowel in VOWELS {
+            for coda in ONSETS {
+                vocabulary.push(format!("{onset}{vowel}{coda}"));
+            }
+        }
+    }
+    vocabulary.extend(CJK.iter().map(|word| (*word).to_owned()));
+    vocabulary
+}
+
+/// xorshift64* (`state ^= state >> 12; state ^= state << 25; state ^=
+/// state >> 27; state * 0x2545f4914f6cdd1d`), the generator the plan names.
+struct Xorshift64Star {
+    state: u64,
+}
+
+impl Xorshift64Star {
+    fn new(seed: u64) -> Self {
+        // xorshift64* has a fixed point at zero, so seed it away from there.
+        Xorshift64Star {
+            state: if seed == 0 {
+                0x9e37_79b9_7f4a_7c15
+            } else {
+                seed
+            },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut value = self.state;
+        value ^= value >> 12;
+        value ^= value << 25;
+        value ^= value >> 27;
+        self.state = value;
+        value.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        (self.next_u64() % bound as u64) as usize
+    }
+}
+
+fn pick<'a>(vocabulary: &'a [String], stream: &mut Xorshift64Star) -> &'a str {
+    &vocabulary[stream.below(vocabulary.len())]
+}
+
+/// Parse one JSONL row: a flat object whose values are strings or `null`.
+fn parse_row(line: &str) -> Result<Row, String> {
+    let mut parser = JsonParser::new(line);
+    let mut title = None;
+    let mut text = None;
+    let mut path = None;
+    parser.skip_whitespace();
+    parser.expect('{')?;
+    loop {
+        parser.skip_whitespace();
+        if parser.next_if('}') {
+            break;
+        }
+        let key = parser.string()?;
+        parser.skip_whitespace();
+        parser.expect(':')?;
+        parser.skip_whitespace();
+        let value = if parser.peek_char() == Some('n') {
+            parser.expect('n')?;
+            parser.literal("ull")?;
+            None
+        } else {
+            Some(parser.string()?)
+        };
+        match key.as_str() {
+            "title" => title = value,
+            "text" => text = value,
+            "path" => path = value,
+            // Accepted and ignored; see the module docs.
+            _ => {}
+        }
+        parser.skip_whitespace();
+        if parser.next_if('}') {
+            break;
+        }
+        parser.expect(',')?;
+    }
+    parser.skip_whitespace();
+    if parser.peek_char().is_some() {
+        return Err("trailing characters after the object".to_owned());
+    }
+    Ok(Row {
+        title: title.ok_or_else(|| "row lacks \"title\"".to_owned())?,
+        text: text.ok_or_else(|| "row lacks \"text\"".to_owned())?,
+        path,
+    })
+}
+
+/// A cursor over the subset of JSON a corpus row uses.
+struct JsonParser<'a> {
+    text: &'a str,
+    position: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(text: &'a str) -> Self {
+        JsonParser { text, position: 0 }
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.text[self.position..].chars().next()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let character = self.peek_char()?;
+        self.position += character.len_utf8();
+        Some(character)
+    }
+
+    fn next_if(&mut self, expected: char) -> bool {
+        if self.peek_char() == Some(expected) {
+            self.position += expected.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek_char(), Some(' ' | '\t' | '\n' | '\r')) {
+            self.position += 1;
+        }
+    }
+
+    fn expect(&mut self, expected: char) -> Result<(), String> {
+        match self.next_char() {
+            Some(character) if character == expected => Ok(()),
+            Some(character) => Err(format!("expected {expected:?}, found {character:?}")),
+            None => Err(format!("expected {expected:?}, found end of line")),
+        }
+    }
+
+    fn literal(&mut self, rest: &str) -> Result<(), String> {
+        if self.text[self.position..].starts_with(rest) {
+            self.position += rest.len();
+            Ok(())
+        } else {
+            Err(format!(
+                "expected \"null\", found {:?}",
+                self.text[self.position..].trim()
+            ))
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        self.expect('"')?;
+        let mut out = String::new();
+        loop {
+            match self.next_char() {
+                None => return Err("unterminated string".to_owned()),
+                Some('"') => return Ok(out),
+                Some('\\') => out.push(self.escape()?),
+                Some(character) if (character as u32) < 0x20 => {
+                    return Err(format!(
+                        "control character U+{:04X} in string",
+                        character as u32
+                    ))
+                }
+                Some(character) => out.push(character),
+            }
+        }
+    }
+
+    fn escape(&mut self) -> Result<char, String> {
+        match self.next_char() {
+            Some('"') => Ok('"'),
+            Some('\\') => Ok('\\'),
+            Some('/') => Ok('/'),
+            Some('b') => Ok('\u{8}'),
+            Some('f') => Ok('\u{c}'),
+            Some('n') => Ok('\n'),
+            Some('r') => Ok('\r'),
+            Some('t') => Ok('\t'),
+            Some('u') => {
+                let mut value = 0u32;
+                for _ in 0..4 {
+                    let digit = self
+                        .next_char()
+                        .ok_or_else(|| "truncated \\u escape".to_owned())?
+                        .to_digit(16)
+                        .ok_or_else(|| "\\u escape holds a non-hex digit".to_owned())?;
+                    value = value * 16 + digit;
+                }
+                char::from_u32(value).ok_or_else(|| {
+                    format!("\\u{value:04X} is a surrogate; surrogate pairs are not supported")
+                })
+            }
+            Some(character) => Err(format!("unknown escape \\{character}")),
+            None => Err("truncated escape".to_owned()),
+        }
+    }
+}
+
+/// The SHA-256 round constants (FIPS 180-4 §4.2.2).
+const SHA256_ROUNDS: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+/// The SHA-256 digest of `bytes`, lowercase hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut message = Vec::with_capacity(bytes.len() + 72);
+    message.extend_from_slice(bytes);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&(bytes.len() as u64).wrapping_mul(8).to_be_bytes());
+    for block in message.chunks_exact(64) {
+        let mut words = [0u32; 64];
+        for (word, chunk) in words.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for index in 16..64 {
+            let x = words[index - 15];
+            let y = words[index - 2];
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let s1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            words[index] = words[index - 16]
+                .wrapping_add(s0)
+                .wrapping_add(words[index - 7])
+                .wrapping_add(s1);
+        }
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut h = state[7];
+        for (index, round) in SHA256_ROUNDS.iter().enumerate() {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let choice = (e & f) ^ (!e & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(choice)
+                .wrapping_add(*round)
+                .wrapping_add(words[index]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(majority);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        hex.push_str(&format!("{word:08x}"));
+    }
+    hex
+}
