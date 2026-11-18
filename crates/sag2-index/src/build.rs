@@ -349,14 +349,16 @@ pub fn build(
     tx.execute("INSERT INTO metadata VALUES(?)", [&expected])?;
     let statistics = load_statistics(
         &tx,
-        &statistics_documents,
-        options.chunk_chars,
-        contentless,
-        &expected,
-        options.profile,
-        dictionary,
-        chunk_id,
-        document_count,
+        &StatisticsInput {
+            corpus: &statistics_documents,
+            chunk_chars: options.chunk_chars,
+            contentless,
+            signature: &expected,
+            profile: options.profile,
+            dictionary,
+            total: chunk_id,
+            document_count,
+        },
     )?;
     write_rust_metadata(
         &tx,
@@ -496,18 +498,43 @@ fn join_tokens(
     Ok(tokenize_with_segmenter(profile, text, dictionary)?.join(" "))
 }
 
+/// The build inputs `_load_statistics` reads, grouped so the helper takes one
+/// value beside its transaction (`sag2.py:328-401`).
+#[derive(Clone, Copy)]
+struct StatisticsInput<'a> {
+    /// The corpus rows the statistics derive from.
+    corpus: &'a [StatisticDocument],
+    /// The chunk size the diversity tokens re-chunk with.
+    chunk_chars: usize,
+    /// Whether the build is contentless (`source_statistics_complete`).
+    contentless: bool,
+    /// The index signature the statistics row is keyed by.
+    signature: &'a str,
+    /// The analysis profile.
+    profile: Profile,
+    /// The dictionary the profile analyses with.
+    dictionary: Option<&'a DictionaryAnalysis>,
+    /// The chunk count the build inserted.
+    total: i64,
+    /// The number of documents that emitted a chunk.
+    document_count: i64,
+}
+
 /// `sag2.py:328-401` `_load_statistics`.
 fn load_statistics(
     tx: &Transaction<'_>,
-    corpus: &[StatisticDocument],
-    chunk_chars: usize,
-    contentless: bool,
-    signature: &str,
-    profile: Profile,
-    dictionary: Option<&DictionaryAnalysis>,
-    total: i64,
-    document_count: i64,
+    input: &StatisticsInput<'_>,
 ) -> Result<Statistics, BuildError> {
+    let StatisticsInput {
+        corpus,
+        chunk_chars,
+        contentless,
+        signature,
+        profile,
+        dictionary,
+        total,
+        document_count,
+    } = *input;
     tx.execute(
         "CREATE TABLE IF NOT EXISTS index_statistics \
          (signature TEXT PRIMARY KEY, data TEXT NOT NULL)",
