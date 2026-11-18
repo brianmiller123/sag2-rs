@@ -3,7 +3,8 @@
 //! The expected numbers are computed by hand from the fixture design, not read
 //! back from a previous run.  `crates/sag2-bench/fixtures/qrels.tsv` documents
 //! the 1-based document-id mapping (sorted paths: de 1..12, en 13..24,
-//! ru 25..36) and why each query retrieves exactly the set its qrels names.
+//! ru 25..36, then the non-relevant ru distractors 37..40) and why each query
+//! retrieves exactly the set its qrels names.
 //!
 //! Recall is run with `--max-hops 0`: the expansion stage draws terms from
 //! every seed word, so at `--max-hops 1+` any shared function word pulls in
@@ -35,14 +36,20 @@
 //!
 //! Russian: the tokenizer dual-emits a word run *and* its code points for
 //! scripts the reference classifier cannot split, so every Cyrillic query
-//! carries single-letter terms that all 12 Russian documents contain.  Each of
-//! the four ru queries therefore retrieves 12 documents and names all 12 as
-//! relevant (see qrels.tsv):
+//! carries single-letter terms that every Russian document contains.  Each of
+//! the four ru queries therefore retrieves every Russian document, and the
+//! qrels names the twelve real documents (25..36) as relevant.  The four
+//! one-word distractor notes (37..40, ru-13..16) are not relevant and match at
+//! most a couple of single-letter terms, so they rank below all twelve qrels
+//! documents.  That makes the metric order-sensitive: the twelve relevant
+//! documents occupy the first twelve ranks in any internal order, so
 //!
 //! ```text
-//! R@1  = 1/12      (4 queries * 1/12 / 4)
-//! R@2  = 2/12      R@3 = 3/12      R@5 = 5/12      R@10 = 10/12
-//! MRR@10 = 1
+//! good order: R@1  = 1/12   (4 queries * the value / 4)
+//!             R@2  = 2/12   R@3 = 3/12   R@5 = 5/12   R@10 = 10/12
+//!             MRR@10 = 1
+//! bad order:  a distractor at rank 1 gives R@1 = 0, and one inside the top
+//!             ten gives R@10 <= 9/12 - the assertions below pin good order.
 //! ```
 //!
 //! Total over the 12 queries (de and en sums, then ru):
@@ -57,7 +64,9 @@
 //! ```
 //!
 //! `fused` and `baseline` have the same membership at hop 0, hence the same
-//! values.
+//! values: the fused list is the DPP-reordered head of the same set.  They can
+//! only diverge once expansion adds candidates, which this hop-0 arithmetic
+//! deliberately excludes.
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -2,7 +2,8 @@
 //!
 //! Requested counts come only from the public `SearchResult` (plan DB-4/DB-5):
 //! the trace's retrieval records (`count`, `expansion_queries.len()`) and
-//! judge records (`batches.len()`), plus the distinct hops that produced them.
+//! judge records (`count`, the candidates scored), plus the distinct hops that
+//! produced them.
 //! `result.elapsed_ms` is reported next to the outer wall-clock samples and is
 //! not used for anything else.
 //!
@@ -19,8 +20,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use sag2::{
-    open_existing, search, BatchDetail, Candidate, CorpusIndex, IndexOptions, Judge, JudgeError,
-    Object, Profile, QueryMode, RoundUsage, SearchOptions, SearchResult, TraceEntry,
+    open_existing, search, Candidate, CorpusIndex, IndexOptions, Judge, JudgeError, Profile,
+    QueryMode, RoundUsage, SearchOptions, SearchResult, TraceEntry,
 };
 
 use crate::metrics::{parse_queries, percentile, QueryRow};
@@ -36,8 +37,10 @@ pub(crate) const JUDGE_MODEL: &str = "deterministic-rank-stub";
 /// numbers are a property of the search loop's *ordering*, not of relevance:
 /// a real relevance model would be needed for a meaningful R@k.
 pub(crate) const JUDGE_NOTE: &str = "RankJudge is a deterministic measurement stub: it scores \
-candidate i of n as 1.0 - i / n and returns zero-token RoundUsage. R@k and MRR under it measure \
-the search loop's ordering, not relevance.";
+candidate i of n as 1.0 - i / n and makes no model call, so its RoundUsage is empty. The real \
+counter is JudgeTrace.count (candidates scored); judge batch and token totals are not \
+measurements of a real judge path. R@k and MRR under it measure the search loop's ordering, \
+not relevance.";
 
 /// The measuring judge: deterministic, network-free, zero tokens.
 ///
@@ -46,8 +49,8 @@ the search loop's ordering, not relevance.";
 /// over, which preserves the search loop's own ordering through `ranked()`
 /// (descending `jev_score`, then `fusion_score`, then chunk id).  It exists so
 /// the query and recall harnesses can run the full `search` loop offline with
-/// a fixed `Judge`; its `RoundUsage` reports one request and zero input/output
-/// tokens because no model was called.
+/// a fixed `Judge`; it returns an empty `RoundUsage` because it calls no model,
+/// so no batch or token column can be read as a real-judge measurement.
 pub(crate) struct RankJudge;
 
 impl Judge for RankJudge {
@@ -70,26 +73,7 @@ impl Judge for RankJudge {
             candidate.jev_model = Some(JUDGE_MODEL.to_owned());
             scored.push(candidate);
         }
-        let usage = RoundUsage {
-            requests: usize::from(total > 0),
-            judgments: total,
-            input_tokens: 0,
-            output_tokens: 0,
-            batches: if total == 0 {
-                Vec::new()
-            } else {
-                vec![BatchDetail {
-                    candidate_count: total,
-                    estimated_input_tokens: 0,
-                    request_attempts: 1,
-                    http_attempts: 1,
-                    failed_attempts: Object::new(),
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    model: JUDGE_MODEL.to_owned(),
-                }]
-            },
-        };
+        let usage = RoundUsage::default();
         Ok((scored, usage))
     }
 }
@@ -107,14 +91,20 @@ options:\n  \
 --max-hops <n>       expansion rounds, 0..=2 (default 2)\n  \
 --repeat <n>         measured passes after one discarded warmup (default 3)\n  \
 --format <tsv|md>    report layout (default tsv)\n\n\
-One warmup pass over the whole query set is discarded.  Each query reports its\n\
-own nearest-rank p50/p95 over the measured passes (so `n` is `--repeat` for\n\
-every query); the `mean` row reports the mean of the per-query columns, and\n\
+One warmup pass over the whole query set is discarded.  Every body row is one\n\
+query; the `mean` row is the arithmetic mean of those rows, not a second\n\
+measurement.  Per query:\n  \
+hops              distinct hop labels in SearchResult.trace (a single-hop\n                    \
+search prints 1, including at --max-hops 0)\n  \
+p50_ms / p95_ms   nearest-rank percentiles of that query's --repeat samples\n  \
+retrieval_count   mean RetrievalTrace.count over its retrieval records\n  \
+expansion_queries total expansion queries over its retrieval records\n  \
+judge_candidates  total candidates the judge scored (JudgeTrace.count)\n  \
+elapsed_ms        mean SearchResult.elapsed_ms over the measured passes\n\
 `# qps` is measured query executions per second over the summed measured wall\n\
-time.  `retrieval_count` is the mean `RetrievalTrace.count` over that query's\n\
-retrieval records.  Counts (hops, retrieval count, expansion queries, judge\n\
-batches) come from SearchResult.trace and are checked for drift across passes;\n\
-a drift exits 3.";
+time.  Counts are deterministic and are checked for drift across passes; a\n\
+drift exits 3.  The judge is a stub that makes no model call, so judge batch\n\
+and token totals are not measurements of a real judge path.";
 
 /// A parsed `query` command line.
 #[derive(Debug)]
@@ -145,7 +135,7 @@ struct Counts {
     retrieval_sum: usize,
     retrievals: usize,
     expansion_queries: usize,
-    judge_batches: usize,
+    judge_candidates: usize,
 }
 
 impl Counts {
@@ -155,7 +145,7 @@ impl Counts {
         let mut retrieval_sum = 0;
         let mut retrievals = 0;
         let mut expansion_queries = 0;
-        let mut judge_batches = 0;
+        let mut judge_candidates = 0;
         for entry in &result.trace {
             match entry {
                 TraceEntry::Retrieval(trace) => {
@@ -166,7 +156,7 @@ impl Counts {
                 }
                 TraceEntry::Judge(trace) => {
                     hops.insert(trace.hop);
-                    judge_batches += trace.batches.len();
+                    judge_candidates += trace.count;
                 }
             }
         }
@@ -175,7 +165,7 @@ impl Counts {
             retrieval_sum,
             retrievals,
             expansion_queries,
-            judge_batches,
+            judge_candidates,
         }
     }
 
@@ -405,7 +395,7 @@ struct Row {
     p95_ms: f64,
     retrieval_count: f64,
     expansion_queries: f64,
-    judge_batches: f64,
+    judge_candidates: f64,
     elapsed_ms: f64,
 }
 
@@ -428,7 +418,7 @@ fn rows(measurements: &[Measurement]) -> Vec<Row> {
                 p95_ms: percentile(&sorted, 0.95),
                 retrieval_count: measurement.counts.mean_retrieval_count(),
                 expansion_queries: measurement.counts.expansion_queries as f64,
-                judge_batches: measurement.counts.judge_batches as f64,
+                judge_candidates: measurement.counts.judge_candidates as f64,
                 elapsed_ms: elapsed,
             }
         })
@@ -443,7 +433,7 @@ fn rows(measurements: &[Measurement]) -> Vec<Row> {
             p95_ms: rows.iter().map(|row| row.p95_ms).sum::<f64>() / count,
             retrieval_count: rows.iter().map(|row| row.retrieval_count).sum::<f64>() / count,
             expansion_queries: rows.iter().map(|row| row.expansion_queries).sum::<f64>() / count,
-            judge_batches: rows.iter().map(|row| row.judge_batches).sum::<f64>() / count,
+            judge_candidates: rows.iter().map(|row| row.judge_candidates).sum::<f64>() / count,
             elapsed_ms: rows.iter().map(|row| row.elapsed_ms).sum::<f64>() / count,
         };
         rows.push(mean);
@@ -467,7 +457,7 @@ fn print_report(config: &Config, queries: &[QueryRow], measurements: &[Measureme
             println!("# judge: {JUDGE_NOTE}");
             println!("# qps: {qps:.3}");
             println!(
-                "qid\tquery\thops\tp50_ms\tp95_ms\tretrieval_count\texpansion_queries\tjudge_batches\telapsed_ms"
+                "qid\tquery\thops\tp50_ms\tp95_ms\tretrieval_count\texpansion_queries\tjudge_candidates\telapsed_ms"
             );
             for row in &rows {
                 println!(
@@ -479,7 +469,7 @@ fn print_report(config: &Config, queries: &[QueryRow], measurements: &[Measureme
                     row.p95_ms,
                     row.retrieval_count,
                     row.expansion_queries,
-                    row.judge_batches,
+                    row.judge_candidates,
                     row.elapsed_ms
                 );
             }
@@ -499,7 +489,7 @@ fn print_report(config: &Config, queries: &[QueryRow], measurements: &[Measureme
             println!("- judge: {JUDGE_NOTE}");
             println!();
             println!(
-                "| qid | query | hops | p50_ms | p95_ms | retrieval_count | expansion_queries | judge_batches | elapsed_ms |"
+                "| qid | query | hops | p50_ms | p95_ms | retrieval_count | expansion_queries | judge_candidates | elapsed_ms |"
             );
             println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
             for row in &rows {
@@ -512,7 +502,7 @@ fn print_report(config: &Config, queries: &[QueryRow], measurements: &[Measureme
                     row.p95_ms,
                     row.retrieval_count,
                     row.expansion_queries,
-                    row.judge_batches,
+                    row.judge_candidates,
                     row.elapsed_ms
                 );
             }
@@ -613,7 +603,7 @@ mod tests {
             retrieval_sum: 0,
             retrievals: 0,
             expansion_queries: 0,
-            judge_batches: 0,
+            judge_candidates: 0,
         };
         assert_eq!(counts.mean_retrieval_count(), 0.0);
     }

@@ -37,14 +37,14 @@ reordering the corpus invalidates a qrels file.  With --match title the third\n\
 column holds one or more exact Hit titles separated by `|` (commas may appear\n\
 in a title).  `#` comments and blank lines are skipped.\n\n\
 The judge is RankJudge, a deterministic measurement stub: it scores candidate i\n\
-of n as 1.0 - i / n and returns zero-token RoundUsage.  R@k and MRR under it\n\
-measure the search loop's ordering, not relevance.\n\n\
+of n as 1.0 - i / n and makes no model call, so its RoundUsage is empty.  R@k\n\
+and MRR under it measure the search loop's ordering, not relevance.\n\n\
 options:\n  \
 --index <path>       existing index (from `build --keep`)\n  \
 --qrels <tsv>        qrels file (required)\n  \
 --k <list>           comma-separated cutoffs (default 1,2,5,10)\n  \
 --query-mode <mode>  lexical (default) or phrase3\n  \
---max-hops <n>       expansion rounds, 0..=2 (default 2)\n  \
+--max-hops <n>       expansion rounds, 0..=2 (default 0; hop 0 keeps the\n                       metric independent of expansion)\n  \
 --profile <id>       validation profile (default sag2-zh-v1)\n  \
 --match <mode>       docid (default) or title\n  \
 --format <tsv|md>    report layout (default tsv)\n\n\
@@ -52,7 +52,9 @@ Each row is scored once (no repeats).  Consecutive repeats of the same document\
 are collapsed before scoring.  Per language group (rows without a language use\n\
 `-`) the report prints R@k for every requested k and MRR@k for the largest k,\n\
 once for the fused candidate list and once for the hop-0 baseline, followed by\n\
-a total row.";
+a total row.  Above --max-hops 0 the expansion stage adds candidates outside a\n\
+hand-made qrels file, so R@k/MRR are only comparable across runs with the same\n\
+--max-hops; the default 0 avoids that coupling.";
 
 /// A parsed `recall` command line.
 #[derive(Debug)]
@@ -239,7 +241,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         ks: ks.unwrap_or_else(|| vec![1, 2, 5, 10]),
         profile: profile.unwrap_or(profile_default),
         query_mode: query_mode.unwrap_or(defaults.query_mode),
-        max_hops: max_hops.unwrap_or(defaults.max_hops),
+        // A metric harness scores hop 0 by default: expansion draws terms from
+        // every seed word and adds candidates outside a hand-made qrels file,
+        // which makes R@k/MRR depend on the expansion, not on the ranking.
+        max_hops: max_hops.unwrap_or(0),
         mode: mode.unwrap_or(Match::DocId),
         format: format.unwrap_or(Format::Tsv),
     }))
@@ -299,21 +304,21 @@ fn execute(config: &Config) -> Result<(), String> {
     for row in &rows {
         let result = search(&index, &judge, &row.query, &options)
             .map_err(|error| format!("query {} ({}): {error}", row.qid, row.query))?;
-        let fused = raw_ranks(&result.candidates, &row.relevant, config.mode);
-        let baseline = raw_ranks(&result.baseline, &row.relevant, config.mode);
-        let relevant = relevant_ids(&row.relevant);
+        let space = RankSpace::new(&row.relevant);
+        let fused = space.ranks(&result.candidates, config.mode);
+        let baseline = space.ranks(&result.baseline, config.mode);
         let fused_recall: Vec<f64> = config
             .ks
             .iter()
-            .map(|k| recall_at(&fused, &relevant, *k))
+            .map(|k| recall_at(&fused, &space.relevant, *k))
             .collect();
         let baseline_recall: Vec<f64> = config
             .ks
             .iter()
-            .map(|k| recall_at(&baseline, &relevant, *k))
+            .map(|k| recall_at(&baseline, &space.relevant, *k))
             .collect();
-        let fused_mrr = mrr_at(&fused, &relevant, largest);
-        let baseline_mrr = mrr_at(&baseline, &relevant, largest);
+        let fused_mrr = mrr_at(&fused, &space.relevant, largest);
+        let baseline_mrr = mrr_at(&baseline, &space.relevant, largest);
         groups
             .entry(row.lang.clone())
             .or_insert_with(|| Tally::new(config.ks.len()))
@@ -325,45 +330,57 @@ fn execute(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The relevant set as `i64` ranks: document ids, or title indices.
-fn relevant_ids(relevant: &Relevant) -> BTreeSet<i64> {
-    match relevant {
-        Relevant::DocIds(ids) => ids.clone(),
-        Relevant::Titles(titles) => (0..titles.len() as i64).collect(),
-    }
+/// The metric rank space of one qrels row.
+///
+/// Under `--match title` the relevant set is the title indices `0..len` and a
+/// candidate ranks at its title's index.  Both are derived from this one
+/// sorted title vector, so the relevant set and the candidate mapping cannot
+/// drift apart: a refactor that reordered the titles would move both or
+/// neither.
+struct RankSpace<'a> {
+    /// The titles in `BTreeSet` order; empty under `--match docid`.
+    titles: Vec<&'a str>,
+    /// The relevant ranks: document ids, or `0..titles.len()`.
+    relevant: BTreeSet<i64>,
 }
 
-/// Collapse adjacent repeats and map the surviving keys to metric ranks.
-fn raw_ranks(candidates: &[Candidate], relevant: &Relevant, mode: Match) -> Vec<i64> {
-    let keys: Vec<Key> = candidates
-        .iter()
-        .map(|candidate| match mode {
-            Match::DocId => Key::Doc(candidate.hit.document_id),
-            Match::Title => Key::Title(candidate.hit.title.clone()),
-        })
-        .collect();
-    let keys = collapse_consecutive(keys);
-    match relevant {
-        Relevant::DocIds(_) => keys
-            .into_iter()
-            .map(|key| match key {
-                Key::Doc(id) => id,
-                Key::Title(_) => i64::MIN,
+impl<'a> RankSpace<'a> {
+    fn new(relevant: &'a Relevant) -> RankSpace<'a> {
+        let titles: Vec<&str> = match relevant {
+            Relevant::Titles(titles) => titles.iter().map(String::as_str).collect(),
+            Relevant::DocIds(_) => Vec::new(),
+        };
+        let relevant = match relevant {
+            Relevant::DocIds(ids) => ids.clone(),
+            Relevant::Titles(_) => (0..titles.len() as i64).collect(),
+        };
+        RankSpace { titles, relevant }
+    }
+
+    /// Collapse adjacent repeats and map the surviving candidates to ranks.
+    fn ranks(&self, candidates: &[Candidate], mode: Match) -> Vec<i64> {
+        let keys: Vec<Key> = candidates
+            .iter()
+            .map(|candidate| match mode {
+                Match::DocId => Key::Doc(candidate.hit.document_id),
+                Match::Title => Key::Title(candidate.hit.title.clone()),
             })
-            .collect(),
-        Relevant::Titles(titles) => {
-            let index: BTreeMap<&str, i64> = titles
-                .iter()
-                .enumerate()
-                .map(|(position, title)| (title.as_str(), position as i64))
-                .collect();
-            keys.into_iter()
-                .map(|key| match key {
-                    Key::Title(title) => index.get(title.as_str()).copied().unwrap_or(i64::MIN),
-                    Key::Doc(_) => i64::MIN,
-                })
-                .collect()
-        }
+            .collect();
+        collapse_consecutive(keys)
+            .into_iter()
+            .map(|key| match (mode, key) {
+                (Match::DocId, Key::Doc(id)) => id,
+                (Match::Title, Key::Title(title)) => self.title_rank(&title),
+                _ => i64::MIN,
+            })
+            .collect()
+    }
+
+    /// The index of `title` in the relevant space, or `i64::MIN` when absent.
+    fn title_rank(&self, title: &str) -> i64 {
+        self.titles
+            .binary_search(&title)
+            .map_or(i64::MIN, |position| position as i64)
     }
 }
 
@@ -497,7 +514,7 @@ fn query_mode_label(mode: QueryMode) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, parse_ks, raw_ranks, Parsed};
+    use super::{parse, parse_ks, Parsed, RankSpace};
     use crate::metrics::{Match, Relevant};
     use sag2::{Candidate, Hit};
     use std::collections::BTreeSet;
@@ -544,6 +561,9 @@ mod tests {
         };
         assert_eq!(config.ks, vec![1, 2, 5, 10]);
         assert_eq!(config.mode, Match::DocId);
+        // The metric harness defaults to hop 0: expansion would add candidates
+        // outside the qrels and make the value expansion-dependent.
+        assert_eq!(config.max_hops, 0);
     }
 
     #[test]
@@ -559,10 +579,15 @@ mod tests {
                 .into_iter()
                 .collect::<BTreeSet<_>>(),
         );
+        let space = RankSpace::new(&relevant);
+        // The relevant set and the title indices come from one title vector.
+        assert_eq!(space.relevant, [0, 1].into_iter().collect::<BTreeSet<_>>());
         // Keys collapse to [a, b, a] -> the repeated title is a new position.
-        assert_eq!(raw_ranks(&candidates, &relevant, Match::Title), [0, 1, 0]);
+        assert_eq!(space.ranks(&candidates, Match::Title), [0, 1, 0]);
         // Doc-id mode keeps document ids; relevance is decided by the set.
         let ids = Relevant::DocIds([4].into_iter().collect());
-        assert_eq!(raw_ranks(&candidates, &ids, Match::DocId), [4, 9, 4]);
+        let space = RankSpace::new(&ids);
+        assert_eq!(space.relevant, [4].into_iter().collect::<BTreeSet<_>>());
+        assert_eq!(space.ranks(&candidates, Match::DocId), [4, 9, 4]);
     }
 }

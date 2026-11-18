@@ -116,9 +116,8 @@ pub(crate) fn mrr_at(ranked: &[i64], relevant: &BTreeSet<i64>, k: usize) -> f64 
 /// `sorted` must be ascending (callers sort once).  The returned sample is the
 /// `ceil(q * n)`-th smallest, with the rank clamped into `1..=n`; `q <= 0.0`
 /// therefore returns the minimum and `q >= 1.0` the maximum.  An empty slice,
-/// or a NaN `q`, returns `0.0`, because a percentile of nothing is not zero
-/// milliseconds - it is no measurement at all, and the report prints `-` for
-/// that case before ever calling this function.
+/// or a NaN `q`, returns `0.0`; `query` always has at least one sample per
+/// query (`--repeat >= 1`), so that branch is defensive only.
 pub(crate) fn percentile(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() || q.is_nan() {
         return 0.0;

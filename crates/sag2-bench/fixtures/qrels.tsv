@@ -6,6 +6,7 @@
 #   1..12   = de-01.txt .. de-12.txt
 #   13..24  = en-01.txt .. en-12.txt
 #   25..36  = ru-01.txt .. ru-12.txt
+#   37..40  = ru-13.txt .. ru-16.txt  (one-word distractors, not relevant)
 # Reordering the corpus invalidates these ids (--match docid is positional).
 #
 # Latin-script groups: group A is 3 documents that all contain the query words,
@@ -16,9 +17,15 @@
 # Cyrillic queries behave differently: the tokenizer dual-emits every word run
 # *and* its code points for scripts the reference classifier cannot split, so
 # each Cyrillic query token contains single-letter terms that every Russian
-# document carries.  The whole Russian set (25..36) is therefore retrieved for
-# every ru query, and that is the relevant set the fixture asserts against.
-# Expected metrics are derived in tests/recall_fixture.rs.
+# document carries.  The whole Russian set is therefore retrieved for every ru
+# query, and the twelve real documents (25..36) are the relevant set the
+# fixture asserts against.  ru-13..16 are short, deliberately weak notes: they
+# match at most a couple of single-letter terms, so they rank below all twelve
+# qrels documents.  If a ranking change lifts one into the top k, R@k drops
+# below k/12 and the fixture fails; without them every Russian order would
+# score min(k,12)/12 and a ranking regression would be invisible.
+# Expected metrics are derived in tests/recall_fixture.rs at --max-hops 0;
+# expansion above hop 0 adds candidates outside these relevant sets.
 de-a	leuchtturm schimmert	1,2,3	de
 de-b	rechenbrett	4	de
 de-c	heide	5,6,7,8	de
