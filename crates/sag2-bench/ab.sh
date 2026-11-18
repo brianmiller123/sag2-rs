@@ -8,24 +8,40 @@
 #      measurement compare something other than two committed states. Untracked
 #      build artifacts under target/, vendor/ and .cargo/ belong to no revision
 #      and only warn.
-#   2. Adds one detached worktree per revision under target/bench-ab/wt-<rev>,
-#      each with its own CARGO_TARGET_DIR (target/bench-ab/target-<rev>), so the
-#      two binaries never overwrite each other. When both revisions are the same
-#      the head side gets a `-head` suffix, giving the self-comparison two
-#      independent checkouts and processes.
+#   2. Adds one detached worktree per revision under target/bench-ab/wt-<sha12>,
+#      each with its own CARGO_TARGET_DIR (target/bench-ab/target-<sha12>), so
+#      the two binaries never overwrite each other. When both revisions are the
+#      same the head side gets a `-head` suffix, giving the self-comparison two
+#      independent checkouts, target dirs and processes.
 #   3. Copies crates/sag2-bench into each worktree (it does not exist at old
 #      revisions) and inserts its workspace member line. The insertion is
 #      verified; a silent miss would build the wrong crate.
 #   4. Builds both offline in release mode and runs an identical command matrix
-#      against each binary.
-#   5. Writes target/bench-ab/report.md with base|head|delta|delta%|noise and
-#      prints its path. Worktrees are kept; a re-run removes and re-adds them,
-#      so the script is idempotent. CARGO_TARGET_DIRs are kept, so a re-run is
-#      incremental.
+#      against each binary, with every input path absolute and taken from that
+#      revision's own worktree.
+#   5. Writes target/bench-ab/<base-sha12>..<head-sha12>/report.md and prints
+#      its path.
+#
+# Evidence is keyed by the *pair*, never by a revision alone. The two sides of
+# one comparison live in different directories, so a later run of another pair —
+# in particular the `<rev> <rev>` self-comparison, whose base side is the same
+# revision as an earlier run's head — cannot delete the raw TSV a finished
+# report depends on. Several pairs coexist on disk:
+#
+#   target/bench-ab/<base12>..<head12>/
+#     report.md         the comparison table for this pair
+#     base/{raw,flat}   the base side: raw TSV per invocation + flattened groups
+#     head/{raw,flat}   the head side, same shape
+#
+# Worktrees and CARGO_TARGET_DIRs stay keyed by revision, so a re-run is
+# incremental; a stale worktree is removed and re-added, so leftover source
+# cannot be measured.
 #
 # Requires git, cargo and awk. No jq, no python: every intermediate is TSV.
 # Exit codes: 2 dirty tree / bad usage, 3 cargo build failed, 4 worktree
-# preparation failed, 5 a benchmark command failed.
+# preparation failed, 5 a benchmark command failed or its raw output is
+# incomplete, 6 a metric had no sample on one side (the report is still written,
+# with `MISSING` rows and a `FAILED` marker).
 set -euo pipefail
 
 die() {
@@ -45,18 +61,26 @@ base_sha=$(git rev-parse --verify --quiet "$BASE_REV^{commit}") ||
 head_sha=$(git rev-parse --verify --quiet "$HEAD_REV^{commit}") ||
 	die "not a commit: $HEAD_REV"
 
-slug() { printf '%s' "$1" | tr -cd 'A-Za-z0-9._-' | cut -c1-40; }
-readonly BASE_SLUG=$(slug "$BASE_REV")
+# Directory keys are revision SHAs, not the strings the caller typed: two revs
+# that slugify alike must not share a worktree or an output directory, and a
+# directory key must distinguish every commit.
+readonly BASE_KEY=${base_sha:0:12}
+readonly HEAD_KEY=${head_sha:0:12}
 # The self-comparison (base == head) needs two independent worktrees and target
 # dirs, otherwise the second preparation would move the first one from under
 # the run.
-head_slug=$(slug "$HEAD_REV")
-if [ "$BASE_SLUG" = "$head_slug" ]; then
-	head_slug="$head_slug-head"
+head_key=$HEAD_KEY
+if [ "$BASE_KEY" = "$head_key" ]; then
+	head_key="$head_key-head"
 fi
 
 readonly AB_ROOT="$repo_root/target/bench-ab"
-readonly REPORT="$AB_ROOT/report.md"
+readonly PAIR="$BASE_KEY..$HEAD_KEY"
+readonly PAIR_DIR="$AB_ROOT/$PAIR"
+readonly REPORT="$PAIR_DIR/report.md"
+readonly REPORT_TMP="$PAIR_DIR/report.md.partial"
+readonly BASE_OUT="$PAIR_DIR/base"
+readonly HEAD_OUT="$PAIR_DIR/head"
 
 # ---------------------------------------------------------------------------
 # 1. Dirty-tree gate
@@ -86,17 +110,40 @@ if [ -n "$dirty_report" ]; then
 	printf 'ab.sh: note: ignoring untracked build artifacts (target/, vendor/, .cargo/)\n' >&2
 fi
 
-mkdir -p "$AB_ROOT"
+mkdir -p "$PAIR_DIR"
+
+# A report is only something a reader can trust if a failure cannot leave it
+# looking complete. Every stage appends to `report.md.partial`; the file is
+# renamed to `report.md` only once the last table is in. Any exit before that
+# appends a FAILED marker and publishes the partial file, so a mid-run failure
+# is visible at the documented path instead of leaving a stale or truncated
+# table behind. A previous report for this pair is removed first: its raw TSV is
+# about to be replaced.
+report_done=0
+on_exit() {
+	local code=$?
+	if [ "$report_done" -ne 1 ]; then
+		{
+			printf '\n**FAILED**: ab.sh exited with status %s before this report was complete.\n' "$code"
+			printf 'Any table above is partial: treat every cell as unverified.\n'
+		} >>"$REPORT_TMP" 2>/dev/null || true
+		[ -f "$REPORT_TMP" ] && mv -f "$REPORT_TMP" "$REPORT" 2>/dev/null || true
+		printf 'ab.sh: report marked FAILED: %s\n' "$REPORT" >&2
+	fi
+	exit "$code"
+}
+trap on_exit EXIT
+
+rm -f "$REPORT" "$REPORT_TMP"
 
 # ---------------------------------------------------------------------------
 # 2. Worktrees, bench-crate copy, workspace member insertion
 # ---------------------------------------------------------------------------
 
-# prepare_rev <sha> <slug> -> echoes the worktree path
+# prepare_rev <sha> <key> -> echoes the worktree path
 prepare_rev() {
-	local sha=$1 slug_=$2
-	local wt="$AB_ROOT/wt-$slug_"
-	local tdir="$AB_ROOT/target-$slug_"
+	local sha=$1 key=$2
+	local wt="$AB_ROOT/wt-$key"
 
 	git worktree remove --force "$wt" >/dev/null 2>&1 || true
 	rm -rf "$wt"
@@ -127,16 +174,16 @@ prepare_rev() {
 	printf '%s\n' "$wt"
 }
 
-# build_rev <worktree> <slug> -> echoes the binary path
+# build_rev <worktree> <key> -> echoes the binary path
 build_rev() {
-	local wt=$1 slug_=$2
-	local tdir="$AB_ROOT/target-$slug_"
-	local log="$AB_ROOT/build-$slug_.log"
+	local wt=$1 key=$2
+	local tdir="$AB_ROOT/target-$key"
+	local log="$AB_ROOT/build-$key.log"
 
 	if ! (cd "$wt" && CARGO_TARGET_DIR="$tdir" \
 		cargo build --release --offline -p sag2-bench) >"$log" 2>&1; then
 		printf 'ab.sh: cargo build failed for %s (CARGO_TARGET_DIR=%s)\n' \
-			"$slug_" "$tdir" >&2
+			"$key" "$tdir" >&2
 		cat "$log" >&2
 		exit 3
 	fi
@@ -145,21 +192,30 @@ build_rev() {
 
 printf 'ab.sh: base %s (%s), head %s (%s)\n' \
 	"$BASE_REV" "$base_sha" "$HEAD_REV" "$head_sha" >&2
+printf 'ab.sh: pair directory %s\n' "${PAIR_DIR#"$repo_root"/}" >&2
 
-base_wt=$(prepare_rev "$base_sha" "$BASE_SLUG")
-head_wt=$(prepare_rev "$head_sha" "$head_slug")
-base_bin=$(build_rev "$base_wt" "$BASE_SLUG")
-head_bin=$(build_rev "$head_wt" "$head_slug")
+base_wt=$(prepare_rev "$base_sha" "$BASE_KEY")
+head_wt=$(prepare_rev "$head_sha" "$head_key")
+base_bin=$(build_rev "$base_wt" "$BASE_KEY")
+head_bin=$(build_rev "$head_wt" "$head_key")
 
 # ---------------------------------------------------------------------------
 # 3. The command matrix — identical argv for both binaries
 # ---------------------------------------------------------------------------
 #
-# build: one invocation already yields --repeat 3 measured samples (warmup
-# dropped), so its noise band comes from the repetitions themselves.
-# query: qps is a single aggregate per invocation, so the whole command is run
-# AB_QUERY_RUNS times per revision to give qps a spread. Recall is
-# deterministic and runs once per revision as a cross-revision sanity check.
+# build: `--repeat 3` is one warmup build plus two measured builds (the tool
+# excludes repeat 0 from its summary), so its noise band comes from those two
+# samples.
+# query: `--repeat 3` is one discarded warmup pass over the query set plus three
+# timed passes, so each query already has three samples; qps is a single
+# aggregate per invocation, so the whole command is run AB_QUERY_RUNS times per
+# revision to give it a spread. Recall is deterministic and runs once per
+# revision as a cross-revision sanity check.
+#
+# Every input path handed to the binary is absolute and comes from that
+# revision's own worktree: a relative `golden/sources` would silently be read
+# from the invoking checkout, which is a different tree whenever the pair moves
+# the corpus.
 
 readonly AB_QUERY_RUNS=${AB_QUERY_RUNS:-3}
 
@@ -171,16 +227,21 @@ run_cmd() { # <raw-dir> <name> <command...>
 		cat "$raw/$name.err" >&2
 		exit 5
 	fi
-	if [ -s "$raw/$name.err" ]; then
-		printf 'ab.sh: note: %s wrote to stderr:\n' "$name" >&2
-		sed 's/^/  /' "$raw/$name.err" >&2
+	# `build` writes `index:` and `DETERMINISM:` to stderr by design; anything
+	# else is a surprise worth printing, so a real warning is not buried under
+	# the routine lines.
+	local unexpected
+	unexpected=$(grep -v -E '^(index: |DETERMINISM: )' "$raw/$name.err" || true)
+	if [ -n "$unexpected" ]; then
+		printf 'ab.sh: note: %s wrote unexpected stderr:\n' "$name" >&2
+		printf '%s\n' "$unexpected" | sed 's/^/  /' >&2
 	fi
 }
 
-run_matrix() { # <bin> <workdir> <flatsdir> <worktree>
-	local bin=$1 out=$2 flat=$3
-	local wt=$4
+run_matrix() { # <bin> <side-out-dir> <worktree>
+	local bin=$1 out=$2 wt=$3
 	local raw="$out/raw"
+	local flat="$out/flat"
 	local fixtures="$wt/crates/sag2-bench/fixtures"
 
 	rm -rf "$out"
@@ -209,7 +270,7 @@ EOF
 		"$bin" build --synthetic docs=2000,words=400,seed=7 --repeat 3 \
 		--keep --output "$out/build-synth" --format tsv
 	run_cmd "$raw" build-golden \
-		"$bin" build --input golden/sources --repeat 3 \
+		"$bin" build --input "$wt/golden/sources" --repeat 3 \
 		--output "$out/build-golden" --format tsv
 	run_cmd "$raw" build-fixture \
 		"$bin" build --input "$fixtures/corpus" --repeat 3 \
@@ -271,23 +332,62 @@ EOF
 	cat "$flat/recall-fixture.flat" >"$flat/group-recall.flat"
 }
 
-base_out="$AB_ROOT/out-$BASE_SLUG"
-head_out="$AB_ROOT/out-$head_slug"
+# verify_raw <side-out-dir> <side-label>
+#
+# The comparison table reports a metric that no side produced as MISSING, but a
+# workload that produced no files at all must not reach it: name the file here
+# and stop, rather than printing a table over an empty group.
+verify_raw() {
+	local out=$1 side=$2 f i
+	for f in build-synth build-golden build-fixture recall-fixture; do
+		[ -s "$out/raw/$f.tsv" ] ||
+			{
+				printf 'ab.sh: %s side produced no %s.tsv\n' "$side" "$f" >&2
+				exit 5
+			}
+	done
+	for ((i = 1; i <= AB_QUERY_RUNS; i++)); do
+		for f in query-synth-expand query-expand query-single; do
+			[ -s "$out/raw/$f-$i.tsv" ] ||
+				{
+					printf 'ab.sh: %s side produced no %s-%s.tsv (AB_QUERY_RUNS=%s)\n' \
+						"$side" "$f" "$i" "$AB_QUERY_RUNS" >&2
+					exit 5
+				}
+		done
+	done
+	# A query TSV without a `mean` row (an empty query set) flattens to nothing
+	# and would disappear from the table.
+	for f in "$out"/raw/query-*.tsv; do
+		awk -F'\t' '$1 == "mean" { found = 1 } END { exit !found }' "$f" ||
+			{
+				printf 'ab.sh: %s side: %s has no mean row\n' "$side" "${f##*/}" >&2
+				exit 5
+			}
+	done
+}
 
 printf 'ab.sh: running the command matrix ...\n' >&2
-run_matrix "$base_bin" "$base_out" "$base_out/flat" "$base_wt"
-run_matrix "$head_bin" "$head_out" "$head_out/flat" "$head_wt"
+run_matrix "$base_bin" "$BASE_OUT" "$base_wt"
+verify_raw "$BASE_OUT" base
+run_matrix "$head_bin" "$HEAD_OUT" "$head_wt"
+verify_raw "$HEAD_OUT" head
 
 # ---------------------------------------------------------------------------
 # 4. Comparison table
 # ---------------------------------------------------------------------------
 
 # compare_table <title> <base-flat> <head-flat> <metric list>
+#
+# A metric that either side never produced is printed as a MISSING row and the
+# table exits 6: a metric that silently disappears reads as "no difference".
 compare_table() {
 	local title=$1 base_flat=$2 head_flat=$3 metrics=$4
 	printf '\n### %s\n\n' "$title"
+	# Dispatch on the file name, not `FNR == NR`: an empty base flat would make
+	# the first head record look like a base record.
 	awk -F'\t' -v metrics="$metrics" '
-		FNR == NR { b[$1] = (($1 in b) ? b[$1] " " : "") $2; next }
+		FILENAME == ARGV[1] { b[$1] = (($1 in b) ? b[$1] " " : "") $2; next }
 		{ h[$1] = (($1 in h) ? h[$1] " " : "") $2 }
 		function fmt(v,   a) {
 			if (v == int(v)) return sprintf("%.0f", v)
@@ -311,9 +411,15 @@ compare_table() {
 			print "| metric | base | head | delta | delta% | noise |"
 			print "|---|---:|---:|---:|---:|---|"
 			n = split(metrics, m, " ")
+			missing = 0
 			for (i = 1; i <= n; i++) {
 				k = m[i]
-				if (!(k in b) || !(k in h)) continue
+				if (!(k in b) || !(k in h)) {
+					side = (!(k in b) && !(k in h)) ? "both sides" : ((k in b) ? "head" : "base")
+					printf "| %s | - | - | - | - | **MISSING** on %s — no sample |\n", k, side
+					missing++
+					continue
+				}
 				calc(b[k]); bmed = MED; blo = LO; bhi = HI; bsp = SP; bn = N
 				calc(h[k]); hmed = MED; hlo = LO; hhi = HI; hsp = SP; hn = N
 				delta = hmed - bmed
@@ -334,6 +440,10 @@ compare_table() {
 					k, fmt(bmed), fmt(hmed), fmt(delta), pctxt, \
 					fmt(blo), fmt(bhi), fmt(hlo), fmt(hhi), band
 			}
+			if (missing) {
+				printf "\n**FAILED**: %d of %d metrics had no sample on at least one side.\n", missing, n
+				exit 6
+			}
 		}
 	' "$base_flat" "$head_flat"
 }
@@ -342,53 +452,83 @@ build_metrics="wall_ms rss_peak_kib index_bytes documents chunks freq_keys"
 query_metrics="qps p50_ms p95_ms elapsed_ms retrieval_count expansion_queries judge_candidates"
 recall_metrics="R@10/fused R@10/baseline MRR@10/fused MRR@10/baseline"
 
-{
+report_header() {
 	printf '# sag2-bench A/B report\n\n'
 	printf -- '- base: `%s` (%s)\n' "$BASE_REV" "$base_sha"
 	printf -- '- head: `%s` (%s)\n' "$HEAD_REV" "$head_sha"
+	printf -- '- pair: `%s` — this report, and the raw TSV it reads, live in `%s`\n' \
+		"$PAIR" "${PAIR_DIR#"$repo_root"/}"
 	printf -- '- generated: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 	printf -- '- host: %s / %s / %s\n' "$(uname -srm)" \
 		"$(nproc) cpus" "$(awk -F: '/^model name/ { gsub(/^ +/, "", $2); print $2; exit }' /proc/cpuinfo)"
 	printf -- '- toolchain: %s / %s\n' "$(rustc --version)" "$(cargo --version)"
-	printf -- '- query repeats: %s outer x `--repeat 3` inner\n' "$AB_QUERY_RUNS"
+	printf -- '- build samples: `--repeat 3` = one warmup build + 2 measured builds per invocation\n'
+	printf -- '- query samples: %s invocations x `--repeat 3` = one warmup pass + 3 measured passes each\n' \
+		"$AB_QUERY_RUNS"
 	printf '\n'
 	printf 'delta = head median - base median; delta%% is relative to base.\n'
 	printf 'noise = the per-revision min-max range and (max-min)/median as a band.\n'
 	printf 'A delta whose magnitude is inside the larger of the two bands is marked `noise`.\n'
+	printf 'A metric with no sample on one side is a `MISSING` row and fails the run.\n'
 	printf '`rss_peak_kib` is a single sample per revision: VmHWM never decreases inside one\n'
 	printf 'process, so repeats cannot spread it. Quantify it with a `<rev> <rev>` self-run.\n'
 	printf 'Latency and wall-clock are warm-cache only and are not assertions: read them\n'
 	printf 'against the band, never against a threshold.\n\n'
 	printf '## Command matrix (identical argv for both binaries)\n\n'
+	printf '`WT` is that revision'"'"'s own worktree; every input path is absolute and comes\n'
+	printf 'from the revision being measured, never from the invoking checkout.\n\n'
 	printf '```\n'
 	printf 'build  --synthetic docs=2000,words=400,seed=7 --repeat 3 --keep --output OUT/build-synth --format tsv\n'
-	printf 'build  --input golden/sources --repeat 3 --output OUT/build-golden --format tsv\n'
-	printf 'build  --input crates/sag2-bench/fixtures/corpus --repeat 3 --keep --output OUT/build-fixture --format tsv\n'
-	printf 'query  --index OUT/build-fixture/index/index.sqlite --queries fixtures/queries.tsv --max-hops 2 --repeat 3 --format tsv   (x%s)\n' "$AB_QUERY_RUNS"
+	printf 'build  --input WT/golden/sources --repeat 3 --output OUT/build-golden --format tsv\n'
+	printf 'build  --input WT/crates/sag2-bench/fixtures/corpus --repeat 3 --keep --output OUT/build-fixture --format tsv\n'
+	printf 'query  --index OUT/build-fixture/index/index.sqlite --queries WT/crates/sag2-bench/fixtures/queries.tsv --max-hops 2 --repeat 3 --format tsv   (x%s)\n' "$AB_QUERY_RUNS"
 	printf 'query  --index OUT/build-synth/index/index.sqlite --queries target/bench-ab/queries-synthetic.tsv --max-hops 2 --repeat 3 --format tsv   (x%s)\n' "$AB_QUERY_RUNS"
-	printf 'query  --index OUT/build-fixture/index/index.sqlite --queries fixtures/queries.tsv --max-hops 0 --repeat 3 --format tsv   (x%s)\n' "$AB_QUERY_RUNS"
-	printf 'recall --index OUT/build-fixture/index/index.sqlite --qrels fixtures/qrels.tsv --k 1,2,5,10 --format tsv\n'
+	printf 'query  --index OUT/build-fixture/index/index.sqlite --queries WT/crates/sag2-bench/fixtures/queries.tsv --max-hops 0 --repeat 3 --format tsv   (x%s)\n' "$AB_QUERY_RUNS"
+	printf 'recall --index OUT/build-fixture/index/index.sqlite --qrels WT/crates/sag2-bench/fixtures/qrels.tsv --k 1,2,5,10 --format tsv\n'
 	printf '```\n'
+}
 
-	compare_table 'build --synthetic docs=2000,words=400,seed=7' \
-		"$base_out/flat/group-build-synth.flat" "$head_out/flat/group-build-synth.flat" "$build_metrics"
-	compare_table 'build --input golden/sources' \
-		"$base_out/flat/group-build-golden.flat" "$head_out/flat/group-build-golden.flat" "$build_metrics"
-	compare_table 'build --input crates/sag2-bench/fixtures/corpus' \
-		"$base_out/flat/group-build-fixture.flat" "$head_out/flat/group-build-fixture.flat" "$build_metrics"
-	compare_table 'query --max-hops 2 (synthetic corpus, generated queries)' \
-		"$base_out/flat/group-query-synth.flat" "$head_out/flat/group-query-synth.flat" "$query_metrics"
-	compare_table 'query --max-hops 2 (fixture corpus)' \
-		"$base_out/flat/group-query-expand.flat" "$head_out/flat/group-query-expand.flat" "$query_metrics"
-	compare_table 'query --max-hops 0 (single hop)' \
-		"$base_out/flat/group-query-single.flat" "$head_out/flat/group-query-single.flat" "$query_metrics"
-	compare_table 'recall (deterministic, same index and qrels)' \
-		"$base_out/flat/group-recall.flat" "$head_out/flat/group-recall.flat" "$recall_metrics"
-
+report_footer() {
 	printf '\n## Reproduce\n\n'
 	printf '```\nbash crates/sag2-bench/ab.sh %s %s\n```\n' "$BASE_REV" "$HEAD_REV"
-	printf '\nRaw TSV per run: `%s` and `%s`.\n' \
-		"${base_out#"$repo_root"/}/raw" "${head_out#"$repo_root"/}/raw"
-} >"$REPORT"
+	printf '\nRaw TSV per invocation lives beside this report: `%s/raw/` (base), `%s/raw/` (head).\n' \
+		"${BASE_OUT#"$repo_root"/}" "${HEAD_OUT#"$repo_root"/}"
+	printf 'A different revision pair writes a different `%s/<base12>..<head12>/` directory,\n' \
+		"${AB_ROOT#"$repo_root"/}"
+	printf 'so re-running another pair never deletes this evidence.\n'
+}
 
+# Run one report stage into the partial file. A stage that fails leaves the
+# marker to the exit trap; a MISSING-metric table keeps its own exit code.
+append_report() {
+	local code=0
+	"$@" >>"$REPORT_TMP" || code=$?
+	if [ "$code" -ne 0 ]; then
+		printf 'ab.sh: report stage failed (status %s): %s\n' "$code" "$*" >&2
+		[ "$code" -eq 6 ] || code=5
+		exit "$code"
+	fi
+}
+
+: >"$REPORT_TMP"
+
+append_report report_header
+append_report compare_table 'build --synthetic docs=2000,words=400,seed=7' \
+	"$BASE_OUT/flat/group-build-synth.flat" "$HEAD_OUT/flat/group-build-synth.flat" "$build_metrics"
+append_report compare_table 'build --input golden/sources' \
+	"$BASE_OUT/flat/group-build-golden.flat" "$HEAD_OUT/flat/group-build-golden.flat" "$build_metrics"
+append_report compare_table 'build --input crates/sag2-bench/fixtures/corpus' \
+	"$BASE_OUT/flat/group-build-fixture.flat" "$HEAD_OUT/flat/group-build-fixture.flat" "$build_metrics"
+append_report compare_table 'query --max-hops 2 (synthetic corpus, generated queries)' \
+	"$BASE_OUT/flat/group-query-synth.flat" "$HEAD_OUT/flat/group-query-synth.flat" "$query_metrics"
+append_report compare_table 'query --max-hops 2 (fixture corpus)' \
+	"$BASE_OUT/flat/group-query-expand.flat" "$HEAD_OUT/flat/group-query-expand.flat" "$query_metrics"
+append_report compare_table 'query --max-hops 0 (single hop)' \
+	"$BASE_OUT/flat/group-query-single.flat" "$HEAD_OUT/flat/group-query-single.flat" "$query_metrics"
+append_report compare_table 'recall (deterministic: same corpus and qrels, one index per revision)' \
+	"$BASE_OUT/flat/group-recall.flat" "$HEAD_OUT/flat/group-recall.flat" "$recall_metrics"
+append_report report_footer
+
+mv -f "$REPORT_TMP" "$REPORT"
+report_done=1
 printf 'ab.sh: report written to %s\n' "$REPORT"

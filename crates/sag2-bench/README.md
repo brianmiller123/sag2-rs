@@ -55,7 +55,9 @@ Counts are deterministic and are checked for drift across passes; a drift exits
 
 Scores a qrels file against the ranked lists the search loop produces: `R@k`
 for every requested cutoff and `MRR@k` at the largest cutoff, per language, once
-for the fused list and once for the hop-0 baseline. Each query is scored once;
+for the fused list and once for the hop-0 baseline. At the default `--max-hops 0`
+the fused list **is** the baseline list, so the two columns coincide by
+construction — they only diverge once expansion runs. Each query is scored once;
 consecutive repeats of the same document are collapsed first.
 
 **Relevance is keyed by `document_id`** — the corpus build-order position, not a
@@ -76,7 +78,8 @@ exact `Hit.title` values instead.
   not the code. Only the deterministic quantities (counts, bytes, metric maths)
   are assertable, and only those are asserted in tests.
 - **No single published number.** A lone timing is not a result. Protocol:
-  discard one warmup pass, collect `--repeat` samples (default 3), and report
+  discard one warmup pass, collect the `--repeat` measured samples — `--repeat`
+  counts the warmup, so the default `--repeat 3` yields **two** — and report
   min/median/max. Anything below the observed spread is noise.
 - **No relevance claim.** `query` and `recall` drive the real search loop with
   `RankJudge`, a deterministic stub that scores candidate *i* of *n* as
@@ -207,7 +210,7 @@ pull in candidates your qrels never saw, so only compare `R@k` runs that share
 ## A/B: two revisions on one machine
 
 ```bash
-bash crates/sag2-bench/ab.sh 78bfdf9 5d7b6c6   # writes target/bench-ab/report.md
+bash crates/sag2-bench/ab.sh 78bfdf9 5d7b6c6   # target/bench-ab/<base12>..<head12>/report.md
 bash crates/sag2-bench/ab.sh 5d7b6c6 5d7b6c6   # the same revision twice = the noise band
 ```
 
@@ -220,19 +223,40 @@ another crate — then builds both offline in release mode and runs one identica
 command matrix against each binary. Worktrees are re-created on every run, so a
 re-run is idempotent.
 
+Every input path handed to a binary is absolute and points into that revision's
+own worktree (`WT/golden/sources`, `WT/crates/sag2-bench/fixtures/…`), so a
+relative path can never read the invoking checkout's corpus by accident.
+
+**Evidence is keyed by the pair, not by a revision.** Each pair writes its own
+directory and never touches another pair's:
+
+```text
+target/bench-ab/<base12>..<head12>/
+  report.md         the comparison table for this pair
+  base/{raw,flat}   base side: one TSV per invocation + flattened groups
+  head/{raw,flat}   head side, same shape
+```
+
+That is what makes a `<rev> <rev>` self-comparison safe next to a run whose head
+is the same revision: the two runs share a revision but never an output
+directory. `base/raw` is listed nowhere else, so the head side of a finished
+report survives later runs.
+
 The report has one table per workload with `base | head | delta | delta% |
 noise`:
 
-- `base`/`head` are the median of the samples of that revision (build: the
-  `--repeat` measured passes; query: the whole command run three times, because
-  QPS is a single aggregate per invocation).
+- `base`/`head` are the median of the samples of that revision. A build
+  invocation is `--repeat 3` = one warmup build + **two** measured builds, so a
+  build median is the midpoint of two samples (a range, not a spread); a query
+  invocation is one warmup pass + three measured passes per query, and the whole
+  command runs three times because QPS is a single aggregate per invocation.
 - `delta` is `head − base`; `delta%` is relative to base.
 - `noise` is each revision's min–max and `(max−min)/median` as a band. The band
   used for judging is the larger of the two revisions'.
 
 **Reading it:** if `|delta%|` is inside the band, the cell says `(noise)` and
 there is no result — the two revisions differ by less than the machine differs
-from itself. A `(head 78bfdf9, head 78bfdf9)` self-comparison is the only honest
+from itself. A `(head 5d7b6c6, head 5d7b6c6)` self-comparison is the only honest
 calibration of that band; run it before believing any win.
 
 One metric cannot be judged this way: `rss_peak_kib` is a high-water mark, so it
@@ -240,9 +264,18 @@ never decreases inside a process and repeats cannot spread it. Read its delta as
 a single observation and quantify the cross-process spread with the
 self-comparison.
 
+**Failures are loud.** A metric that one side never produced is printed as a
+`MISSING` row and the run exits `6`; a side that produced no output file at all
+exits `5` naming the file. The report is assembled in `report.md.partial` and
+renamed into place only when the last table is in, so a mid-run failure leaves a
+`**FAILED**` marker at `report.md` instead of a plausible-looking partial table.
+Exit codes: `2` dirty tree / bad usage, `3` cargo build failed, `4` worktree
+preparation failed, `5` a benchmark command failed or its output is incomplete,
+`6` a metric had no sample on one side.
+
 ## Reproduce
 
 ```bash
 cargo test --offline -p sag2-bench          # metric maths, recall fixture, determinism
-bash crates/sag2-bench/ab.sh <base> <head>  # numbers in target/bench-ab/report.md
+bash crates/sag2-bench/ab.sh <base> <head>  # numbers in target/bench-ab/<base12>..<head12>/report.md
 ```
