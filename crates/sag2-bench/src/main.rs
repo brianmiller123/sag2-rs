@@ -8,9 +8,21 @@
 //!
 //! Every repeat builds a fresh index with [`RebuildPolicy::Always`] into
 //! `<output>/r<i>`.  Repeat 0 is warmup: it is printed but excluded from the
-//! [`Summary`].  The deterministic counts (`documents`, `chunks`, `freq_keys`)
-//! are compared across repeats - a difference is a bench bug, so the run prints
-//! `DETERMINISM: MISMATCH` and exits `3`.
+//! [`Summary`], which therefore needs at least one measured repeat.
+//!
+//! The deterministic quantities (`documents`, `chunks`, `freq_keys` and
+//! `index_bytes`) are compared against the warmup.  `index_bytes` is included
+//! because a rebuild that allocates different SQLite pages is exactly the
+//! regression this gate exists to catch; when it drifts the message names the
+//! quantity (`differs: index_bytes`).  Any difference prints
+//! `DETERMINISM: MISMATCH` and exits `3`.  With a single repeat there is nothing
+//! to compare, so the run prints `DETERMINISM: SKIPPED (needs >= 2 repeats)`
+//! and the summary cells read `-`.
+//!
+//! Memory is reported as an absolute peak (`rss_peak_kib`, `VmHWM`) plus the
+//! growth of that high-water mark during the repeat (`rss_hwm_growth_kib`).
+//! `VmHWM` never decreases, so after the warmup the growth is legitimately `0`
+//! whenever the repeat adds no new peak; compare `rss_peak_kib` across repeats.
 //!
 //! Exit codes: `0` success, `2` usage error, `3` runtime error.
 //!
@@ -46,7 +58,12 @@ const BUILD_USAGE: &str =
 Each repeat builds into <output>/r<i> with RebuildPolicy::Always.  Repeat 0 is\n\
 warmup: it is reported but excluded from the summary.  Defaults: --repeat 3,\n\
 --profile sag2-zh-v1, --index-workers 1, --format tsv.  TSV lines starting with\n\
-`#` are metadata; the body has the columns metric, repeat, value.";
+`#` are metadata; the body has the columns metric, repeat, value.\n\n\
+Determinism compares documents, chunks, freq_keys and index_bytes against the\n\
+warmup.  --repeat 1 has nothing to compare: it prints\n\
+DETERMINISM: SKIPPED (needs >= 2 repeats) and `-` in every summary cell.\n\
+Synthetic corpora draw from a fixed 2010-word vocabulary (2000 ASCII + 10 CJK),\n\
+so freq_keys saturates at 2010 however large docs and words are.";
 
 /// A failure that decides the process exit code.
 enum Failure {
@@ -144,7 +161,7 @@ struct Measurement {
     freq_keys: usize,
     index_bytes: u64,
     rss_peak_kib: Option<u64>,
-    rss_delta_kib: Option<u64>,
+    rss_hwm_growth_kib: Option<u64>,
 }
 
 fn build(args: &[String]) -> Result<(), Failure> {
@@ -161,12 +178,12 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
     let defaults = IndexOptions::default();
     let mut input: Option<Input> = None;
     let mut output: Option<PathBuf> = None;
-    let mut repeat = 3usize;
-    let mut profile = defaults.profile;
-    let mut chunk_chars = defaults.chunk_chars;
-    let mut index_workers = 1usize;
+    let mut repeat: Option<usize> = None;
+    let mut profile: Option<Profile> = None;
+    let mut chunk_chars: Option<usize> = None;
+    let mut index_workers: Option<usize> = None;
     let mut keep = false;
-    let mut format = Format::Tsv;
+    let mut format: Option<Format> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -191,51 +208,57 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
                 input = Some(parse_synthetic(text)?);
             }
             "--output" => {
-                output = Some(PathBuf::from(value(args, &mut index, "--output")?));
+                let path = PathBuf::from(value(args, &mut index, "--output")?);
+                set_once(&mut output, "--output", path)?;
             }
             "--repeat" => {
                 let text = value(args, &mut index, "--repeat")?;
-                repeat = text
+                let parsed: usize = text
                     .parse()
                     .map_err(|_| format!("--repeat: {text:?} is not a positive integer"))?;
-                if repeat == 0 {
+                if parsed == 0 {
                     return Err("--repeat must be at least 1".to_owned());
                 }
+                set_once(&mut repeat, "--repeat", parsed)?;
             }
             "--profile" => {
                 let text = value(args, &mut index, "--profile")?;
-                profile = text
+                let parsed = text
                     .parse::<Profile>()
                     .map_err(|error| format!("--profile: {error}"))?;
+                set_once(&mut profile, "--profile", parsed)?;
             }
             "--chunk-chars" => {
                 let text = value(args, &mut index, "--chunk-chars")?;
-                chunk_chars = text
+                let parsed: usize = text
                     .parse()
                     .map_err(|_| format!("--chunk-chars: {text:?} is not a positive integer"))?;
-                if chunk_chars == 0 {
+                if parsed == 0 {
                     return Err("--chunk-chars must be at least 1".to_owned());
                 }
+                set_once(&mut chunk_chars, "--chunk-chars", parsed)?;
             }
             "--index-workers" => {
                 let text = value(args, &mut index, "--index-workers")?;
-                index_workers = text
+                let parsed: usize = text
                     .parse()
                     .map_err(|_| format!("--index-workers: {text:?} is not a positive integer"))?;
-                if index_workers == 0 {
+                if parsed == 0 {
                     return Err("--index-workers must be at least 1".to_owned());
                 }
+                set_once(&mut index_workers, "--index-workers", parsed)?;
             }
             "--keep" => keep = true,
             "--format" => {
                 let text = value(args, &mut index, "--format")?;
-                format = match text {
+                let parsed = match text {
                     "tsv" => Format::Tsv,
                     "md" => Format::Md,
                     other => {
                         return Err(format!("--format: {other:?} is neither \"tsv\" nor \"md\""))
                     }
                 };
+                set_once(&mut format, "--format", parsed)?;
             }
             flag => return Err(format!("unknown argument {flag}\n{BUILD_USAGE}")),
         }
@@ -247,13 +270,23 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
     Ok(Parsed::Build(Config {
         input,
         output,
-        repeat,
-        profile,
-        chunk_chars,
-        index_workers,
+        repeat: repeat.unwrap_or(3),
+        profile: profile.unwrap_or(defaults.profile),
+        chunk_chars: chunk_chars.unwrap_or(defaults.chunk_chars),
+        index_workers: index_workers.unwrap_or(1),
         keep,
-        format,
+        format: format.unwrap_or(Format::Tsv),
     }))
+}
+
+/// Store `value` in `slot`, rejecting a second occurrence of `flag` so that a
+/// repeated flag never silently wins over the first one.
+fn set_once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{flag} may be given only once\n{BUILD_USAGE}"));
+    }
+    *slot = Some(value);
+    Ok(())
 }
 
 /// The value of the flag at `args[index]`, advancing `index` past it.
@@ -330,7 +363,10 @@ fn run_build(config: &Config) -> Result<(), String> {
                 .map_err(|error| format!("cannot clear {}: {error}", directory.display()))?;
         }
         let index_path = directory.join("index.sqlite");
-        let rss_before = stats::read_rss_kib();
+        // `VmHWM` is a monotonic high-water mark: comparing it before and after
+        // the repeat gives the growth of that mark, and comparing two `VmHWM`
+        // readings is meaningful because both are the same kind of number.
+        let rss_before = stats::peak_rss_kib();
         let timer = Timer::start();
         let (opened, _outcome) = CorpusIndex::open(
             &index_path,
@@ -360,7 +396,9 @@ fn run_build(config: &Config) -> Result<(), String> {
             freq_keys,
             index_bytes,
             rss_peak_kib,
-            rss_delta_kib: match (rss_before, rss_peak_kib) {
+            // `VmHWM` never decreases, so a repeat that sets no new peak -
+            // typically every repeat after the warmup - reads 0 here.
+            rss_hwm_growth_kib: match (rss_before, rss_peak_kib) {
                 (Some(before), Some(peak)) => Some(peak.saturating_sub(before)),
                 _ => None,
             },
@@ -380,31 +418,32 @@ fn run_build(config: &Config) -> Result<(), String> {
             .collect(),
     );
     match config.format {
-        Format::Tsv => print_tsv(config, &corpus.fingerprint, &measurements, &summary),
-        Format::Md => print_md(config, &corpus.fingerprint, &measurements, &summary),
+        Format::Tsv => print_tsv(config, &corpus.fingerprint, &measurements, summary.as_ref()),
+        Format::Md => print_md(config, &corpus.fingerprint, &measurements, summary.as_ref()),
     }
     if let Some(path) = &kept {
         eprintln!("index: {}", path.display());
     }
 
+    // The warmup is the reference sample, so the number of compared samples is
+    // one less than the number of repeats.
+    let samples = measurements.len().saturating_sub(1);
+    if samples == 0 {
+        eprintln!("DETERMINISM: SKIPPED (needs >= 2 repeats)");
+        return Ok(());
+    }
     let mismatches = mismatches(&measurements);
     if !mismatches.is_empty() {
         eprintln!("DETERMINISM: MISMATCH");
         for mismatch in &mismatches {
             eprintln!("  {mismatch}");
         }
-        return Err(format!(
-            "the build counts differ across {} repeats",
-            measurements.len()
-        ));
+        return Err("the build measurements differ from the warmup".to_owned());
     }
     if let Some(first) = measurements.first() {
         eprintln!(
-            "DETERMINISM: OK ({} repeats, documents={} chunks={} freq_keys={})",
-            measurements.len(),
-            first.documents,
-            first.chunks,
-            first.freq_keys
+            "DETERMINISM: OK (samples compared: {samples}; documents={} chunks={} freq_keys={} index_bytes={})",
+            first.documents, first.chunks, first.freq_keys, first.index_bytes
         );
     }
     Ok(())
@@ -423,6 +462,14 @@ fn keep_last_index(config: &Config) -> Result<PathBuf, String> {
     Ok(kept.join("index.sqlite"))
 }
 
+/// The deterministic quantities that must not differ between repeats.
+///
+/// `index_bytes` is compared deliberately: plan invariant 3 makes index bytes
+/// assertable, and a rebuild that allocates different SQLite pages is exactly
+/// the regression this gate exists to catch.  SQLite page allocation is not
+/// guaranteed to be identical across arbitrary runs, so every message names the
+/// quantity that drifted (`differs: index_bytes`), letting an operator tell a
+/// real build change from page-allocation noise.
 fn mismatches(measurements: &[Measurement]) -> Vec<String> {
     let Some(first) = measurements.first() else {
         return Vec::new();
@@ -431,20 +478,26 @@ fn mismatches(measurements: &[Measurement]) -> Vec<String> {
     for measurement in &measurements[1..] {
         if measurement.documents != first.documents {
             mismatches.push(format!(
-                "{}: documents {} != {}",
+                "{}: documents {} != {} (differs: documents)",
                 measurement.repeat, measurement.documents, first.documents
             ));
         }
         if measurement.chunks != first.chunks {
             mismatches.push(format!(
-                "{}: chunks {} != {}",
+                "{}: chunks {} != {} (differs: chunks)",
                 measurement.repeat, measurement.chunks, first.chunks
             ));
         }
         if measurement.freq_keys != first.freq_keys {
             mismatches.push(format!(
-                "{}: freq_keys {} != {}",
+                "{}: freq_keys {} != {} (differs: freq_keys)",
                 measurement.repeat, measurement.freq_keys, first.freq_keys
+            ));
+        }
+        if measurement.index_bytes != first.index_bytes {
+            mismatches.push(format!(
+                "{}: index_bytes {} != {} (differs: index_bytes)",
+                measurement.repeat, measurement.index_bytes, first.index_bytes
             ));
         }
     }
@@ -464,7 +517,23 @@ fn optional(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
-fn print_tsv(config: &Config, fingerprint: &str, measurements: &[Measurement], summary: &Summary) {
+/// Format one summary cell, or `-` when no repeat was measured: a summary of
+/// nothing is not a 0 ms build.
+fn summary_cell(summary: Option<&Summary>, pick: impl Fn(&Summary) -> f64) -> String {
+    summary.map_or_else(|| "-".to_owned(), |summary| format!("{:.3}", pick(summary)))
+}
+
+/// The sample count cell, or `-` when there is no sample.
+fn summary_count(summary: Option<&Summary>) -> String {
+    summary.map_or_else(|| "-".to_owned(), |summary| summary.n.to_string())
+}
+
+fn print_tsv(
+    config: &Config,
+    fingerprint: &str,
+    measurements: &[Measurement],
+    summary: Option<&Summary>,
+) {
     println!("# sag2-bench build");
     println!("# corpus: {}", describe(&config.input));
     println!("# fingerprint: {fingerprint}");
@@ -485,18 +554,29 @@ fn print_tsv(config: &Config, fingerprint: &str, measurements: &[Measurement], s
             optional(measurement.rss_peak_kib)
         );
         println!(
-            "rss_delta_kib\t{repeat}\t{}",
-            optional(measurement.rss_delta_kib)
+            "rss_hwm_growth_kib\t{repeat}\t{}",
+            optional(measurement.rss_hwm_growth_kib)
         );
     }
-    println!("wall_ms\tsummary_n\t{}", summary.n);
-    println!("wall_ms\tsummary_min\t{:.3}", summary.min);
-    println!("wall_ms\tsummary_median\t{:.3}", summary.median);
-    println!("wall_ms\tsummary_max\t{:.3}", summary.max);
-    println!("wall_ms\tsummary_mean\t{:.3}", summary.mean);
+    println!("wall_ms\tsummary_n\t{}", summary_count(summary));
+    println!("wall_ms\tsummary_min\t{}", summary_cell(summary, |s| s.min));
+    println!(
+        "wall_ms\tsummary_median\t{}",
+        summary_cell(summary, |s| s.median)
+    );
+    println!("wall_ms\tsummary_max\t{}", summary_cell(summary, |s| s.max));
+    println!(
+        "wall_ms\tsummary_mean\t{}",
+        summary_cell(summary, |s| s.mean)
+    );
 }
 
-fn print_md(config: &Config, fingerprint: &str, measurements: &[Measurement], summary: &Summary) {
+fn print_md(
+    config: &Config,
+    fingerprint: &str,
+    measurements: &[Measurement],
+    summary: Option<&Summary>,
+) {
     println!("# sag2-bench build");
     println!();
     println!("- corpus: {}", describe(&config.input));
@@ -507,7 +587,7 @@ fn print_md(config: &Config, fingerprint: &str, measurements: &[Measurement], su
     println!("- repeat: {}", config.repeat);
     println!();
     println!(
-        "| repeat | wall_ms | documents | chunks | freq_keys | index_bytes | rss_peak_kib | rss_delta_kib |"
+        "| repeat | wall_ms | documents | chunks | freq_keys | index_bytes | rss_peak_kib | rss_hwm_growth_kib |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|---:|");
     for measurement in measurements {
@@ -520,7 +600,7 @@ fn print_md(config: &Config, fingerprint: &str, measurements: &[Measurement], su
             measurement.freq_keys,
             measurement.index_bytes,
             optional(measurement.rss_peak_kib),
-            optional(measurement.rss_delta_kib)
+            optional(measurement.rss_hwm_growth_kib)
         );
     }
     println!();
@@ -529,7 +609,98 @@ fn print_md(config: &Config, fingerprint: &str, measurements: &[Measurement], su
     println!("| n | min | median | max | mean |");
     println!("|---:|---:|---:|---:|---:|");
     println!(
-        "| {} | {:.3} | {:.3} | {:.3} | {:.3} |",
-        summary.n, summary.min, summary.median, summary.max, summary.mean
+        "| {} | {} | {} | {} | {} |",
+        summary_count(summary),
+        summary_cell(summary, |s| s.min),
+        summary_cell(summary, |s| s.median),
+        summary_cell(summary, |s| s.max),
+        summary_cell(summary, |s| s.mean)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mismatches, parse_build, Measurement};
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|argument| (*argument).to_owned()).collect()
+    }
+
+    fn measurement(repeat: &str, index_bytes: u64) -> Measurement {
+        Measurement {
+            repeat: repeat.to_owned(),
+            wall_ms: 1.0,
+            documents: 1,
+            chunks: 1,
+            freq_keys: 1,
+            index_bytes,
+            rss_peak_kib: None,
+            rss_hwm_growth_kib: None,
+        }
+    }
+
+    #[test]
+    fn repeated_output_is_rejected() {
+        let Err(error) = parse_build(&args(&[
+            "--synthetic",
+            "docs=1,words=1",
+            "--output",
+            "a",
+            "--output",
+            "b",
+        ])) else {
+            panic!("a repeated --output must not silently win");
+        };
+        assert!(error.contains("--output may be given only once"), "{error}");
+    }
+
+    #[test]
+    fn repeated_value_flags_are_rejected() {
+        for flag in [
+            "--repeat",
+            "--chunk-chars",
+            "--index-workers",
+            "--format",
+            "--profile",
+        ] {
+            let value = match flag {
+                "--format" => "tsv",
+                "--profile" => "sag2-zh-v1",
+                _ => "1",
+            };
+            let Err(error) = parse_build(&args(&[
+                "--synthetic",
+                "docs=1,words=1",
+                "--output",
+                "a",
+                flag,
+                value,
+                flag,
+                value,
+            ])) else {
+                panic!("a repeated value flag must be rejected");
+            };
+            assert!(
+                error.contains(&format!("{flag} may be given only once")),
+                "{flag}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn index_byte_drift_is_a_mismatch() {
+        let mismatches = mismatches(&[measurement("warmup", 376_832), measurement("r1", 380_928)]);
+        assert_eq!(mismatches.len(), 1, "{mismatches:?}");
+        assert!(
+            mismatches[0].contains("differs: index_bytes"),
+            "{mismatches:?}"
+        );
+    }
+
+    #[test]
+    fn equal_index_bytes_are_not_a_mismatch() {
+        assert!(
+            mismatches(&[measurement("warmup", 376_832), measurement("r1", 376_832),]).is_empty()
+        );
+    }
 }

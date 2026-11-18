@@ -12,13 +12,16 @@
 //! * **synthetic** - [`Corpus::synthetic`], a deterministic corpus generated
 //!   from `(docs, words, seed)` by a xorshift64* stream, so the same triple
 //!   produces the same rows (and therefore the same counts) on every machine.
+//!   The vocabulary is a fixed 2010 words, so `freq_keys` saturates there; see
+//!   [`Corpus::synthetic`] for what that means for a report.
 //!
 //! The JSONL parser is a deliberate subset of JSON: every value must be a
 //! string or `null`, unknown keys are ignored (as `serde` ignores them in
-//! `sag2-cli`), and `\uXXXX` escapes are limited to the Basic Multilingual
-//! Plane - a surrogate pair is reported as an error instead of being decoded.
-//! `idx` is accepted and ignored: benchmark rows never name a source file, and
-//! [`Document::idx`] is left `None`.
+//! `sag2-cli`), a trailing comma before `}` is rejected (as `serde` rejects
+//! it), and `\uXXXX` escapes are limited to the Basic Multilingual Plane - a
+//! surrogate pair is reported as an error instead of being decoded.  `idx` is
+//! carried into [`Document::idx`] exactly as `sag2-cli build` does, so a
+//! bench-built index is row-interchangeable with a CLI-built one.
 //!
 //! SHA-256 is implemented here (about seventy lines, no `unsafe`) because
 //! `sha2` is a dependency of `sag2-cli`, not of `sag2`, and this crate adds no
@@ -41,6 +44,8 @@ pub struct Row {
     pub text: String,
     /// The relative path the index records, when the row has one.
     pub path: Option<String>,
+    /// The raw `idx` value, when the row has one.
+    pub idx: Option<String>,
 }
 
 /// A loaded corpus and the fingerprint its index records.
@@ -67,10 +72,14 @@ impl Corpus {
     ///
     /// The vocabulary is 2000 distinct lowercase ASCII words plus ten CJK
     /// words, so both the ASCII tokeniser and the CJK segmenter see their own
-    /// kind of input, and the number of distinct terms grows with
-    /// `docs * words` in a predictable way.  The generator is xorshift64*, not
-    /// an RNG crate: identical `(docs, words, seed)` always produce identical
-    /// rows.
+    /// kind of input.  That size is fixed rather than derived from `words`:
+    /// `freq_keys` can never exceed 2010 and is already at that ceiling once
+    /// `docs * words` reaches a few thousand tokens (200x60 = 12000 tokens
+    /// yields 2008-2010 distinct terms).  Repetition is what a frequency-based
+    /// index needs, so `freq_keys` is a determinism column, not a richness
+    /// signal; report `documents * words` or `index_bytes` to describe scale.
+    /// The generator is xorshift64*, not an RNG crate: identical
+    /// `(docs, words, seed)` always produce identical rows.
     pub fn synthetic(docs: usize, words: usize, seed: u64) -> Corpus {
         let vocabulary = vocabulary();
         let mut stream = Xorshift64Star::new(seed);
@@ -88,6 +97,7 @@ impl Corpus {
                 title,
                 text,
                 path: Some(format!("doc-{index:04}.txt")),
+                idx: None,
             });
         }
         Corpus {
@@ -104,7 +114,7 @@ impl Corpus {
                 title: &row.title,
                 text: &row.text,
                 path: row.path.as_deref(),
-                idx: None,
+                idx: row.idx.as_deref(),
             })
             .collect()
     }
@@ -167,6 +177,7 @@ impl Corpus {
                 title,
                 text,
                 path: Some(relative),
+                idx: None,
             });
         }
         Ok(Corpus {
@@ -176,20 +187,27 @@ impl Corpus {
     }
 }
 
-/// Every regular file below `directory`, recursively (symlinks are not
-/// followed: `Path::is_dir` is false for them, so they are taken as files).
+/// Every regular file below `directory`, recursively.
+///
+/// `DirEntry::file_type` reports a symlink as a symlink instead of following
+/// it, so a symlink is never descended - not even one that points at a
+/// directory - and a symlink cycle cannot recurse.  Such an entry is taken as
+/// a file; reading a symlink to a directory then fails with "Is a directory"
+/// rather than looping.
 fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(directory)
+    let mut entries: Vec<fs::DirEntry> = fs::read_dir(directory)
         .map_err(|error| format!("cannot list {}: {error}", directory.display()))?
-        .map(|entry| entry.map(|entry| entry.path()))
         .collect::<Result<_, _>>()
         .map_err(|error| format!("cannot list {}: {error}", directory.display()))?;
-    entries.sort();
+    entries.sort_by_key(fs::DirEntry::path);
     for entry in entries {
-        if entry.is_dir() {
-            collect_files(&entry, files)?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("cannot stat {}: {error}", entry.path().display()))?;
+        if file_type.is_dir() {
+            collect_files(&entry.path(), files)?;
         } else {
-            files.push(entry);
+            files.push(entry.path());
         }
     }
     Ok(())
@@ -264,41 +282,46 @@ fn pick<'a>(vocabulary: &'a [String], stream: &mut Xorshift64Star) -> &'a str {
 }
 
 /// Parse one JSONL row: a flat object whose values are strings or `null`.
+///
+/// A trailing comma before `}` is rejected: `serde` in `sag2-cli` rejects it
+/// too, so the bench never accepts a corpus the real loader would refuse.
 fn parse_row(line: &str) -> Result<Row, String> {
     let mut parser = JsonParser::new(line);
     let mut title = None;
     let mut text = None;
     let mut path = None;
+    let mut idx = None;
     parser.skip_whitespace();
     parser.expect('{')?;
-    loop {
-        parser.skip_whitespace();
-        if parser.next_if('}') {
-            break;
+    parser.skip_whitespace();
+    if !parser.next_if('}') {
+        loop {
+            let key = parser.string()?;
+            parser.skip_whitespace();
+            parser.expect(':')?;
+            parser.skip_whitespace();
+            let value = if parser.peek_char() == Some('n') {
+                parser.expect('n')?;
+                parser.literal("ull")?;
+                None
+            } else {
+                Some(parser.string()?)
+            };
+            match key.as_str() {
+                "title" => title = value,
+                "text" => text = value,
+                "path" => path = value,
+                "idx" => idx = value,
+                // Unknown keys are ignored; `serde` accepts them too.
+                _ => {}
+            }
+            parser.skip_whitespace();
+            if parser.next_if('}') {
+                break;
+            }
+            parser.expect(',')?;
+            parser.skip_whitespace();
         }
-        let key = parser.string()?;
-        parser.skip_whitespace();
-        parser.expect(':')?;
-        parser.skip_whitespace();
-        let value = if parser.peek_char() == Some('n') {
-            parser.expect('n')?;
-            parser.literal("ull")?;
-            None
-        } else {
-            Some(parser.string()?)
-        };
-        match key.as_str() {
-            "title" => title = value,
-            "text" => text = value,
-            "path" => path = value,
-            // Accepted and ignored; see the module docs.
-            _ => {}
-        }
-        parser.skip_whitespace();
-        if parser.next_if('}') {
-            break;
-        }
-        parser.expect(',')?;
     }
     parser.skip_whitespace();
     if parser.peek_char().is_some() {
@@ -308,6 +331,7 @@ fn parse_row(line: &str) -> Result<Row, String> {
         title: title.ok_or_else(|| "row lacks \"title\"".to_owned())?,
         text: text.ok_or_else(|| "row lacks \"text\"".to_owned())?,
         path,
+        idx,
     })
 }
 
@@ -560,4 +584,69 @@ fn sha256_hex(bytes: &[u8]) -> String {
         hex.push_str(&format!("{word:08x}"));
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_row, sha256_hex};
+
+    /// FIPS 180-4 known answers, cross-checked against `sha256sum`.
+    #[test]
+    fn sha256_matches_fips_vectors() {
+        for (input, expected) in [
+            (
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            // 56 bytes: the padding boundary (length field starts a new block).
+            (
+                "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            // 112 bytes: two 64-byte blocks.
+            (
+                "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+        ] {
+            assert_eq!(sha256_hex(input.as_bytes()), expected, "sha256({input:?})");
+        }
+    }
+
+    #[test]
+    fn row_carries_idx_and_path() {
+        let row = parse_row(r#"{"title":"t","text":"x","path":"a.txt","idx":"src_7"}"#)
+            .expect("a complete row parses");
+        assert_eq!(row.path.as_deref(), Some("a.txt"));
+        assert_eq!(row.idx.as_deref(), Some("src_7"));
+    }
+
+    #[test]
+    fn row_without_idx_leaves_it_none() {
+        let row = parse_row(r#"{"title":"t","text":"x"}"#).expect("a row parses");
+        assert!(row.idx.is_none());
+    }
+
+    #[test]
+    fn trailing_comma_is_rejected_like_serde() {
+        assert!(parse_row(r#"{"title":"a","text":"b",}"#).is_err());
+        assert!(parse_row(r#"{"title":"a","text":"b" , }"#).is_err());
+    }
+
+    #[test]
+    fn null_values_are_accepted() {
+        let row = parse_row(r#"{"title":"t","text":"b","path":null}"#).expect("a row parses");
+        assert_eq!(row.text, "b");
+        assert!(row.path.is_none());
+    }
+
+    #[test]
+    fn missing_title_or_text_is_rejected() {
+        assert!(parse_row(r#"{"title":"t"}"#).is_err());
+        assert!(parse_row(r#"{"text":"b"}"#).is_err());
+    }
 }

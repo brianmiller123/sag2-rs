@@ -3,8 +3,14 @@
 //!
 //! Every number here is reported, never asserted: wall-clock time on a shared
 //! machine is not a test oracle (plan invariant 3).  The deterministic counts a
-//! build reports (documents, chunks, frequency keys) come from the index, not
-//! from this module.
+//! build reports (documents, chunks, frequency keys, index bytes) come from the
+//! index, not from this module.
+//!
+//! Resident memory is read from `/proc/self/status` and split into two honest
+//! columns: the absolute peak ([`peak_rss_kib`], `VmHWM`) and how much that
+//! peak grew during the repeat.  `VmHWM` never decreases, so after the warmup
+//! a repeat that allocates no new high-water mark reports a growth of `0`; the
+//! absolute peak is the number to compare across repeats.
 
 use std::fs;
 use std::path::Path;
@@ -45,17 +51,14 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Summarise `values`; an empty slice leaves every field at zero.
-    pub fn new(mut values: Vec<f64>) -> Summary {
+    /// Summarise `values`, or `None` when there is nothing to summarise.
+    ///
+    /// An empty sample has no min, median, max or mean; reporting zeros for it
+    /// would state that a 0 ms build was measured.
+    pub fn new(mut values: Vec<f64>) -> Option<Summary> {
         let n = values.len();
         if n == 0 {
-            return Summary {
-                n: 0,
-                min: 0.0,
-                median: 0.0,
-                max: 0.0,
-                mean: 0.0,
-            };
+            return None;
         }
         values.sort_by(f64::total_cmp);
         let middle = n / 2;
@@ -65,27 +68,24 @@ impl Summary {
             values[middle]
         };
         let mean = values.iter().sum::<f64>() / n as f64;
-        Summary {
+        Some(Summary {
             n,
             min: values[0],
             median,
             max: values[n - 1],
             mean,
-        }
+        })
     }
 }
 
 /// The high-water mark of this process's resident set, in KiB (`VmHWM`).
 ///
+/// `VmHWM` is monotonic for the process lifetime, so this is an absolute peak,
+/// not a per-repeat figure, and reading it before and after a repeat yields a
+/// growth that legitimately collapses to `0` once the peak has been reached.
 /// `None` off Linux, where `/proc/self/status` does not exist.
 pub fn peak_rss_kib() -> Option<u64> {
     status_kib("VmHWM:")
-}
-
-/// This process's current resident set, in KiB (`VmRSS`), for before/after
-/// deltas.  `None` off Linux.
-pub fn read_rss_kib() -> Option<u64> {
-    status_kib("VmRSS:")
 }
 
 fn status_kib(key: &str) -> Option<u64> {
@@ -122,4 +122,41 @@ pub fn dir_bytes(path: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Summary;
+
+    fn median(values: &[f64]) -> f64 {
+        Summary::new(values.to_vec())
+            .expect("a non-empty sample has a summary")
+            .median
+    }
+
+    #[test]
+    fn empty_sample_has_no_summary() {
+        assert!(Summary::new(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn even_count_median_averages_the_middle_pair() {
+        assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), 2.5);
+        assert_eq!(median(&[1.0, 2.0]), 1.5);
+    }
+
+    #[test]
+    fn odd_count_median_is_the_middle_sample_after_sorting() {
+        assert_eq!(median(&[3.0, 1.0, 2.0]), 2.0);
+    }
+
+    #[test]
+    fn summary_reports_count_extremes_and_mean() {
+        let summary = Summary::new(vec![4.0, 1.0, 3.0, 2.0]).expect("summary");
+        assert_eq!(summary.n, 4);
+        assert_eq!(summary.min, 1.0);
+        assert_eq!(summary.max, 4.0);
+        assert_eq!(summary.median, 2.5);
+        assert_eq!(summary.mean, 2.5);
+    }
 }
