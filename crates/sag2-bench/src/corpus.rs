@@ -8,7 +8,9 @@
 //! * **directory** - every regular file below it, recursively, sorted by
 //!   relative path.  The title is the file stem, `path` is the relative path,
 //!   and the fingerprint is the SHA-256 of `relpath\0sha256(bytes)\n` over the
-//!   sorted list: the same tree fingerprints the same way as in `sag2-cli`.
+//!   sorted list: byte-identical to `sag2-cli` for any tree without directory
+//!   symlinks; a symlink to a directory is read as a file instead of followed
+//!   (it fails with "Is a directory") because following it can recurse forever.
 //! * **synthetic** - [`Corpus::synthetic`], a deterministic corpus generated
 //!   from `(docs, words, seed)` by a xorshift64* stream, so the same triple
 //!   produces the same rows (and therefore the same counts) on every machine.
