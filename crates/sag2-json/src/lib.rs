@@ -163,6 +163,22 @@ impl Object {
         Self::default()
     }
 
+    /// An empty object with room for `capacity` entries.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Append `key` without scanning for an existing entry.
+    ///
+    /// The caller guarantees that `key` is absent and strictly greater than
+    /// the last appended key, so this reproduces the entry sequence of
+    /// [`Object::insert`] on ascending, unique input.
+    pub fn push(&mut self, key: impl Into<String>, value: Value) {
+        self.entries.push((key.into(), value));
+    }
+
     /// Insert or replace `key`. Returns the previous value, if any.
     pub fn insert(&mut self, key: impl Into<String>, value: Value) -> Option<Value> {
         let key = key.into();

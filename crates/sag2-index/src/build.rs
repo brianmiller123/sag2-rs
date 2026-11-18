@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::open::{IndexOptions, RuntimeVersions};
 use crate::signature::signature;
+use crate::statistics::Statistics;
 
 /// One corpus row (`sag2.py:182-187`, design §2.5).
 ///
@@ -116,6 +117,11 @@ impl From<AnalysisError> for BuildError {
 /// [`IndexOptions::profile`](crate::IndexOptions): every tokenised column and
 /// the cached statistics use it, and its fingerprint is stored as
 /// `rust_index_metadata.analysis_dict` (`"none"` for dictionary-free profiles).
+///
+/// Returns the [`Statistics`] the `index_statistics` row was written from, so
+/// a caller that just built the index does not have to parse the JSON row back
+/// (P-8).  The returned value is identical to
+/// [`crate::statistics::load`] on the committed row.
 pub fn build(
     path: &Path,
     corpus: &[Document<'_>],
@@ -123,7 +129,7 @@ pub fn build(
     options: &IndexOptions,
     versions: &RuntimeVersions,
     dictionary: Option<&DictionaryAnalysis>,
-) -> Result<(), BuildError> {
+) -> Result<Statistics, BuildError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|error| BuildError::Io {
@@ -138,6 +144,15 @@ pub fn build(
         options.source_dir.as_deref(),
     );
     let mut db = Connection::open(path)?;
+    // Build-only pragmas (P-4): this connection writes one covering
+    // transaction and is then dropped, so a MEMORY journal and temp store plus
+    // a 64 MiB page cache only trade the durability of an interrupted build
+    // (which is rebuilt anyway) for bulk-load speed.  `journal_mode=MEMORY` is
+    // connection state, not a persistent file property (unlike WAL), and no
+    // gate compares page layout or journal mode.
+    db.execute_batch(
+        "PRAGMA journal_mode=MEMORY; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
+    )?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS metadata (signature TEXT NOT NULL)")?;
     let tx = db.transaction()?;
     let contentless = options.source_dir.is_some();
@@ -152,7 +167,6 @@ pub fn build(
              title TEXT NOT NULL, heading TEXT NOT NULL, \
              start_char INTEGER NOT NULL, end_char INTEGER NOT NULL, \
              spans TEXT NOT NULL, characters INTEGER NOT NULL, source_id TEXT NOT NULL);
-             CREATE INDEX chunks_document ON chunks(document_id);
              CREATE VIRTUAL TABLE chunk_fts USING fts5(title,heading,body,content='');
              CREATE TABLE source_files (document_id INTEGER PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL);",
         )?;
@@ -165,7 +179,6 @@ pub fn build(
              title TEXT NOT NULL, heading TEXT NOT NULL, \
              content TEXT NOT NULL, full_doc TEXT NOT NULL, \
              spans TEXT NOT NULL, characters INTEGER NOT NULL, source_id TEXT NOT NULL);
-             CREATE INDEX chunks_document ON chunks(document_id);
              CREATE VIRTUAL TABLE chunk_fts USING fts5(title,heading,body);",
         )?;
     }
@@ -254,6 +267,8 @@ pub fn build(
     }
 
     let mut chunk_id = 0_i64;
+    let mut document_count = 0_i64;
+    let mut last_document_id: Option<i64> = None;
     for prepared in prepare_documents(
         &pending,
         options.chunk_chars,
@@ -264,6 +279,13 @@ pub fn build(
         for chunk in &prepared.chunks {
             chunk_id += 1;
             let document_id = (prepared.position + 1) as i64;
+            // `document_count` counts the documents that emit a chunk: a
+            // front-matter-only document contributes none, exactly like
+            // `COUNT(DISTINCT document_id)` over the finished table.
+            if last_document_id != Some(document_id) {
+                document_count += 1;
+                last_document_id = Some(document_id);
+            }
             let spans = spans_json(&chunk.spans);
             let characters = utf16_length(&chunk.content) as i64;
             if contentless {
@@ -304,11 +326,16 @@ pub fn build(
     drop(chunk_statement);
     drop(fts_statement);
     drop(source_statement);
+    // P-4: build the `document_id` B-tree once from the finished table instead
+    // of maintaining it during every chunk INSERT.  The statement text is
+    // unchanged, so `sqlite_master` still records the same SQL (Gate D1) and a
+    // later read sees the same index.
+    tx.execute("CREATE INDEX chunks_document ON chunks(document_id)", [])?;
     tx.execute("INSERT INTO chunk_fts(chunk_fts) VALUES('optimize')", [])?;
 
     tx.execute("DELETE FROM metadata", [])?;
     tx.execute("INSERT INTO metadata VALUES(?)", [&expected])?;
-    load_statistics(
+    let statistics = load_statistics(
         &tx,
         &statistics_documents,
         options.chunk_chars,
@@ -316,6 +343,8 @@ pub fn build(
         &expected,
         options.profile,
         dictionary,
+        chunk_id,
+        document_count,
     )?;
     write_rust_metadata(
         &tx,
@@ -324,7 +353,9 @@ pub fn build(
         dictionary.map(DictionaryAnalysis::fingerprint),
     )?;
     tx.commit()?;
-    Ok(())
+    // P-8: the caller takes these statistics directly; `CorpusIndex::open` no
+    // longer parses back the JSON row it just wrote.
+    Ok(statistics)
 }
 
 /// One row of the corpus iteration `_load_statistics` performs.
@@ -462,7 +493,9 @@ fn load_statistics(
     signature: &str,
     profile: Profile,
     dictionary: Option<&DictionaryAnalysis>,
-) -> Result<(), BuildError> {
+    total: i64,
+    document_count: i64,
+) -> Result<Statistics, BuildError> {
     tx.execute(
         "CREATE TABLE IF NOT EXISTS index_statistics \
          (signature TEXT PRIMARY KEY, data TEXT NOT NULL)",
@@ -477,21 +510,23 @@ fn load_statistics(
         "CREATE VIRTUAL TABLE temp.vocab USING fts5vocab(main,chunk_fts,'col')",
         [],
     )?;
-    let mut frequencies = Object::new();
+    let mut frequency_rows: Vec<(String, i64)> = Vec::new();
     {
         let mut statement =
             tx.prepare("SELECT term, doc FROM temp.vocab WHERE col='body' ORDER BY term")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            frequencies.insert(row.get::<_, String>(0)?, Value::Int(row.get::<_, i64>(1)?));
+            frequency_rows.push((row.get(0)?, row.get(1)?));
         }
     }
-    let total: i64 = tx.query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))?;
-    let document_count: i64 = tx.query_row(
-        "SELECT COUNT(DISTINCT document_id) FROM chunks",
-        [],
-        |row| row.get(0),
-    )?;
+    // P-1: `ORDER BY term` yields unique ascending keys, so the JSON object is
+    // appended in query order instead of scanning for each insert.
+    let mut frequencies = Object::with_capacity(frequency_rows.len());
+    let mut frequency_lookup: BTreeMap<String, i64> = BTreeMap::new();
+    for (term, count) in frequency_rows {
+        frequencies.push(term.as_str(), Value::Int(count));
+        frequency_lookup.insert(term, count);
+    }
 
     let mut title_phrases: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -535,28 +570,29 @@ fn load_statistics(
         "title_phrases",
         Value::Array(
             title_phrases
-                .into_iter()
-                .map(|phrase| Value::Array(phrase.into_iter().map(Value::Str).collect()))
+                .iter()
+                .map(|phrase| {
+                    Value::Array(phrase.iter().map(|word| Value::Str(word.clone())).collect())
+                })
                 .collect(),
         ),
     );
-    data.insert(
-        "aliases",
-        Value::Object(
-            aliases
-                .into_iter()
-                .fold(Object::new(), |mut object, (alias, value)| {
-                    object.insert(alias, Value::Str(value));
-                    object
-                }),
-        ),
-    );
-    let mut diversity_idf = Object::new();
+
+    // P-1: both `BTreeMap`-derived objects below iterate in unique ascending
+    // key order, so they are appended with a known capacity.
+    let mut alias_object = Object::with_capacity(aliases.len());
+    for (alias, value) in &aliases {
+        alias_object.push(alias.as_str(), Value::Str(value.clone()));
+    }
+    let mut diversity_idf_object = Object::with_capacity(term_frequencies.len());
+    let mut diversity_idf: BTreeMap<String, f64> = BTreeMap::new();
     for (term, frequency) in term_frequencies {
         let idf = ((1.0 + count as f64) / (1.0 + frequency as f64)).ln() + 1.0;
-        diversity_idf.insert(term, Value::Float(idf));
+        diversity_idf_object.push(term.as_str(), Value::Float(idf));
+        diversity_idf.insert(term, stored_float(idf));
     }
-    data.insert("diversity_idf", Value::Object(diversity_idf));
+    data.insert("aliases", Value::Object(alias_object));
+    data.insert("diversity_idf", Value::Object(diversity_idf_object));
     data.insert("source_statistics_complete", Value::Bool(contentless));
 
     tx.execute("DELETE FROM index_statistics", [])?;
@@ -564,7 +600,29 @@ fn load_statistics(
         "INSERT INTO index_statistics VALUES(?,?)",
         rusqlite::params![signature, compact_json(&Value::Object(data))],
     )?;
-    Ok(())
+    let statistics = Statistics {
+        frequencies: frequency_lookup,
+        total,
+        document_count,
+        title_phrases,
+        aliases,
+        diversity_idf,
+        source_statistics_complete: contentless,
+    };
+    // P-8/AC6: the value handed to the caller is the one the row encodes.  The
+    // assertion parses the row back in debug builds (tests and gate runs), so
+    // any divergence between the in-memory statistics and the stored JSON fails
+    // loudly instead of silently serving a different corpus view.
+    #[cfg(debug_assertions)]
+    {
+        let stored = crate::statistics::load(tx, signature)
+            .expect("the index_statistics row just written must parse");
+        debug_assert_eq!(
+            stored, statistics,
+            "the in-memory statistics must equal the stored index_statistics row"
+        );
+    }
+    Ok(statistics)
 }
 
 /// The v1 `rust_index_metadata` rows (design §3.3).
@@ -713,6 +771,18 @@ fn is_latin_name(scalar: u32) -> bool {
             }
         })
         .is_ok()
+}
+
+/// The `f64` `statistics::load` reads back for `value`.
+///
+/// `serde_json`'s float decoder is not correctly rounded for every input: a
+/// corpus term can produce an idf whose `py_repr` text decodes one ulp below
+/// the computed value, so a query served from the in-memory `f64` would differ
+/// from the one served from the stored row.  Re-deriving the value through the
+/// same writer/reader pair the row goes through keeps the statistics handed to
+/// the caller bit-identical to the parsed row (P-8).
+fn stored_float(value: f64) -> f64 {
+    serde_json::from_str(&sag2_json::py_repr(value)).unwrap_or(value)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

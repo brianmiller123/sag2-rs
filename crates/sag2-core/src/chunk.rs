@@ -101,7 +101,7 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
     let mut headings: Vec<String> = Vec::new();
     let mut first: Option<usize> = None;
     let mut fence: Option<String> = None;
-    let mut front = markdown && py_strip(&slice(&characters, lines[0].0, lines[0].1)).eq("---");
+    let mut front = markdown && range_equals_stripped(&characters, lines[0].0, lines[0].1, "---");
 
     if !markdown {
         if !py_strip(source).is_empty() {
@@ -114,14 +114,17 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
         }
     } else {
         for (line_index, &(line_start, line_end)) in lines.iter().enumerate() {
-            let line: String = characters[line_start..line_end].iter().collect();
+            let line = &characters[line_start..line_end];
             if front {
-                if line_index > 0 && matches!(py_strip(&line), "---" | "...") {
+                if line_index > 0
+                    && (range_equals_stripped(&characters, line_start, line_end, "---")
+                        || range_equals_stripped(&characters, line_start, line_end, "..."))
+                {
                     front = false;
                 }
                 continue;
             }
-            if let Some(marker) = fence_match(&line) {
+            if let Some(marker) = fence_match(line) {
                 match &fence {
                     None => {
                         if line_index > 0 {
@@ -162,7 +165,7 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
             if fence.is_some() {
                 continue;
             }
-            if let Some((level, heading)) = heading_match(&line) {
+            if let Some((level, heading)) = heading_match(line) {
                 if line_index > 0 {
                     flush(
                         &characters,
@@ -176,7 +179,7 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
                 }
                 headings.resize(level, String::new());
                 headings[level - 1] = heading;
-            } else if py_strip(&line).is_empty() {
+            } else if is_blank(line) {
                 if line_index > 0 {
                     flush(
                         &characters,
@@ -214,7 +217,7 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
         let mut cursor = block.start;
         let mut used = 0_usize;
         for &(sentence_start, sentence_end) in &sentences {
-            let size = utf16_length(&slice(&characters, sentence_start, sentence_end));
+            let size = utf16_len_range(&characters, sentence_start, sentence_end);
             if used > 0 && used + size > limit {
                 groups.push((cursor, sentence_start));
                 cursor = sentence_start;
@@ -226,7 +229,7 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
             groups.push((cursor, block.end));
         }
         for &(group_start, group_end) in &groups {
-            let size = utf16_length(&slice(&characters, group_start, group_end));
+            let size = utf16_len_range(&characters, group_start, group_end);
             let group_units = sentence_ranges(&characters, group_start, group_end, block.code);
             let extend = match chunks.last() {
                 None => false,
@@ -259,7 +262,7 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
         let mut prefix: Vec<(usize, usize)> = Vec::new();
         let mut used = 0_usize;
         for &(start, end) in units[chunk_index - 1].iter().rev() {
-            let size = utf16_length(&slice(&characters, start, end));
+            let size = utf16_len_range(&characters, start, end);
             if !prefix.is_empty() && used + size > overlap {
                 break;
             }
@@ -314,8 +317,7 @@ fn flush(
     };
     let start = lines[first_index].0;
     let end = lines[last].1;
-    let text: String = characters[start..end].iter().collect();
-    if !py_strip(&text).is_empty() {
+    if !is_blank(&characters[start..end]) {
         let heading = headings
             .iter()
             .filter(|heading| !heading.is_empty())
@@ -385,19 +387,42 @@ fn py_strip(text: &str) -> &str {
     text.trim_matches(is_space)
 }
 
-fn slice(characters: &[char], start: usize, end: usize) -> String {
-    characters[start..end].iter().collect()
+/// `utf16_length` over `characters[start..end]`, without materialising the
+/// slice as a `String` (P-3).
+fn utf16_len_range(characters: &[char], start: usize, end: usize) -> usize {
+    characters[start..end]
+        .iter()
+        .map(|character| if *character as u32 >= 0x1_0000 { 2 } else { 1 })
+        .sum()
+}
+
+/// `py_strip(range).is_empty()`: every character of the range is space.
+fn is_blank(characters: &[char]) -> bool {
+    characters.iter().all(|character| is_space(*character))
+}
+
+/// `py_strip(characters[start..end]) == text`, without materialising the range.
+fn range_equals_stripped(characters: &[char], start: usize, end: usize, text: &str) -> bool {
+    let mut start = start;
+    let mut end = end;
+    while start < end && is_space(characters[start]) {
+        start += 1;
+    }
+    while end > start && is_space(characters[end - 1]) {
+        end -= 1;
+    }
+    characters[start..end].iter().copied().eq(text.chars())
 }
 
 /// Content assembly for the already-collected character vector.
 fn source_content_from(characters: &[char], spans: &[(usize, usize)]) -> String {
     let mut result = String::new();
     for &(start, end) in spans {
-        let part = slice(characters, start, end);
-        if !result.is_empty() && !result.ends_with('\n') && !part.starts_with('\n') {
+        let part = &characters[start..end];
+        if !result.is_empty() && !result.ends_with('\n') && part.first() != Some(&'\n') {
             result.push_str("\n\n");
         }
-        result.push_str(&part);
+        result.extend(part.iter());
     }
     result
 }
@@ -422,8 +447,7 @@ fn suffix_lower(path: &str) -> String {
 }
 
 /// `FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")` (`chunking.py:15`).
-fn fence_match(line: &str) -> Option<String> {
-    let characters: Vec<char> = line.chars().collect();
+fn fence_match(characters: &[char]) -> Option<String> {
     let mut index = 0_usize;
     while index < characters.len() && index < 3 && is_space(characters[index]) {
         index += 1;
@@ -447,8 +471,7 @@ fn fence_match(line: &str) -> Option<String> {
 
 /// `HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$")`
 /// (`chunking.py:14`), including the regex engine's backtracking order.
-fn heading_match(line: &str) -> Option<(usize, String)> {
-    let characters: Vec<char> = line.chars().collect();
+fn heading_match(characters: &[char]) -> Option<(usize, String)> {
     let mut index = 0_usize;
     while index < characters.len() && index < 3 && is_space(characters[index]) {
         index += 1;

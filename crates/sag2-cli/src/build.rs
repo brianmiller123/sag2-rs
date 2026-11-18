@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! sag2-cli build --input <jsonl|dir> --output <index> [--profile <id>]
-//!                [--dict-dir <path>] [--chunk-chars <n>]
+//!                [--dict-dir <path>] [--chunk-chars <n>] [--index-workers <n>]
 //! ```
 
 use std::path::PathBuf;
@@ -15,7 +15,8 @@ use crate::options;
 
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
-[--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>]";
+[--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
+[--index-workers <n>]";
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.
@@ -25,6 +26,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut profile = Profile::Sag2ZhV1;
     let mut dictionary_dir: Option<PathBuf> = None;
     let mut chunk_chars = sag2::IndexOptions::default().chunk_chars;
+    let mut index_workers = sag2::IndexOptions::default().index_workers;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -65,6 +67,15 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                     return Err("--chunk-chars must be at least 1".to_owned());
                 }
             }
+            "--index-workers" => {
+                let text = options::value(args, &mut index, "--index-workers", USAGE)?;
+                index_workers = text
+                    .parse()
+                    .map_err(|_| format!("--index-workers: {text:?} is not a positive integer"))?;
+                if index_workers < 1 {
+                    return Err("--index-workers must be at least 1".to_owned());
+                }
+            }
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -76,6 +87,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let documents = corpus.documents();
     let options = IndexOptions {
         chunk_chars,
+        index_workers,
         profile,
         dictionary_dir: options::dictionary_dir(profile, dictionary_dir),
         rebuild: RebuildPolicy::OnCorpusChange,

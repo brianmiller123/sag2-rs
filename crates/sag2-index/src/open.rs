@@ -49,7 +49,7 @@ use sag2_core::{
 use crate::build::{self, BuildError, Document};
 use crate::pool::{QueryOptions, QueryPool};
 use crate::signature::{changed_field, signature, CHUNK_POLICY};
-use crate::statistics::{self, StatisticsError};
+use crate::statistics::{self, Statistics, StatisticsError};
 use crate::CorpusIndex;
 
 /// `rust_index_metadata.format_version` this build reads and writes.
@@ -818,6 +818,7 @@ pub fn open(
                 dictionary,
                 QueryOptions::default(),
                 &RUNTIME_VERSIONS,
+                None,
             )?,
             OpenOutcome::reused(),
         )),
@@ -845,7 +846,9 @@ impl CorpusIndex {
             options.source_dir.as_deref(),
         );
         let existing = inspect(path)?;
-        let outcome = match decide_with_dictionary(
+        // P-8: a build returns the statistics it just wrote, so the read-only
+        // open below does not re-parse the `index_statistics` JSON row.
+        let (outcome, built_statistics) = match decide_with_dictionary(
             options.rebuild,
             &existing,
             &expected,
@@ -854,35 +857,35 @@ impl CorpusIndex {
             dictionary.as_deref().map(DictionaryAnalysis::fingerprint),
         ) {
             Decision::Reject(error) => return Err(error),
-            Decision::Reuse => OpenOutcome::reused(),
-            Decision::Build => {
-                build::build(
-                    path,
-                    corpus,
-                    fingerprint,
-                    &options,
-                    &RUNTIME_VERSIONS,
-                    dictionary.as_deref(),
-                )?;
+            Decision::Reuse => (OpenOutcome::reused(), None),
+            Decision::Build => (
                 OpenOutcome {
                     action: OpenAction::Built,
                     rebuilt: None,
-                }
-            }
-            Decision::Rebuild(reason) => {
-                build::build(
+                },
+                Some(build::build(
                     path,
                     corpus,
                     fingerprint,
                     &options,
                     &RUNTIME_VERSIONS,
                     dictionary.as_deref(),
-                )?;
+                )?),
+            ),
+            Decision::Rebuild(reason) => (
                 OpenOutcome {
                     action: OpenAction::Rebuilt,
                     rebuilt: Some(reason),
-                }
-            }
+                },
+                Some(build::build(
+                    path,
+                    corpus,
+                    fingerprint,
+                    &options,
+                    &RUNTIME_VERSIONS,
+                    dictionary.as_deref(),
+                )?),
+            ),
         };
         Ok((
             open_readonly_with(
@@ -892,6 +895,7 @@ impl CorpusIndex {
                 dictionary,
                 QueryOptions::default(),
                 &RUNTIME_VERSIONS,
+                built_statistics,
             )?,
             outcome,
         ))
@@ -919,6 +923,7 @@ pub fn open_readonly(
         dictionary,
         options,
         &RUNTIME_VERSIONS,
+        None,
     )
 }
 
@@ -953,6 +958,7 @@ pub fn open_recorded(
         dictionary,
         options,
         &RUNTIME_VERSIONS,
+        None,
     )
 }
 
@@ -982,6 +988,7 @@ fn open_readonly_with(
     dictionary: Option<Arc<DictionaryAnalysis>>,
     options: QueryOptions,
     runtime: &RuntimeVersions,
+    built_statistics: Option<Statistics>,
 ) -> Result<CorpusIndex, OpenError> {
     let existing = inspect(path)?;
     if !existing.file_exists {
@@ -1007,7 +1014,12 @@ fn open_readonly_with(
     if !has_materialised_chunks(&db)? {
         return Err(OpenError::SourceDirUnsupported);
     }
-    let statistics = statistics::load(&db, &stored)?;
+    // P-8: on the build path the statistics come from `build()`, which wrote
+    // the row from exactly these values; every other path parses the row.
+    let statistics = match built_statistics {
+        Some(statistics) => statistics,
+        None => statistics::load(&db, &stored)?,
+    };
     drop(db);
 
     Ok(CorpusIndex::new(
