@@ -145,13 +145,18 @@ pub fn build(
     );
     let mut db = Connection::open(path)?;
     // Build-only pragmas (P-4): this connection writes one covering
-    // transaction and is then dropped, so a MEMORY journal and temp store plus
-    // a 64 MiB page cache only trade the durability of an interrupted build
-    // (which is rebuilt anyway) for bulk-load speed.  `journal_mode=MEMORY` is
-    // connection state, not a persistent file property (unlike WAL), and no
-    // gate compares page layout or journal mode.
+    // transaction and is then dropped.  `journal_mode=TRUNCATE` keeps that
+    // transaction crash-safe: the rollback pre-images live in the journal file
+    // (truncated at commit, not deleted), so a process crash or power loss
+    // leaves either the previous commit or a file SQLite rolls back on the
+    // next open — never a half-written database.  A MEMORY journal would drop
+    // those on-disk pre-images entirely and could leave the artifact corrupt
+    // instead.  `temp_store=MEMORY` and the 64 MiB page cache are the parts
+    // that only buy bulk-load speed.  `journal_mode` is connection state, not
+    // a persistent file property (unlike WAL), and no gate compares page
+    // layout or journal mode.
     db.execute_batch(
-        "PRAGMA journal_mode=MEMORY; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
+        "PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
     )?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS metadata (signature TEXT NOT NULL)")?;
     let tx = db.transaction()?;
@@ -523,7 +528,26 @@ fn load_statistics(
     // appended in query order instead of scanning for each insert.
     let mut frequencies = Object::with_capacity(frequency_rows.len());
     let mut frequency_lookup: BTreeMap<String, i64> = BTreeMap::new();
+    // F1-fix-2: the append-only form above is valid only while the query yields
+    // strictly ascending unique keys — `ORDER BY term` under SQLite's default
+    // BINARY collation is byte order, which is the order `str` compares in, and
+    // one row per term makes them unique.  Debug builds assert that premise, so
+    // a changed query plan fails loudly instead of writing a mis-ordered row;
+    // release builds carry no check.
+    #[cfg(debug_assertions)]
+    let mut previous_term: Option<String> = None;
     for (term, count) in frequency_rows {
+        #[cfg(debug_assertions)]
+        {
+            if let Some(previous) = previous_term.as_deref() {
+                debug_assert!(
+                    previous < term.as_str(),
+                    "temp.vocab `ORDER BY term` must be strictly ascending and unique, \
+                     got {previous:?} before {term:?}"
+                );
+            }
+            previous_term = Some(term.clone());
+        }
         frequencies.push(term.as_str(), Value::Int(count));
         frequency_lookup.insert(term, count);
     }
