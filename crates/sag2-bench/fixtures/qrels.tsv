@@ -1,0 +1,33 @@
+# qid<TAB>query<TAB>docids<TAB>lang
+#
+# document_id is 1-based: the corpus build-order position is `position + 1`
+# (build.rs assigns `prepared.position + 1`).  For
+# `sag2-bench build --input fixtures/corpus` the sorted relative paths are:
+#   1..12   = de-01.txt .. de-12.txt
+#   13..24  = en-01.txt .. en-12.txt
+#   25..36  = ru-01.txt .. ru-12.txt
+# Reordering the corpus invalidates these ids (--match docid is positional).
+#
+# Latin-script groups: group A is 3 documents that all contain the query words,
+# group B is 1, group C is 4, and *-none names one document that the absent
+# query word never retrieves.  Every topic word is unique to its group, so the
+# hop-0 retrieved set of each Latin query is exactly its group.
+#
+# Cyrillic queries behave differently: the tokenizer dual-emits every word run
+# *and* its code points for scripts the reference classifier cannot split, so
+# each Cyrillic query token contains single-letter terms that every Russian
+# document carries.  The whole Russian set (25..36) is therefore retrieved for
+# every ru query, and that is the relevant set the fixture asserts against.
+# Expected metrics are derived in tests/recall_fixture.rs.
+de-a	leuchtturm schimmert	1,2,3	de
+de-b	rechenbrett	4	de
+de-c	heide	5,6,7,8	de
+de-none	quecksilber	9	de
+en-a	lighthouse glimmers	13,14,15	en
+en-b	abacus	16	en
+en-c	tundra	17,18,19,20	en
+en-none	zephyr	21	en
+ru-a	маяк мерцает	25,26,27,28,29,30,31,32,33,34,35,36	ru
+ru-b	счёты	25,26,27,28,29,30,31,32,33,34,35,36	ru
+ru-c	тундра	25,26,27,28,29,30,31,32,33,34,35,36	ru
+ru-d	феникс	25,26,27,28,29,30,31,32,33,34,35,36	ru

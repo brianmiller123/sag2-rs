@@ -26,11 +26,17 @@
 //!
 //! Exit codes: `0` success, `2` usage error, `3` runtime error.
 //!
-//! `query` and `recall` are not implemented yet; they exit `2`.
+//! `query` reports per-query latency and the deterministic counts in
+//! `SearchResult.trace`; `recall` scores qrels with `R@k`/`MRR@k`.  Both drive
+//! the full search loop with `RankJudge`, a deterministic zero-token
+//! measurement stub rather than a relevance model.
 
 #![deny(missing_docs)]
 
 mod corpus;
+mod metrics;
+mod query;
+mod recall;
 mod stats;
 
 use std::fs;
@@ -46,8 +52,8 @@ use stats::{Summary, Timer};
 const USAGE: &str = "sag2-bench <command> [options]\n\n\
 commands:\n  \
 build  (--input <jsonl|dir> | --synthetic docs=N,words=M[,seed=S]) --output <dir> [options]\n  \
-query  (not implemented yet)\n  \
-recall (not implemented yet)\n\n\
+query  --index <path> --queries <tsv> [options]\n  \
+recall --index <path> --qrels <tsv> [options]\n\n\
 Run `sag2-bench <command> --help` for a command's options.";
 
 /// The `build` usage text.
@@ -66,7 +72,7 @@ Synthetic corpora draw from a fixed 2010-word vocabulary (2000 ASCII + 10 CJK),\
 so freq_keys saturates at 2010 however large docs and words are.";
 
 /// A failure that decides the process exit code.
-enum Failure {
+pub(crate) enum Failure {
     /// A malformed command line (exit 2).
     Usage(String),
     /// A build or output failure (exit 3).
@@ -94,9 +100,8 @@ fn dispatch() -> Result<(), Failure> {
     };
     match command.as_str() {
         "build" => build(&args[1..]),
-        "query" | "recall" => Err(Failure::Usage(format!(
-            "{command} is not implemented yet\n\n{USAGE}"
-        ))),
+        "query" => query::run(&args[1..]),
+        "recall" => recall::run(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())
@@ -122,9 +127,9 @@ enum Input {
     },
 }
 
-/// The report layout.
-#[derive(Clone, Copy)]
-enum Format {
+/// The report layout, shared by every subcommand.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Format {
     /// Machine-parseable tab-separated values.
     Tsv,
     /// A small markdown table.
@@ -195,7 +200,10 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
                     ));
                 }
                 input = Some(Input::Path(PathBuf::from(value(
-                    args, &mut index, "--input",
+                    args,
+                    &mut index,
+                    "--input",
+                    BUILD_USAGE,
                 )?)));
             }
             "--synthetic" => {
@@ -204,53 +212,53 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
                         "give exactly one of --input and --synthetic\n{BUILD_USAGE}"
                     ));
                 }
-                let text = value(args, &mut index, "--synthetic")?;
+                let text = value(args, &mut index, "--synthetic", BUILD_USAGE)?;
                 input = Some(parse_synthetic(text)?);
             }
             "--output" => {
-                let path = PathBuf::from(value(args, &mut index, "--output")?);
-                set_once(&mut output, "--output", path)?;
+                let path = PathBuf::from(value(args, &mut index, "--output", BUILD_USAGE)?);
+                set_once(&mut output, "--output", BUILD_USAGE, path)?;
             }
             "--repeat" => {
-                let text = value(args, &mut index, "--repeat")?;
+                let text = value(args, &mut index, "--repeat", BUILD_USAGE)?;
                 let parsed: usize = text
                     .parse()
                     .map_err(|_| format!("--repeat: {text:?} is not a positive integer"))?;
                 if parsed == 0 {
                     return Err("--repeat must be at least 1".to_owned());
                 }
-                set_once(&mut repeat, "--repeat", parsed)?;
+                set_once(&mut repeat, "--repeat", BUILD_USAGE, parsed)?;
             }
             "--profile" => {
-                let text = value(args, &mut index, "--profile")?;
+                let text = value(args, &mut index, "--profile", BUILD_USAGE)?;
                 let parsed = text
                     .parse::<Profile>()
                     .map_err(|error| format!("--profile: {error}"))?;
-                set_once(&mut profile, "--profile", parsed)?;
+                set_once(&mut profile, "--profile", BUILD_USAGE, parsed)?;
             }
             "--chunk-chars" => {
-                let text = value(args, &mut index, "--chunk-chars")?;
+                let text = value(args, &mut index, "--chunk-chars", BUILD_USAGE)?;
                 let parsed: usize = text
                     .parse()
                     .map_err(|_| format!("--chunk-chars: {text:?} is not a positive integer"))?;
                 if parsed == 0 {
                     return Err("--chunk-chars must be at least 1".to_owned());
                 }
-                set_once(&mut chunk_chars, "--chunk-chars", parsed)?;
+                set_once(&mut chunk_chars, "--chunk-chars", BUILD_USAGE, parsed)?;
             }
             "--index-workers" => {
-                let text = value(args, &mut index, "--index-workers")?;
+                let text = value(args, &mut index, "--index-workers", BUILD_USAGE)?;
                 let parsed: usize = text
                     .parse()
                     .map_err(|_| format!("--index-workers: {text:?} is not a positive integer"))?;
                 if parsed == 0 {
                     return Err("--index-workers must be at least 1".to_owned());
                 }
-                set_once(&mut index_workers, "--index-workers", parsed)?;
+                set_once(&mut index_workers, "--index-workers", BUILD_USAGE, parsed)?;
             }
             "--keep" => keep = true,
             "--format" => {
-                let text = value(args, &mut index, "--format")?;
+                let text = value(args, &mut index, "--format", BUILD_USAGE)?;
                 let parsed = match text {
                     "tsv" => Format::Tsv,
                     "md" => Format::Md,
@@ -258,7 +266,7 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
                         return Err(format!("--format: {other:?} is neither \"tsv\" nor \"md\""))
                     }
                 };
-                set_once(&mut format, "--format", parsed)?;
+                set_once(&mut format, "--format", BUILD_USAGE, parsed)?;
             }
             flag => return Err(format!("unknown argument {flag}\n{BUILD_USAGE}")),
         }
@@ -281,20 +289,30 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
 
 /// Store `value` in `slot`, rejecting a second occurrence of `flag` so that a
 /// repeated flag never silently wins over the first one.
-fn set_once<T>(slot: &mut Option<T>, flag: &str, value: T) -> Result<(), String> {
+pub(crate) fn set_once<T>(
+    slot: &mut Option<T>,
+    flag: &str,
+    usage: &str,
+    value: T,
+) -> Result<(), String> {
     if slot.is_some() {
-        return Err(format!("{flag} may be given only once\n{BUILD_USAGE}"));
+        return Err(format!("{flag} may be given only once\n{usage}"));
     }
     *slot = Some(value);
     Ok(())
 }
 
 /// The value of the flag at `args[index]`, advancing `index` past it.
-fn value<'a>(args: &'a [String], index: &mut usize, flag: &str) -> Result<&'a str, String> {
+pub(crate) fn value<'a>(
+    args: &'a [String],
+    index: &mut usize,
+    flag: &str,
+    usage: &str,
+) -> Result<&'a str, String> {
     *index += 1;
     args.get(*index)
         .map(String::as_str)
-        .ok_or_else(|| format!("{flag} needs a value\n{BUILD_USAGE}"))
+        .ok_or_else(|| format!("{flag} needs a value\n{usage}"))
 }
 
 /// Parse `docs=N,words=M[,seed=S]`.
