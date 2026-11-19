@@ -212,8 +212,7 @@ pub fn build(
     };
 
     let mut seen: HashSet<String> = HashSet::new();
-    let mut statistics_documents: Vec<StatisticDocument> = Vec::new();
-    let mut pending: Vec<PendingDocument> = Vec::new();
+    let mut rows: Vec<CorpusRow> = Vec::new();
     for (position, document) in corpus.iter().enumerate() {
         let title = py_strip(document.title).to_owned();
         let (content, source_sha256, source_path) = match options.source_dir.as_deref() {
@@ -236,6 +235,14 @@ pub fn build(
         }
         let full_doc = format!("{title}\n{content}");
         let duplicate = !seen.insert(full_doc.clone());
+        // A contentless index caches statistics over the deduplicated corpus
+        // (`sag2.py:284-290`, `356-367`); a materialised one caches them over
+        // the original corpus, duplicates included (`sag2.py:328-401`).
+        let statistics_title = if contentless {
+            title.clone()
+        } else {
+            document.title.to_owned()
+        };
         if contentless {
             if duplicate {
                 continue;
@@ -250,22 +257,16 @@ pub fn build(
                     source_path.ok_or(BuildError::MissingPath { position })?,
                     source_sha256
                 ])?;
-            statistics_documents.push(StatisticDocument {
-                title: title.clone(),
-                text: content.clone(),
+        } else if duplicate {
+            // The duplicate inserts nothing; it only joins the statistics.
+            rows.push(CorpusRow {
+                position,
+                statistics_title,
+                text: content,
                 path: document.path.map(str::to_owned),
+                insert: None,
             });
-        } else {
-            // A materialised index caches statistics over the original corpus,
-            // duplicates included (`sag2.py:328-401`).
-            statistics_documents.push(StatisticDocument {
-                title: document.title.to_owned(),
-                text: content.clone(),
-                path: document.path.map(str::to_owned),
-            });
-            if duplicate {
-                continue;
-            }
+            continue;
         }
 
         let source_index = match document.idx {
@@ -275,26 +276,30 @@ pub fn build(
         let source_id = source_index
             .rsplit_once('_')
             .map_or_else(|| source_index.clone(), |(left, _)| left.to_owned());
-        pending.push(PendingDocument {
+        rows.push(CorpusRow {
             position,
-            title,
-            content,
-            full_doc,
-            source_id,
-            chunk_path: document.path.map(str::to_owned),
+            statistics_title,
+            text: content,
+            path: document.path.map(str::to_owned),
+            insert: Some(InsertRow {
+                title,
+                full_doc,
+                source_id,
+            }),
         });
     }
 
     let mut chunk_id = 0_i64;
     let mut document_count = 0_i64;
     let mut last_document_id: Option<i64> = None;
-    for prepared in prepare_documents(
-        &pending,
+    let (prepared_documents, term_frequencies) = prepare_documents(
+        &rows,
         options.chunk_chars,
         options.index_workers,
         options.profile,
         dictionary,
-    )? {
+    )?;
+    for prepared in prepared_documents {
         for chunk in &prepared.chunks {
             chunk_id += 1;
             let document_id = (prepared.position + 1) as i64;
@@ -357,8 +362,8 @@ pub fn build(
     let statistics = load_statistics(
         &tx,
         &StatisticsInput {
-            corpus: &statistics_documents,
-            chunk_chars: options.chunk_chars,
+            corpus: &rows,
+            term_frequencies: &term_frequencies,
             contentless,
             signature: &expected,
             profile: options.profile,
@@ -379,22 +384,34 @@ pub fn build(
     Ok(statistics)
 }
 
-/// One row of the corpus iteration `_load_statistics` performs.
-struct StatisticDocument {
-    title: String,
+/// One row of the corpus iteration `_load_statistics` performs
+/// (`sag2.py:328-401`), carrying what the insert pass needs from the same walk.
+///
+/// The statistics and the insert pass chunk this row once each; `path` keeps
+/// the raw value both resolve for themselves.
+struct CorpusRow {
+    position: usize,
+    /// The title `_load_statistics` tokenises and folds into a name: the raw
+    /// one for a materialised index, the stripped one for a contentless one
+    /// (`sag2.py:328-401`, `:356-367`).
+    statistics_title: String,
+    /// The text both passes chunk.
     text: String,
+    /// The raw row path.  `chunk_document` resolves its own `None` to
+    /// `"document.md"`; the insert pass resolves `None` to `"document.txt"`
+    /// (design §9 R13), so the two chunkings agree only when this is `Some`.
     path: Option<String>,
+    /// What the insert pass writes; `None` for a duplicate a materialised
+    /// build skips after folding it into the statistics.
+    insert: Option<InsertRow>,
 }
 
-/// One document whose chunking and FTS tokenisation still has to run: the part
+/// The insert inputs of a row that is not a skipped duplicate: the parts
 /// `_prepare_index_document` parallelises (`sag2.py:163-175`, `:274-282`).
-struct PendingDocument {
-    position: usize,
+struct InsertRow {
     title: String,
-    content: String,
     full_doc: String,
     source_id: String,
-    chunk_path: Option<String>,
 }
 
 struct PreparedChunk {
@@ -414,75 +431,113 @@ struct PreparedDocument {
     chunks: Vec<PreparedChunk>,
 }
 
-fn prepare_document(
-    document: &PendingDocument,
+/// Chunk and tokenise one row, returning its insert document (when the row
+/// inserts) and its diversity terms.
+///
+/// `terms` are the row's contribution to the diversity idf: its whole text
+/// plus every statistics chunk, deduplicated.  Every row has them; only a row
+/// with insert inputs keeps the chunks.
+fn prepare_row(
+    row: &CorpusRow,
     chunk_chars: usize,
     profile: Profile,
     dictionary: Option<&DictionaryAnalysis>,
-) -> Result<PreparedDocument, BuildError> {
-    let chunks = chunk_document(
-        &document.content,
-        chunk_chars,
-        document.chunk_path.as_deref().or(Some("document.txt")),
-    );
-    Ok(PreparedDocument {
-        position: document.position,
-        title: document.title.clone(),
-        full_doc: document.full_doc.clone(),
-        source_id: document.source_id.clone(),
-        title_tokens: join_tokens(&document.title, profile, dictionary)?,
-        chunks: chunks
-            .into_iter()
-            .map(|chunk| {
-                Ok(PreparedChunk {
-                    heading_tokens: join_tokens(&chunk.heading, profile, dictionary)?,
-                    body_tokens: join_tokens(&chunk.content, profile, dictionary)?,
-                    heading: chunk.heading,
-                    content: chunk.content,
-                    spans: chunk.spans,
+) -> Result<(Option<PreparedDocument>, BTreeSet<String>), BuildError> {
+    let chunks = chunk_document(&row.text, chunk_chars, row.path.as_deref());
+    let mut terms: BTreeSet<String> = diversity_tokens(&row.text).into_iter().collect();
+    for chunk in &chunks {
+        terms.extend(diversity_tokens(&chunk.content));
+    }
+    let Some(insert) = &row.insert else {
+        return Ok((None, terms));
+    };
+    // A path-bearing row resolves both chunk paths to the same value, so the
+    // statistics chunking above is the insert chunking.  A pathless row does
+    // not (`"document.md"` versus `"document.txt"`), so it chunks again.
+    let chunks = match row.path {
+        Some(_) => chunks,
+        None => chunk_document(&row.text, chunk_chars, Some("document.txt")),
+    };
+    Ok((
+        Some(PreparedDocument {
+            position: row.position,
+            title: insert.title.clone(),
+            full_doc: insert.full_doc.clone(),
+            source_id: insert.source_id.clone(),
+            title_tokens: join_tokens(&insert.title, profile, dictionary)?,
+            chunks: chunks
+                .into_iter()
+                .map(|chunk| {
+                    Ok(PreparedChunk {
+                        heading_tokens: join_tokens(&chunk.heading, profile, dictionary)?,
+                        body_tokens: join_tokens(&chunk.content, profile, dictionary)?,
+                        heading: chunk.heading,
+                        content: chunk.content,
+                        spans: chunk.spans,
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, BuildError>>()?,
-    })
+                .collect::<Result<Vec<_>, BuildError>>()?,
+        }),
+        terms,
+    ))
 }
 
 /// `index_workers` contiguous slices, reassembled in corpus order so the
 /// inserted rows are byte-identical to the single-threaded build (design §2.5:
 /// `index_workers > 1` may only change throughput).
+///
+/// Returns the insert documents in corpus order and, per diversity term, the
+/// number of corpus documents that contain it.
 fn prepare_documents(
-    documents: &[PendingDocument],
+    rows: &[CorpusRow],
     chunk_chars: usize,
     index_workers: usize,
     profile: Profile,
     dictionary: Option<&DictionaryAnalysis>,
-) -> Result<Vec<PreparedDocument>, BuildError> {
-    let workers = index_workers.max(1).min(documents.len().max(1));
+) -> Result<(Vec<PreparedDocument>, BTreeMap<String, i64>), BuildError> {
+    let workers = index_workers.max(1).min(rows.len().max(1));
     if workers <= 1 {
-        return documents
-            .iter()
-            .map(|document| prepare_document(document, chunk_chars, profile, dictionary))
-            .collect();
+        let mut documents = Vec::new();
+        let mut frequencies = BTreeMap::new();
+        for row in rows {
+            let (document, terms) = prepare_row(row, chunk_chars, profile, dictionary)?;
+            documents.extend(document);
+            for term in terms {
+                *frequencies.entry(term).or_insert(0) += 1;
+            }
+        }
+        return Ok((documents, frequencies));
     }
-    let stride = documents.len().div_ceil(workers);
+    let stride = rows.len().div_ceil(workers);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = documents
+        let handles: Vec<_> = rows
             .chunks(stride)
             .map(|slice| {
                 scope.spawn(move || {
-                    slice
-                        .iter()
-                        .map(|document| {
-                            prepare_document(document, chunk_chars, profile, dictionary)
-                        })
-                        .collect::<Result<Vec<_>, BuildError>>()
+                    let mut documents = Vec::new();
+                    let mut frequencies: BTreeMap<String, i64> = BTreeMap::new();
+                    for row in slice {
+                        let (document, terms) = prepare_row(row, chunk_chars, profile, dictionary)?;
+                        documents.extend(document);
+                        for term in terms {
+                            *frequencies.entry(term).or_insert(0) += 1;
+                        }
+                    }
+                    Ok::<_, BuildError>((documents, frequencies))
                 })
             })
             .collect();
-        let mut prepared = Vec::with_capacity(documents.len());
+        let mut prepared = Vec::with_capacity(rows.len());
+        let mut frequencies = BTreeMap::new();
         for handle in handles {
-            prepared.extend(handle.join().expect("an index worker panicked")?);
+            let (documents, worker_frequencies) =
+                handle.join().expect("an index worker panicked")?;
+            prepared.extend(documents);
+            for (term, count) in worker_frequencies {
+                *frequencies.entry(term).or_insert(0) += count;
+            }
         }
-        Ok(prepared)
+        Ok((prepared, frequencies))
     })
 }
 
@@ -510,9 +565,10 @@ fn join_tokens(
 #[derive(Clone, Copy)]
 struct StatisticsInput<'a> {
     /// The corpus rows the statistics derive from.
-    corpus: &'a [StatisticDocument],
-    /// The chunk size the diversity tokens re-chunk with.
-    chunk_chars: usize,
+    corpus: &'a [CorpusRow],
+    /// Per diversity term, the number of corpus documents that contain it,
+    /// counted from the single chunking pass (`prepare_documents`).
+    term_frequencies: &'a BTreeMap<String, i64>,
     /// Whether the build is contentless (`source_statistics_complete`).
     contentless: bool,
     /// The index signature the statistics row is keyed by.
@@ -534,7 +590,7 @@ fn load_statistics(
 ) -> Result<Statistics, BuildError> {
     let StatisticsInput {
         corpus,
-        chunk_chars,
+        term_frequencies,
         contentless,
         signature,
         profile,
@@ -595,27 +651,18 @@ fn load_statistics(
 
     let mut title_phrases: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut term_frequencies: BTreeMap<String, i64> = BTreeMap::new();
-    let mut count = 0_i64;
     for document in corpus {
-        let words = tokenize_with_segmenter(profile, &document.title, dictionary)?;
+        let words = tokenize_with_segmenter(profile, &document.statistics_title, dictionary)?;
         if words.len() >= 2 {
             title_phrases.insert(words);
         }
-        let name = sag2_core::casefold(&sag2_core::nfkc(&document.title));
+        let name = sag2_core::casefold(&sag2_core::nfkc(&document.statistics_title));
         names
             .entry(fold_latin_accents(&name))
             .or_default()
             .insert(name);
-        let mut terms: BTreeSet<String> = diversity_tokens(&document.text).into_iter().collect();
-        for chunk in chunk_document(&document.text, chunk_chars, document.path.as_deref()) {
-            terms.extend(diversity_tokens(&chunk.content));
-        }
-        for term in terms {
-            *term_frequencies.entry(term).or_insert(0) += 1;
-        }
-        count += 1;
     }
+    let count = corpus.len() as i64;
     let aliases: BTreeMap<String, String> = names
         .into_iter()
         .filter_map(|(alias, values)| {
@@ -652,9 +699,9 @@ fn load_statistics(
     let mut diversity_idf_object = Object::with_capacity(term_frequencies.len());
     let mut diversity_idf: BTreeMap<String, f64> = BTreeMap::new();
     for (term, frequency) in term_frequencies {
-        let idf = ((1.0 + count as f64) / (1.0 + frequency as f64)).ln() + 1.0;
+        let idf = ((1.0 + count as f64) / (1.0 + *frequency as f64)).ln() + 1.0;
         diversity_idf_object.push(term.as_str(), Value::Float(idf));
-        diversity_idf.insert(term, stored_float(idf));
+        diversity_idf.insert(term.clone(), stored_float(idf));
     }
     data.insert("aliases", Value::Object(alias_object));
     data.insert("diversity_idf", Value::Object(diversity_idf_object));
