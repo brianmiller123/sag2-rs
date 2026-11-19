@@ -288,63 +288,82 @@ pub fn build(
             }),
         });
     }
+    // The duplicate-detection set holds a full-document copy per corpus row;
+    // its job is done once `rows` exists, and keeping it alive would carry a
+    // second copy of the corpus through the insert pass.
+    drop(seen);
 
+    // P-6: prepare and insert one document-aligned batch at a time.  A row is
+    // still chunked once (`prepare_row`), but its `PreparedDocument` — chunk
+    // content, headings, token strings and spans — is dropped as soon as the
+    // batch that holds it has been inserted, so the peak retains
+    // `PREPARE_BATCH_DOCUMENTS` documents instead of the whole corpus.  Batches
+    // move neither row order nor the `document_id`/`chunk_id` assignment, and
+    // every INSERT still runs in corpus order.  The diversity frequencies are
+    // only consumed after the last batch, so accumulating them per batch loses
+    // nothing.
     let mut chunk_id = 0_i64;
     let mut document_count = 0_i64;
     let mut last_document_id: Option<i64> = None;
-    let (prepared_documents, term_frequencies) = prepare_documents(
-        &rows,
-        options.chunk_chars,
-        options.index_workers,
-        options.profile,
-        dictionary,
-    )?;
-    for prepared in prepared_documents {
-        for chunk in &prepared.chunks {
-            chunk_id += 1;
-            let document_id = (prepared.position + 1) as i64;
-            // `document_count` counts the documents that emit a chunk: a
-            // front-matter-only document contributes none, exactly like
-            // `COUNT(DISTINCT document_id)` over the finished table.
-            if last_document_id != Some(document_id) {
-                document_count += 1;
-                last_document_id = Some(document_id);
-            }
-            let spans = spans_json(&chunk.spans);
-            let characters = utf16_length(&chunk.content) as i64;
-            if contentless {
-                let start = chunk.spans.first().map_or(0, |span| span.0) as i64;
-                let end = chunk.spans.last().map_or(0, |span| span.1) as i64;
-                chunk_statement.execute(rusqlite::params![
+    let mut term_frequencies: BTreeMap<String, i64> = BTreeMap::new();
+    for batch in rows.chunks(PREPARE_BATCH_DOCUMENTS) {
+        let (prepared_documents, batch_frequencies) = prepare_documents(
+            batch,
+            options.chunk_chars,
+            options.index_workers,
+            options.profile,
+            dictionary,
+        )?;
+        for (term, count) in batch_frequencies {
+            *term_frequencies.entry(term).or_insert(0) += count;
+        }
+        for prepared in prepared_documents {
+            for chunk in &prepared.chunks {
+                chunk_id += 1;
+                let document_id = (prepared.position + 1) as i64;
+                // `document_count` counts the documents that emit a chunk: a
+                // front-matter-only document contributes none, exactly like
+                // `COUNT(DISTINCT document_id)` over the finished table.
+                if last_document_id != Some(document_id) {
+                    document_count += 1;
+                    last_document_id = Some(document_id);
+                }
+                let spans = spans_json(&chunk.spans);
+                let characters = utf16_length(&chunk.content) as i64;
+                if contentless {
+                    let start = chunk.spans.first().map_or(0, |span| span.0) as i64;
+                    let end = chunk.spans.last().map_or(0, |span| span.1) as i64;
+                    chunk_statement.execute(rusqlite::params![
+                        chunk_id,
+                        document_id,
+                        &prepared.title,
+                        &chunk.heading,
+                        start,
+                        end,
+                        spans,
+                        characters,
+                        &prepared.source_id
+                    ])?;
+                } else {
+                    chunk_statement.execute(rusqlite::params![
+                        chunk_id,
+                        document_id,
+                        &prepared.title,
+                        &chunk.heading,
+                        &chunk.content,
+                        &prepared.full_doc,
+                        spans,
+                        characters,
+                        &prepared.source_id
+                    ])?;
+                }
+                fts_statement.execute(rusqlite::params![
                     chunk_id,
-                    document_id,
-                    &prepared.title,
-                    &chunk.heading,
-                    start,
-                    end,
-                    spans,
-                    characters,
-                    &prepared.source_id
-                ])?;
-            } else {
-                chunk_statement.execute(rusqlite::params![
-                    chunk_id,
-                    document_id,
-                    &prepared.title,
-                    &chunk.heading,
-                    &chunk.content,
-                    &prepared.full_doc,
-                    spans,
-                    characters,
-                    &prepared.source_id
+                    &prepared.title_tokens,
+                    &chunk.heading_tokens,
+                    &chunk.body_tokens
                 ])?;
             }
-            fts_statement.execute(rusqlite::params![
-                chunk_id,
-                &prepared.title_tokens,
-                &chunk.heading_tokens,
-                &chunk.body_tokens
-            ])?;
         }
     }
     drop(chunk_statement);
@@ -482,24 +501,36 @@ fn prepare_row(
     ))
 }
 
-/// `index_workers` contiguous slices, reassembled in corpus order so the
-/// inserted rows are byte-identical to the single-threaded build (design §2.5:
-/// `index_workers > 1` may only change throughput).
+/// Documents prepared and inserted together by `build` (P-6).
 ///
-/// Returns the insert documents in corpus order and, per diversity term, the
-/// number of corpus documents that contain it.
+/// The batch bounds the live `PreparedDocument` set: at most this many rows
+/// have their chunk content, headings, token strings and spans resident at
+/// once.  256 turns the benchmark corpus (2000 documents) into eight batches —
+/// about an eighth of the former peak — while staying far above ordinary
+/// `index_workers` values so a batch still feeds every worker.  Smaller batches
+/// would only add per-batch thread scopes and frequency merges.
+const PREPARE_BATCH_DOCUMENTS: usize = 256;
+
+/// Prepare one document-aligned batch: `index_workers` contiguous slices,
+/// reassembled in batch order so the inserted rows are byte-identical to the
+/// single-threaded build (design §2.5: `index_workers > 1` may only change
+/// throughput).
+///
+/// Returns the batch's insert documents in batch order and, per diversity
+/// term, the number of rows in the batch that contain it.  `build` accumulates
+/// those counts across batches before `load_statistics` reads them.
 fn prepare_documents(
-    rows: &[CorpusRow],
+    batch: &[CorpusRow],
     chunk_chars: usize,
     index_workers: usize,
     profile: Profile,
     dictionary: Option<&DictionaryAnalysis>,
 ) -> Result<(Vec<PreparedDocument>, BTreeMap<String, i64>), BuildError> {
-    let workers = index_workers.max(1).min(rows.len().max(1));
+    let workers = index_workers.max(1).min(batch.len().max(1));
     if workers <= 1 {
         let mut documents = Vec::new();
         let mut frequencies = BTreeMap::new();
-        for row in rows {
+        for row in batch {
             let (document, terms) = prepare_row(row, chunk_chars, profile, dictionary)?;
             documents.extend(document);
             for term in terms {
@@ -508,9 +539,9 @@ fn prepare_documents(
         }
         return Ok((documents, frequencies));
     }
-    let stride = rows.len().div_ceil(workers);
+    let stride = batch.len().div_ceil(workers);
     std::thread::scope(|scope| {
-        let handles: Vec<_> = rows
+        let handles: Vec<_> = batch
             .chunks(stride)
             .map(|slice| {
                 scope.spawn(move || {
@@ -527,7 +558,7 @@ fn prepare_documents(
                 })
             })
             .collect();
-        let mut prepared = Vec::with_capacity(rows.len());
+        let mut prepared = Vec::with_capacity(batch.len());
         let mut frequencies = BTreeMap::new();
         for handle in handles {
             let (documents, worker_frequencies) =
@@ -567,7 +598,8 @@ struct StatisticsInput<'a> {
     /// The corpus rows the statistics derive from.
     corpus: &'a [CorpusRow],
     /// Per diversity term, the number of corpus documents that contain it,
-    /// counted from the single chunking pass (`prepare_documents`).
+    /// counted from the single chunking pass and accumulated across batches
+    /// (`prepare_documents` / `build`).
     term_frequencies: &'a BTreeMap<String, i64>,
     /// Whether the build is contentless (`source_statistics_complete`).
     contentless: bool,
@@ -1385,6 +1417,62 @@ mod tests {
             snapshots.push((chunks, fts, statistics));
         }
         assert_eq!(snapshots[0], snapshots[1]);
+    }
+
+    #[test]
+    fn a_corpus_spanning_batches_keeps_row_and_document_order() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        // More than one prepare batch, so the seams between batches are in
+        // play: every chunk id stays sequential and every document keeps its
+        // corpus position as `document_id`, with no gap or reordering at a
+        // batch boundary.
+        let total = PREPARE_BATCH_DOCUMENTS + 8;
+        let texts: Vec<String> = (0..total)
+            .map(|position| {
+                format!(
+                    "# Heading\n\nBatch seam document {position}.\n\n\
+                     ## Second\n\nIt keeps its corpus position."
+                )
+            })
+            .collect();
+        let corpus: Vec<Document> = texts
+            .iter()
+            .map(|text| Document {
+                title: "Guide",
+                text,
+                path: None,
+                idx: None,
+            })
+            .collect();
+        let statistics = build(
+            &path,
+            &corpus,
+            "fixture",
+            &materialised(512),
+            &RUNTIME_VERSIONS,
+            None,
+        )
+        .expect("build");
+        assert_eq!(statistics.document_count, total as i64);
+        let db = Connection::open(&path).expect("open");
+        let rows: Vec<(i64, i64)> = db
+            .prepare("SELECT id, document_id FROM chunks ORDER BY id")
+            .expect("prepare")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, (1..=statistics.total).collect::<Vec<_>>());
+        let document_ids: Vec<i64> = rows.iter().map(|(_, document_id)| *document_id).collect();
+        assert!(document_ids.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(document_ids.first(), Some(&1));
+        assert_eq!(document_ids.last(), Some(&(total as i64)));
+        assert_eq!(
+            document_ids.iter().copied().collect::<BTreeSet<_>>().len(),
+            total
+        );
     }
 
     #[test]
