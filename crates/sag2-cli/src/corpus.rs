@@ -146,8 +146,12 @@ impl Corpus {
     }
 }
 
-/// Every regular file below `directory`, recursively (symlinks are not
-/// followed: `Path::is_dir` is false for them, so they are taken as files).
+/// Every non-directory entry below `directory`, recursively. Symlinks are
+/// followed, because `Path::is_dir` is `fs::metadata` semantics: a symlink to
+/// a directory is recursed into, and a symlink to a file is read through. A
+/// cycle therefore recurses until the OS refuses (`ELOOP`), surfacing as a
+/// "cannot list" error; a dangling symlink is taken as a file and fails when
+/// read.
 fn collect_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut entries: Vec<PathBuf> = fs::read_dir(directory)
         .map_err(|error| format!("cannot list {}: {error}", directory.display()))?
