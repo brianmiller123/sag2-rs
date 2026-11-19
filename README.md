@@ -93,6 +93,14 @@ cargo build -p sag2 --features async       # + async wrappers
 cargo build -p sag2 --features lindera     # + the Japanese dictionary
 ```
 
+### Offline builds
+
+Every offline build resolves its dependencies from the local cargo cache
+(`~/.cargo/registry`): the workspace ships no vendored dependency directory and
+declares no `[source]` replacement, so the only thing `--offline` can miss is a
+download. A `vendor/` tree, if one exists next to this README, is local scratch
+data — git-ignored, and never read by cargo.
+
 ### Dictionaries (feature `lindera`, `SAG2_DICT_DIR`)
 
 `multilingual-v1-ja` segments with a morphological dictionary. Compiled ipadic
