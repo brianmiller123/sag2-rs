@@ -93,6 +93,20 @@ cargo build -p sag2 --features async       # + async wrappers
 cargo build -p sag2 --features lindera     # + the Japanese dictionary
 ```
 
+### MSRV
+
+Rust 1.88 is the floor (`rust-version = "1.88"` in the workspace `Cargo.toml`),
+and CI's `msrv (1.88)` job builds the workspace with exactly that toolchain.
+Measured 2026-11-19: on `rustc 1.85.1`, `cargo build --workspace --locked
+--offline` fails in `libflate` (`E0658`: `let` chains in `finish.rs`, reached
+via `sag2-core → jieba-rs → include-flate → include-flate-compress → libflate`);
+pinning the transitive dependency to the oldest version its requirement allows
+(`cargo update -p libflate --precise 2.3.0`) does **not** help — 2.3.0 already
+carries the same edition-2024 code, so the lockfile pin buys nothing. On `rustc
+1.88.0`, where let-chains stabilised, that same command builds the whole
+workspace. Do not lower the declaration without repeating that build on the
+candidate toolchain.
+
 ### Offline builds
 
 Every offline build resolves its dependencies from the local cargo cache
@@ -111,8 +125,8 @@ the word-run pipeline already yields word-level tokens.
 
 The library takes the directory through `IndexOptions::dictionary_dir`; the
 CLI takes `--dict-dir` (or the `SAG2_DICT_DIR` environment variable) on both
-`build` and `search`; the `lindera` feature has to be on (it requires Rust
-1.88, while the default build keeps the workspace's 1.85):
+`build` and `search`; the `lindera` feature has to be on (it needs the
+workspace's MSRV, Rust 1.88 — see [MSRV](#msrv)):
 
 ```rust
 let options = sag2::IndexOptions {

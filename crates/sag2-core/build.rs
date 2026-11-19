@@ -75,7 +75,7 @@ fn write_freq_tables(out_dir: &Path, total: u64, freq: &BTreeMap<String, u32>) {
     // `BTreeMap` iterates in `str` order, which is UTF-8 byte order.
     for (word, value) in freq {
         if word.chars().count() <= FREQ_MAX_CHARS && *value > 0 {
-            if entries % ANCHOR_EVERY == 0 {
+            if entries.is_multiple_of(ANCHOR_EVERY) {
                 anchors.push(blob.len() as u32);
             }
             blob.extend_from_slice(word.as_bytes());

@@ -3389,7 +3389,7 @@ fn gate_d_freq(
     let mut anchors = 0_usize;
     let mut anchor_missing = 0_usize;
     for (position, key) in golden.iter().enumerate() {
-        if position % stride != 0 {
+        if !position.is_multiple_of(stride) {
             continue;
         }
         anchors += 1;

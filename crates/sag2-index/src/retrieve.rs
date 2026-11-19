@@ -142,7 +142,7 @@ pub(crate) fn quoted_phrases(expression: &str) -> Vec<String> {
 
 /// `struct.unpack(f"{len(blob) // 8}d", blob)[1:]` (`sag2.py:504`).
 pub(crate) fn decode_idfs(blob: &[u8]) -> Result<Vec<f64>, QueryError> {
-    if blob.len() % 8 != 0 {
+    if !blob.len().is_multiple_of(8) {
         return Err(QueryError::InvalidRankStats);
     }
     let values: Vec<f64> = blob

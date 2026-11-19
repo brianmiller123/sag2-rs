@@ -281,7 +281,7 @@ fn compose_hangul(left: u32, right: u32) -> Option<u32> {
         );
     }
     if (HANGUL_S_BASE..HANGUL_S_BASE + HANGUL_S_COUNT).contains(&left)
-        && (left - HANGUL_S_BASE) % HANGUL_T_COUNT == 0
+        && (left - HANGUL_S_BASE).is_multiple_of(HANGUL_T_COUNT)
         && (HANGUL_T_BASE + 1..HANGUL_T_BASE + HANGUL_T_COUNT).contains(&right)
     {
         return Some(left + (right - HANGUL_T_BASE));

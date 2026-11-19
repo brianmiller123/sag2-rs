@@ -62,7 +62,7 @@ impl Summary {
         }
         values.sort_by(f64::total_cmp);
         let middle = n / 2;
-        let median = if n % 2 == 0 {
+        let median = if n.is_multiple_of(2) {
             (values[middle - 1] + values[middle]) / 2.0
         } else {
             values[middle]

@@ -88,8 +88,8 @@ readonly HEAD_OUT="$PAIR_DIR/head"
 
 # Tracked changes always refuse. Untracked entries are judged by path: only the
 # local build/artifact roots are tolerated, because they cannot appear in either
-# compared revision and are never read by cargo (the checked-in vendor config
-# file is named `.cargo/config.toml]`, so it is inert).
+# compared revision and are never read by cargo (offline builds resolve from the
+# local cargo cache; there is no repo cargo config, and `vendor/` is gitignored).
 dirty_report=$(git status --porcelain --untracked-files=normal)
 offenders=$(
 	printf '%s\n' "$dirty_report" | awk '
