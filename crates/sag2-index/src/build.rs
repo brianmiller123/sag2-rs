@@ -156,15 +156,22 @@ pub fn build(
     // read-only pager (`SQLITE_READONLY_ROLLBACK`).  A reader therefore reports
     // that error and the artifact must be deleted or rebuilt by hand.  A
     // MEMORY journal would drop those on-disk pre-images entirely and could
-    // leave the artifact corrupt instead.  `temp_store=MEMORY` and the 64 MiB
-    // page cache are the parts that only buy bulk-load speed.  `journal_mode`
-    // is connection state, not a persistent file property (unlike WAL), and no
-    // gate compares page layout or journal mode.  A clean build therefore
-    // leaves a zero-byte `<index>-journal` beside the artifact; it has no
-    // header and is not a hot journal, so it is inert.
-    db.execute_batch(
-        "PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;",
-    )?;
+    // leave the artifact corrupt instead.  `temp_store=MEMORY` only buys
+    // bulk-load speed and measured neutral in peak RSS (±0.04 MiB).
+    // `journal_mode` is connection state, not a persistent file property
+    // (unlike WAL), and no gate compares page layout or journal mode.  A clean
+    // build therefore leaves a zero-byte `<index>-journal` beside the artifact;
+    // it has no header and is not a hot journal, so it is inert.
+    //
+    // No `cache_size` pragma, on purpose (measured 2026-11-19, A1): the
+    // `-65536` KiB page cache used to sit here and cost +9.69 MiB peak RSS
+    // while buying nothing — the artifact is ~20 MB, the build is insert-bound,
+    // and interleaved samples put dropping it 3.6 ms *faster* at the median.
+    // SQLite's default cache (~2 MiB) is enough at this scale.  Unmeasured
+    // edge: an artifact far larger than 64 MiB, where a bigger cache could
+    // still pay.  If a large-corpus measurement ever demands one, scale it to
+    // the artifact instead of pinning a flat 64 MiB.
+    db.execute_batch("PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY;")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS metadata (signature TEXT NOT NULL)")?;
     let tx = db.transaction()?;
     let contentless = options.source_dir.is_some();
