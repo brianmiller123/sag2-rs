@@ -414,16 +414,47 @@ fn range_equals_stripped(characters: &[char], start: usize, end: usize, text: &s
     characters[start..end].iter().copied().eq(text.chars())
 }
 
+/// Whether the span needs the `"\n\n"` gap before it (`chunking.py:56-57`).
+fn needs_gap(filled: bool, ends_with_newline: bool, part: &[char]) -> bool {
+    filled && !ends_with_newline && part.first() != Some(&'\n')
+}
+
 /// Content assembly for the already-collected character vector.
+///
+/// The buffer is sized to the exact UTF-8 length of the content before it is
+/// filled.  Filling it directly with [`String::extend`] over-reserves:
+/// `Extend<char>` pre-reserves the *character* count, so one multibyte
+/// character makes its push loop double the capacity, and a chunk's content
+/// stays alive until the build's insert loop ends — one slack buffer per
+/// document stays resident.
 fn source_content_from(characters: &[char], spans: &[(usize, usize)]) -> String {
-    let mut result = String::new();
+    let mut capacity = 0_usize;
+    let mut filled = false;
+    let mut ends_with_newline = false;
     for &(start, end) in spans {
         let part = &characters[start..end];
-        if !result.is_empty() && !result.ends_with('\n') && part.first() != Some(&'\n') {
+        if needs_gap(filled, ends_with_newline, part) {
+            capacity += 2;
+            ends_with_newline = true;
+        }
+        capacity += part
+            .iter()
+            .map(|character| character.len_utf8())
+            .sum::<usize>();
+        if let Some(&last) = part.last() {
+            filled = true;
+            ends_with_newline = last == '\n';
+        }
+    }
+    let mut result = String::with_capacity(capacity);
+    for &(start, end) in spans {
+        let part = &characters[start..end];
+        if needs_gap(!result.is_empty(), result.ends_with('\n'), part) {
             result.push_str("\n\n");
         }
         result.extend(part.iter());
     }
+    debug_assert_eq!(result.capacity(), capacity, "content buffer sized exactly");
     result
 }
 
