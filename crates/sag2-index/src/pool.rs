@@ -7,11 +7,18 @@
 //! connections, each with its own LRU, dispatched round-robin.  Because the
 //! cache only memoises a pure function of the query, `workers = 1` and
 //! `workers = 8` must return identical hits (tested in `tests/gate_a.rs`).
+//!
+//! The connections are opened lazily.  [`QueryPool::new`] is infallible and does
+//! no I/O, so a builder entry point — which never queries — does not pay for a
+//! reader pool it never uses.  [`QueryPool::warm`] is the only place a reader
+//! can fail to open, and the read-only open entry points call it before
+//! returning; a query against a cold, broken pool reports the failure as
+//! [`QueryError::Pool`] instead.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sag2_core::quote_term;
@@ -339,28 +346,78 @@ pub fn register_rank(db: &Connection) -> Result<(), OpenError> {
         .map_err(|error| OpenError::RankExtension(error.code()))
 }
 
-/// A fixed-size pool of read-only readers.
+/// A pool of read-only readers, opened on first use.
 pub(crate) struct QueryPool {
-    readers: Vec<Mutex<Reader>>,
+    path: PathBuf,
+    options: QueryOptions,
+    /// Cold until [`warm`](Self::warm); `Reader::open` is the only fallible
+    /// step, so the pool stays constructible from an infallible builder entry
+    /// point.
+    readers: OnceLock<Vec<Mutex<Reader>>>,
+    /// Serialises the one-time open so two racing first queries cannot build
+    /// two pools; released on failure so a later call may retry.
+    init: Mutex<()>,
     next: AtomicUsize,
 }
 
 impl QueryPool {
-    pub(crate) fn open(path: &Path, options: QueryOptions) -> Result<Self, OpenError> {
-        let workers = options.workers.max(1);
-        let mut readers = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            readers.push(Mutex::new(Reader::open(path, options.cache_entries)?));
-        }
-        Ok(QueryPool {
-            readers,
+    /// No I/O, no error: the connections are opened by [`warm`](Self::warm) or
+    /// the first query.
+    pub(crate) fn new(path: &Path, options: QueryOptions) -> Self {
+        QueryPool {
+            path: path.to_owned(),
+            options,
+            readers: OnceLock::new(),
+            init: Mutex::new(()),
             next: AtomicUsize::new(0),
-        })
+        }
     }
 
-    /// The number of read-only connections (`QueryOptions::workers`).
+    /// Open every reader now.
+    ///
+    /// Idempotent; the first caller does the work and its failure
+    /// ([`OpenError::RankExtension`], [`OpenError::Sqlite`]) is the caller's.
+    /// This is the only producer of `RankExtension`, so the read-only open
+    /// entry points call it before returning and a builder entry point never
+    /// does.
+    pub(crate) fn warm(&self) -> Result<(), OpenError> {
+        self.readers().map(|_| ())
+    }
+
+    /// The warm reader slice, opening the pool on first use.
+    ///
+    /// Check → lock → re-check → build → set: the `init` guard makes the
+    /// one-time open single-flight.  A failed [`Reader::open`] returns the
+    /// error unchanged and leaves the pool cold, so the next call retries.
+    fn readers(&self) -> Result<&[Mutex<Reader>], OpenError> {
+        if let Some(readers) = self.readers.get() {
+            return Ok(readers);
+        }
+        let _guard = self
+            .init
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(readers) = self.readers.get() {
+            return Ok(readers);
+        }
+        let mut readers = Vec::with_capacity(self.workers());
+        for _ in 0..self.workers() {
+            readers.push(Mutex::new(Reader::open(
+                &self.path,
+                self.options.cache_entries,
+            )?));
+        }
+        let _ = self.readers.set(readers);
+        Ok(self.readers.get().expect("just set above"))
+    }
+
+    /// The configured number of read-only connections
+    /// (`QueryOptions::workers`, clamped to at least one).
+    ///
+    /// This answers before any connection exists, so the async semaphore and
+    /// callers that shape their own fan-out do not depend on the lazy open.
     pub(crate) fn workers(&self) -> usize {
-        self.readers.len()
+        self.options.workers.max(1)
     }
 
     pub(crate) fn retrieve(
@@ -371,8 +428,9 @@ impl QueryPool {
         limit: usize,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        let mut reader = self.readers[slot]
+        let readers = self.readers().map_err(QueryError::Pool)?;
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
+        let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reader.retrieve(expression, excluded, excluded_json, limit, term)
@@ -387,8 +445,9 @@ impl QueryPool {
         limit: usize,
         term: Option<&str>,
     ) -> Result<Vec<RankedRow>, QueryError> {
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        let mut reader = self.readers[slot]
+        let readers = self.readers().map_err(QueryError::Pool)?;
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
+        let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reader.retrieve_rows(expression, excluded, excluded_json, limit, term)
@@ -396,8 +455,9 @@ impl QueryPool {
 
     /// Materialise an explicit ranked list once the interleave has chosen it.
     pub(crate) fn materialize(&self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        let mut reader = self.readers[slot]
+        let readers = self.readers().map_err(QueryError::Pool)?;
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
+        let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reader.materialize(ranked)
@@ -406,8 +466,9 @@ impl QueryPool {
     /// The reference runs this on `self.db`, the writer connection; any reader
     /// returns the same count.
     pub(crate) fn frequency(&self, term: &str) -> Result<i64, QueryError> {
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        let reader = self.readers[slot]
+        let readers = self.readers().map_err(QueryError::Pool)?;
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
+        let reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reader.frequency(term)
@@ -418,10 +479,52 @@ impl QueryPool {
         expression: &str,
         excluded_json: &str,
     ) -> Result<bool, QueryError> {
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        let reader = self.readers[slot]
+        let readers = self.readers().map_err(QueryError::Pool)?;
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
+        let reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reader.has_match(expression, excluded_json)
+    }
+
+    /// Whether the readers have been opened (`#[cfg(test)]`).
+    #[cfg(test)]
+    pub(crate) fn is_warm(&self) -> bool {
+        self.readers.get().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QueryOptions, QueryPool};
+    use crate::open::OpenError;
+    use crate::retrieve::QueryError;
+
+    #[test]
+    fn a_broken_pool_maps_to_a_query_error() {
+        // A directory is not a database: `Reader::open` — the lazy step under
+        // test — fails, and no test seam is needed to reach it.
+        let pool = QueryPool::new(&std::env::temp_dir(), QueryOptions::default());
+        match pool.warm() {
+            Err(OpenError::Sqlite(_)) => {}
+            other => panic!("a directory is not a database: {other:?}"),
+        }
+        assert!(!pool.is_warm(), "a failed warm leaves the pool cold");
+        match pool.retrieve("\"term\"", &[], "[]", 10, None) {
+            Err(QueryError::Pool(OpenError::Sqlite(_))) => {}
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rank_extension_reaches_the_caller_unchanged() {
+        assert_eq!(
+            OpenError::RankExtension(1).to_string(),
+            "sag_register_rank failed with SQLite code 1"
+        );
+        assert_eq!(
+            QueryError::Pool(OpenError::RankExtension(1)).to_string(),
+            "query pool: sag_register_rank failed with SQLite code 1"
+        );
     }
 }

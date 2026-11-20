@@ -1003,7 +1003,7 @@ pub fn open_readonly(
     options: QueryOptions,
 ) -> Result<CorpusIndex, OpenError> {
     let dictionary = DictionaryAnalysis::resolve(profile, None)?.map(Arc::new);
-    open_readonly_with(
+    let index = open_readonly_with(
         path,
         expected_signature,
         profile,
@@ -1011,7 +1011,12 @@ pub fn open_readonly(
         options,
         &RUNTIME_VERSIONS,
         None,
-    )
+    )?;
+    // "Open for reading proves openable": the reader connections are the only
+    // part a builder-returned index would otherwise open lazily, so a read-only
+    // open reports `RankExtension` here, before any caller sees the index.
+    index.warm()?;
+    Ok(index)
 }
 
 /// Open an existing index as the profile and dictionary it records.
@@ -1043,7 +1048,7 @@ pub fn open_recorded(
         .ok_or(OpenError::MissingSignature)?;
     let profile = recorded_profile(&existing)?;
     let dictionary = DictionaryAnalysis::resolve(profile, dictionary_dir)?.map(Arc::new);
-    open_readonly_with(
+    let index = open_readonly_with(
         path,
         &signature,
         profile,
@@ -1051,7 +1056,9 @@ pub fn open_recorded(
         options,
         &RUNTIME_VERSIONS,
         None,
-    )
+    )?;
+    index.warm()?;
+    Ok(index)
 }
 
 /// The profile [`ExistingIndex`] records, without opening the file.
@@ -1127,7 +1134,7 @@ fn open_readonly_with(
         profile,
         dictionary,
         statistics,
-        QueryPool::open(path, options)?,
+        QueryPool::new(path, options),
     ))
 }
 

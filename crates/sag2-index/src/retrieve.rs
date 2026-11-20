@@ -74,6 +74,12 @@ pub enum QueryError {
     },
     /// A ranked id has no `chunks` row (Python would raise `KeyError`).
     MissingChunk(i64),
+    /// The lazy query pool could not open its readers.
+    ///
+    /// Only reachable through an index a builder entry point returned and a
+    /// caller then queried: the read-only open entry points warm the pool
+    /// before they return, so their failure is [`crate::OpenError`].
+    Pool(crate::OpenError),
 }
 
 impl std::fmt::Display for QueryError {
@@ -90,6 +96,7 @@ impl std::fmt::Display for QueryError {
                 write!(formatter, "chunks.{column} does not decode")
             }
             QueryError::MissingChunk(id) => write!(formatter, "ranked chunk id {id} has no row"),
+            QueryError::Pool(error) => write!(formatter, "query pool: {error}"),
         }
     }
 }

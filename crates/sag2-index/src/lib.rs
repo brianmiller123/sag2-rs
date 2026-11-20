@@ -277,13 +277,32 @@ impl CorpusIndex {
         &self.statistics
     }
 
-    /// The number of read-only connections in this index's query pool
+    /// The number of read-only connections this index's query pool opens
     /// (`QueryOptions::workers` when it was opened).
     ///
     /// This is the natural backpressure limit for concurrent retrieval: more
-    /// in-flight queries than connections only queue on the pool's mutexes.
+    /// in-flight queries than connections only queue on the pool's mutexes.  It
+    /// answers before the pool is warm, so a caller that shapes its own fan-out
+    /// does not depend on the lazy open.
     pub fn query_workers(&self) -> usize {
         self.pool.workers()
+    }
+
+    /// Open this index's query connections.
+    ///
+    /// Every read-only open entry point calls this before returning, so an
+    /// index opened for reading is queryable.  [`CorpusIndex::open`] does not:
+    /// a build never queries, and the pool opens on first use if the caller
+    /// does query — a failure then surfaces as
+    /// [`QueryError::Pool`].
+    pub fn warm(&self) -> Result<(), OpenError> {
+        self.pool.warm()
+    }
+
+    /// Whether the reader pool has been opened (`#[cfg(test)]`).
+    #[cfg(test)]
+    pub(crate) fn pool_is_warm(&self) -> bool {
+        self.pool.is_warm()
     }
 
     /// `CorpusIndex.retrieve` (`sag2.py:454-464`).
@@ -324,5 +343,47 @@ impl CorpusIndex {
         ));
         self.pool
             .retrieve_rows(expression, &excluded_ids, &excluded_json, limit, term)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        open_recorded, CorpusIndex, Document, IndexOptions, Profile, QueryOptions, RebuildPolicy,
+    };
+
+    #[test]
+    fn build_leaves_the_pool_cold() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let corpus = [
+            Document {
+                title: "Anchor",
+                text: "the anchor document",
+                path: None,
+                idx: None,
+            },
+            Document {
+                title: "Birthplace",
+                text: "a birthplace of things",
+                path: None,
+                idx: None,
+            },
+        ];
+        let (built, _) = CorpusIndex::open(
+            &path,
+            &corpus,
+            "fixture",
+            IndexOptions {
+                profile: Profile::Sag2ZhV1,
+                rebuild: RebuildPolicy::Always,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the fixture index");
+        assert!(!built.pool_is_warm(), "a build never queries");
+
+        let reopened = open_recorded(&path, None, QueryOptions::default()).expect("reopen");
+        assert!(reopened.pool_is_warm(), "a read-only open warms the pool");
     }
 }
