@@ -221,6 +221,12 @@ impl QueryCache {
     }
 }
 
+/// A hook [`Reader::ranked`] runs between the statistics lookup and the
+/// ranking insert (`#[cfg(test)]`), so a test can drive the interleaving that
+/// decides which generation labels the two inserts.
+#[cfg(test)]
+type RankedHook = Box<dyn FnOnce(&SharedQuery) + Send>;
+
 /// The state one open index shares across its readers.
 ///
 /// One cache and one statistics map per pool, not per connection: reader
@@ -231,6 +237,10 @@ impl QueryCache {
 /// dropped instead of published under the new generation.
 struct SharedQuery {
     inner: Mutex<SharedInner>,
+    /// Queued by [`intercept_ranked`](SharedQuery::intercept_ranked) and
+    /// consumed by the next [`Reader::ranked`] call (`#[cfg(test)]`).
+    #[cfg(test)]
+    mid_ranked: Mutex<Option<RankedHook>>,
 }
 
 struct SharedInner {
@@ -255,6 +265,8 @@ impl SharedQuery {
                 stats_order: VecDeque::new(),
                 cache: QueryCache::new(capacity),
             }),
+            #[cfg(test)]
+            mid_ranked: Mutex::new(None),
         }
     }
 
@@ -275,6 +287,30 @@ impl SharedQuery {
         inner.stats.clear();
         inner.stats_order.clear();
         inner.cache.clear();
+    }
+
+    /// Queue `hook` to run inside the next [`Reader::ranked`] call, between the
+    /// statistics lookup and the ranking insert (`#[cfg(test)]`).
+    #[cfg(test)]
+    fn intercept_ranked(&self, hook: impl FnOnce(&SharedQuery) + Send + 'static) {
+        *self
+            .mid_ranked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Run the hook queued by [`intercept_ranked`](Self::intercept_ranked)
+    /// (`#[cfg(test)]`).
+    #[cfg(test)]
+    fn run_ranked_hook(&self) {
+        let hook = self
+            .mid_ranked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     fn ranking(&self, key: &RankKey) -> Option<Arc<Vec<(i64, f64)>>> {
@@ -404,6 +440,8 @@ impl Reader {
     /// The generation is read before the statistics lookup and carried to the
     /// insert, so a value computed against a database state another reader has
     /// since invalidated is dropped rather than published under the new one.
+    /// That one sample labels **both** inserts; `intercept_ranked` is the
+    /// test-only seam that pins it.
     fn ranked(
         &mut self,
         shared: &SharedQuery,
@@ -416,6 +454,8 @@ impl Reader {
         }
         let generation = shared.generation();
         let stats = shared.stats(&request.expression, &self.db, generation)?;
+        #[cfg(test)]
+        shared.run_ranked_hook();
         let ranked = Arc::new(self.rank(request, term, &stats)?);
         shared.insert_ranking(key.clone(), Arc::clone(&ranked), generation);
         Ok(ranked)
@@ -814,6 +854,55 @@ mod tests {
             .stats(expression, &reader.db, current)
             .expect("the stats SQL runs");
         assert_eq!(pool.shared.stats_len(), 1);
+    }
+
+    #[test]
+    fn a_ranking_computed_from_superseded_stats_is_not_published() {
+        // W1's ranking-side half, driven without threads: `ranked` samples the
+        // generation once and labels both inserts with it.  The hook
+        // invalidates between the statistics lookup and the ranking insert, so
+        // both labels are superseded.  Re-sampling at `insert_ranking`
+        // publishes a ranking derived from a blob computed under the older
+        // state — the stats-side test above still passes, so only this test
+        // fails.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (_, index) = cold_index(&directory);
+        let pool = &index.pool;
+        let readers = pool.readers().expect("warm the pool");
+        let mut reader = readers[0]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reader.refresh_epoch(&pool.shared).expect("first epoch");
+        let request = RankRequest::new("\"anchor\"", &BTreeSet::new(), 10);
+        let key = request.key(None);
+
+        pool.shared.intercept_ranked(|shared| shared.invalidate());
+        let ranked = reader
+            .ranked(&pool.shared, &key, &request, None)
+            .expect("the ranking query runs");
+        assert!(!ranked.is_empty(), "the fixture expression matches");
+        assert_eq!(
+            pool.shared.generation(),
+            1,
+            "the hook invalidated once, between the two inserts"
+        );
+        assert_eq!(
+            pool.shared.stats_len(),
+            0,
+            "the stats blob with the pre-invalidation label is dropped"
+        );
+        assert!(
+            pool.shared.ranking(&key).is_none(),
+            "the ranking computed from it is dropped, not published under the new generation"
+        );
+
+        // Control: the same call with no hook publishes both inserts.
+        let ranked = reader
+            .ranked(&pool.shared, &key, &request, None)
+            .expect("the ranking query runs");
+        assert!(!ranked.is_empty());
+        assert_eq!(pool.shared.stats_len(), 1);
+        assert!(pool.shared.ranking(&key).is_some());
     }
 
     #[test]
