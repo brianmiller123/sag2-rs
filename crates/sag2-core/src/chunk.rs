@@ -860,6 +860,7 @@ mod tests {
 
     #[test]
     fn grouping_matches_the_two_pass_oracle_on_generated_text() {
+        let mut multi = 0_usize;
         for seed in [1_u64, 7, 42, 0x5eed_1234, 0xdead_beef] {
             let mut rng = Rng(seed | 1);
             for _ in 0..40 {
@@ -872,10 +873,16 @@ mod tests {
                     (161, Some("guide.markdown")),
                     (2, None),
                 ] {
-                    assert_matches_two_pass(&source, target, path);
+                    if assert_matches_two_pass(&source, target, path) > 1 {
+                        multi += 1;
+                    }
                 }
             }
         }
+        assert!(
+            multi > 0,
+            "generated corpus produced only single-chunk documents"
+        );
     }
 
     #[test]
@@ -955,7 +962,7 @@ mod tests {
         ];
         let mut multi = 0_usize;
         for (_, source) in cases {
-            for target in [64, 160, 512, 2200] {
+            for target in [2, 64, 160, 512, 2200] {
                 for path in [None, Some("document.txt"), Some("module.py")] {
                     if assert_matches_two_pass(source, target, path) > 1 {
                         multi += 1;
@@ -963,12 +970,19 @@ mod tests {
                 }
             }
         }
+        assert!(multi > 0, "fixtures produced only single-chunk documents");
 
         // The bench corpus is the repository's prose fixture set; it is absent
-        // when the crate is built outside the repository checkout.
+        // when the crate is built outside the repository checkout.  The inline
+        // fixtures above are asserted either way, so a missing corpus only
+        // narrows the comparison set.
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sag2-bench/fixtures/corpus");
-        let Ok(entries) = fs::read_dir(&corpus) else {
-            return;
+        let entries = match fs::read_dir(&corpus) {
+            Ok(entries) => entries,
+            Err(error) => {
+                println!("bench corpus not compared: {corpus:?} is unavailable ({error})");
+                return;
+            }
         };
         let mut files: Vec<_> = entries
             .filter_map(|entry| entry.ok())
@@ -977,6 +991,7 @@ mod tests {
             .collect();
         files.sort();
         assert!(!files.is_empty(), "corpus has no .txt fixtures");
+        let mut corpus_multi = 0_usize;
         let mut joined = String::new();
         for path in &files {
             let source = fs::read_to_string(path).expect("corpus fixture is UTF-8");
@@ -988,7 +1003,7 @@ mod tests {
                     Some("Makefile"),
                 ] {
                     if assert_matches_two_pass(&source, target, chunk_path) > 1 {
-                        multi += 1;
+                        corpus_multi += 1;
                     }
                 }
             }
@@ -1000,11 +1015,14 @@ mod tests {
         for target in [160, 512, 2200, 10_000] {
             for chunk_path in [None, Some("document.txt"), Some("module.py")] {
                 if assert_matches_two_pass(&joined, target, chunk_path) > 1 {
-                    multi += 1;
+                    corpus_multi += 1;
                 }
             }
         }
-        assert!(multi > 0, "fixtures produced only single-chunk documents");
+        assert!(
+            corpus_multi > 0,
+            "bench corpus produced only single-chunk documents"
+        );
     }
 
     /// Old vs new grouping over a chunk-heavy corpus: 2,000 short blocks, one
