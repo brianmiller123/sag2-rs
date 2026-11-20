@@ -192,78 +192,6 @@ impl From<AnalysisError> for ExpansionError {
     }
 }
 
-/// Run `run(position, slot)` for every position below `len`, on at most
-/// `min(len, workers)` scoped threads, and return the values in position order.
-///
-/// Worker `w` owns reader slot `w` and handles positions `w, w+W, w+2W, …`, so
-/// two workers never contend for the same connection and no shared cursor is
-/// needed.  Results land in a position-indexed slot vector, so the serial
-/// loop's output is reproduced byte for byte whatever order the threads finish
-/// in.  Every worker runs its whole stride — stopping early could skip a lower
-/// position the serial `?` would have reported — and the error from the
-/// **lowest** term position wins.  A worker panic is a bug, not an error path,
-/// and propagates out of the scope.
-fn map_terms<T, F>(workers: usize, len: usize, run: F) -> Result<Vec<T>, QueryError>
-where
-    T: Send,
-    F: Fn(usize, usize) -> Result<T, QueryError> + Sync,
-{
-    let threads = len.min(workers.max(1));
-    if threads <= 1 {
-        return (0..len).map(|position| run(position, 0)).collect();
-    }
-    std::thread::scope(|scope| {
-        let run = &run;
-        let handles: Vec<_> = (0..threads)
-            .map(|worker| {
-                scope.spawn(move || {
-                    let mut produced = Vec::with_capacity(len / threads + 1);
-                    let mut failure: Option<(usize, QueryError)> = None;
-                    let mut position = worker;
-                    while position < len {
-                        match run(position, worker) {
-                            Ok(value) => produced.push((position, value)),
-                            Err(error) => {
-                                if failure
-                                    .as_ref()
-                                    .is_none_or(|(lowest, _)| position < *lowest)
-                                {
-                                    failure = Some((position, error));
-                                }
-                            }
-                        }
-                        position += threads;
-                    }
-                    (produced, failure)
-                })
-            })
-            .collect();
-        let mut values: Vec<Option<T>> = (0..len).map(|_| None).collect();
-        let mut failure: Option<(usize, QueryError)> = None;
-        for handle in handles {
-            let (produced, failed) = handle.join().expect("a query worker panicked");
-            for (position, value) in produced {
-                values[position] = Some(value);
-            }
-            if let Some((position, error)) = failed {
-                if failure
-                    .as_ref()
-                    .is_none_or(|(lowest, _)| position < *lowest)
-                {
-                    failure = Some((position, error));
-                }
-            }
-        }
-        if let Some((_, error)) = failure {
-            return Err(error);
-        }
-        Ok(values
-            .into_iter()
-            .map(|value| value.expect("every position ran exactly once"))
-            .collect())
-    })
-}
-
 /// `sag2.py:585-663`'s "the candidate is already in the query" test.
 ///
 /// [`Profile::Sag2ZhV1`] keeps the certified rule verbatim: the candidate is
@@ -531,16 +459,19 @@ impl CorpusIndex {
         }
         if unknown.len() > 1 {
             let terms: Vec<String> = unknown.into_iter().collect();
-            // Independent counts, strided over the pool's readers; the merge
-            // below is a `BTreeMap`, so only the positions are ordered.
-            let counted = map_terms(self.pool.workers(), terms.len(), |position, slot| {
-                self.pool.frequency_on(slot, &terms[position])
-            })?;
+            // Independent counts; the merge below is a `BTreeMap`, so only the
+            // set is observable.  The probes stay serial: the measured Q-9
+            // sweep found no threshold where dispatching them pays for the
+            // spawn (see the X2 report).
+            let mut counts: Vec<i64> = Vec::with_capacity(terms.len());
+            for term in &terms {
+                counts.push(self.pool.frequency(term)?);
+            }
             let mut frequencies = self
                 .frequencies
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (term, count) in terms.into_iter().zip(counted) {
+            for (term, count) in terms.into_iter().zip(counts) {
                 frequencies.insert(term, count);
             }
         }
@@ -755,20 +686,20 @@ impl CorpusIndex {
         // are identical for every term, so they are built once and every
         // per-term cache key is a set of `Arc` bumps.
         let request = RankRequest::new(&ranking, excluded, limit);
-        // One stats lookup per hop: without it the per-term dispatch would let
-        // every worker miss the shared map together on a cold hop and run the
-        // same `SAG_STATS_SQL` up to `min(terms, workers)` times.
+        // One stats lookup per hop: without it the first term of each cold hop
+        // would miss the shared map and every following term would find the
+        // blob anyway, so priming keeps the count at one per
+        // `(expression, generation)` instead of one per racing first call.
         self.pool.prime_stats(&request)?;
         // `sag2.py:699-710`: one list per term, in term order.  Each list is
         // ranking-only (`id`, `document_id`, `score`); the rows the interleave
-        // keeps are materialised once, below.  The dispatch hands each whole
-        // per-term call to one reader slot (terms by stride) and writes the
-        // results back at their positions, so `lists` is the serial `Vec`.
-        let lists: Vec<Vec<RankedRow>> =
-            map_terms(self.pool.workers(), resolved.len(), |position, slot| {
-                self.pool
-                    .retrieve_rows_on(slot, &request, Some(&resolved[position].term))
-            })?;
+        // keeps are materialised once, below.  The loop stays serial: the Q-9
+        // sweep measured no parallel threshold that does not regress a corpus
+        // (see the X2 report).
+        let mut lists: Vec<Vec<RankedRow>> = Vec::with_capacity(resolved.len());
+        for term in &resolved {
+            lists.push(self.pool.retrieve_rows(&request, Some(&term.term))?);
+        }
         let mut queries: Vec<ExpansionQuery> = resolved
             .iter()
             .enumerate()

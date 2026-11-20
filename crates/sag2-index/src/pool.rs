@@ -651,20 +651,14 @@ impl QueryPool {
         reader.retrieve(&self.shared, request, term)
     }
 
-    /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1),
-    /// on a fixed reader slot.
-    ///
-    /// The parallel per-term dispatch pins worker `w` to slot `w`, so two
-    /// workers never contend for one connection.  The call holds exactly one
-    /// `Mutex<Reader>` for its whole duration.
-    pub(crate) fn retrieve_rows_on(
+    /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1).
+    pub(crate) fn retrieve_rows(
         &self,
-        slot: usize,
         request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<RankedRow>, QueryError> {
         let readers = self.readers().map_err(QueryError::Pool)?;
-        let slot = slot % readers.len();
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
         let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -686,17 +680,6 @@ impl QueryPool {
     pub(crate) fn frequency(&self, term: &str) -> Result<i64, QueryError> {
         let readers = self.readers().map_err(QueryError::Pool)?;
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
-        let reader = readers[slot]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.frequency(term)
-    }
-
-    /// [`frequency`](Self::frequency) on a fixed reader slot (`expansion_terms`
-    /// dispatches its probes by stride, one slot per worker).
-    pub(crate) fn frequency_on(&self, slot: usize, term: &str) -> Result<i64, QueryError> {
-        let readers = self.readers().map_err(QueryError::Pool)?;
-        let slot = slot % readers.len();
         let reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -731,7 +714,7 @@ impl QueryPool {
 
 #[cfg(test)]
 mod tests {
-    use super::{QueryOptions, QueryPool, QUERY_WORKERS};
+    use super::{QueryOptions, QueryPool};
     use crate::open::OpenError;
     use crate::retrieve::{QueryError, RankRequest};
     use crate::{CorpusIndex, Document, IndexOptions, Profile, RebuildPolicy};
@@ -800,7 +783,7 @@ mod tests {
         // calls must find (or insert) exactly one entry.
         for position in 0..20 {
             let term = format!("anchor{position}");
-            pool.retrieve_rows_on(position % QUERY_WORKERS, &request, Some(&term))
+            pool.retrieve_rows(&request, Some(&term))
                 .expect("a per-term retrieval");
         }
         assert_eq!(pool.stats_len(), 1, "one expression, one stats blob");
