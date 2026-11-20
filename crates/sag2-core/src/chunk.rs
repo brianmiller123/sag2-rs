@@ -9,6 +9,8 @@
 //! has its own default (`document.txt`, `sag2.py:182`); callers there must pass
 //! it explicitly (design §9 R13).
 
+use std::ops::Range;
+
 use crate::unicode;
 
 /// `chunking.py:6` `DEFAULT_CHUNK_CHARS`.
@@ -71,6 +73,15 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
         target >= 2,
         "chunk target must be at least two characters (chunking.py:66)"
     );
+    let (characters, blocks) = split_blocks(source, path);
+    group_chunks(&characters, &blocks, target)
+}
+
+/// `chunking.py:63-118`: the characters and the flushed blocks.
+///
+/// Split out of [`chunk_document`] so the equivalence test can hand the same
+/// blocks to the old two-pass grouping without duplicating the Markdown pass.
+fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
     let file = path.unwrap_or("document.md");
     let suffix = suffix_lower(file);
     let markdown = suffix == ".md" || suffix == ".markdown";
@@ -206,51 +217,73 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
         );
     }
 
+    (characters, blocks)
+}
+
+/// `chunking.py:120-178`: sentence grouping, the 80-token overlap pass and the
+/// content assembly.
+fn group_chunks(characters: &[char], blocks: &[Block], target: usize) -> Vec<Chunk> {
     let overlap = if target >= 160 { 80 } else { 0 };
     let limit = target - if overlap > 0 { overlap + 2 } else { 0 };
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut units: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut chunk_length = 0_usize;
-    for block in &blocks {
-        let sentences = sentence_ranges(&characters, block.start, block.end, block.code);
-        let mut groups: Vec<(usize, usize)> = Vec::new();
+    for block in blocks {
+        let sentences = sentence_ranges(characters, block.start, block.end, block.code);
+        // Group boundaries are sentence starts, so each group covers a whole
+        // run of `sentences`; `size` is that run's UTF-16 length, accumulated
+        // here instead of rescanning the group.
+        let mut groups: Vec<Group> = Vec::new();
         let mut cursor = block.start;
+        let mut first_sentence = 0_usize;
         let mut used = 0_usize;
-        for &(sentence_start, sentence_end) in &sentences {
-            let size = utf16_len_range(&characters, sentence_start, sentence_end);
+        for (sentence_index, &(sentence_start, sentence_end)) in sentences.iter().enumerate() {
+            let size = utf16_len_range(characters, sentence_start, sentence_end);
             if used > 0 && used + size > limit {
-                groups.push((cursor, sentence_start));
+                groups.push(Group {
+                    start: cursor,
+                    end: sentence_start,
+                    sentences: first_sentence..sentence_index,
+                    size: used,
+                });
                 cursor = sentence_start;
+                first_sentence = sentence_index;
                 used = 0;
             }
             used += size;
         }
         if cursor < block.end {
-            groups.push((cursor, block.end));
+            groups.push(Group {
+                start: cursor,
+                end: block.end,
+                sentences: first_sentence..sentences.len(),
+                size: used,
+            });
         }
-        for &(group_start, group_end) in &groups {
-            let size = utf16_len_range(&characters, group_start, group_end);
-            let group_units = sentence_ranges(&characters, group_start, group_end, block.code);
+        for group in &groups {
             let extend = match chunks.last() {
                 None => false,
-                Some(last) => last.heading == block.heading && chunk_length + 2 + size <= limit,
+                Some(last) => {
+                    last.heading == block.heading && chunk_length + 2 + group.size <= limit
+                }
             };
+            let group_units = &sentences[group.sentences.clone()];
             if extend {
                 let last = chunks.last_mut().expect("checked above");
-                last.spans.push((group_start, group_end));
+                last.spans.push((group.start, group.end));
                 units
                     .last_mut()
                     .expect("units parallel chunks")
-                    .extend(group_units);
-                chunk_length += 2 + size;
+                    .extend_from_slice(group_units);
+                chunk_length += 2 + group.size;
             } else {
                 chunks.push(Chunk {
                     heading: block.heading.clone(),
-                    spans: vec![(group_start, group_end)],
+                    spans: vec![(group.start, group.end)],
                     content: String::new(),
                 });
-                units.push(group_units);
-                chunk_length = size;
+                units.push(group_units.to_vec());
+                chunk_length = group.size;
             }
         }
     }
@@ -262,7 +295,7 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
         let mut prefix: Vec<(usize, usize)> = Vec::new();
         let mut used = 0_usize;
         for &(start, end) in units[chunk_index - 1].iter().rev() {
-            let size = utf16_len_range(&characters, start, end);
+            let size = utf16_len_range(characters, start, end);
             if !prefix.is_empty() && used + size > overlap {
                 break;
             }
@@ -287,7 +320,7 @@ pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Ch
                 _ => merged.push((start, end)),
             }
         }
-        chunk.content = source_content_from(&characters, &merged);
+        chunk.content = source_content_from(characters, &merged);
         chunk.spans = merged;
     }
     chunks
@@ -299,6 +332,18 @@ struct Block {
     start: usize,
     end: usize,
     code: bool,
+}
+
+/// One emitted group of whole sentences (`chunking.py:126-140`).
+///
+/// `sentences` indexes the block's [`sentence_ranges`] output, so the group's
+/// units are that sub-slice instead of a second scan of `start..end`; `size` is
+/// the UTF-16 length of the same run, accumulated by the grouping loop.
+struct Group {
+    start: usize,
+    end: usize,
+    sentences: Range<usize>,
+    size: usize,
 }
 
 /// `chunking.py:88-94` `flush`; `first` is cleared whether or not a block is
@@ -555,6 +600,10 @@ fn suffix_matches(characters: &[char]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -619,5 +668,386 @@ mod tests {
     #[should_panic(expected = "at least two characters")]
     fn target_below_two_panics_like_the_reference() {
         let _ = chunk_document("body", 1, None);
+    }
+
+    /// The pre-#H1 two-pass assembly, copied verbatim from `chunk_document` at
+    /// `0335b93`.
+    ///
+    /// Every group is rescanned with `sentence_ranges` just to obtain its
+    /// overlap units.  This is the oracle the current grouping is compared
+    /// against; it must keep describing the *old* algorithm, not the new one.
+    fn chunk_document_two_pass(source: &str, target: usize, path: Option<&str>) -> Vec<Chunk> {
+        assert!(
+            target >= 2,
+            "chunk target must be at least two characters (chunking.py:66)"
+        );
+        let (characters, blocks) = split_blocks(source, path);
+        let overlap = if target >= 160 { 80 } else { 0 };
+        let limit = target - if overlap > 0 { overlap + 2 } else { 0 };
+        let mut chunks: Vec<Chunk> = Vec::new();
+        let mut units: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut chunk_length = 0_usize;
+        for block in &blocks {
+            let sentences = sentence_ranges(&characters, block.start, block.end, block.code);
+            let mut groups: Vec<(usize, usize)> = Vec::new();
+            let mut cursor = block.start;
+            let mut used = 0_usize;
+            for &(sentence_start, sentence_end) in &sentences {
+                let size = utf16_len_range(&characters, sentence_start, sentence_end);
+                if used > 0 && used + size > limit {
+                    groups.push((cursor, sentence_start));
+                    cursor = sentence_start;
+                    used = 0;
+                }
+                used += size;
+            }
+            if cursor < block.end {
+                groups.push((cursor, block.end));
+            }
+            for &(group_start, group_end) in &groups {
+                let size = utf16_len_range(&characters, group_start, group_end);
+                let group_units = sentence_ranges(&characters, group_start, group_end, block.code);
+                let extend = match chunks.last() {
+                    None => false,
+                    Some(last) => last.heading == block.heading && chunk_length + 2 + size <= limit,
+                };
+                if extend {
+                    let last = chunks.last_mut().expect("checked above");
+                    last.spans.push((group_start, group_end));
+                    units
+                        .last_mut()
+                        .expect("units parallel chunks")
+                        .extend(group_units);
+                    chunk_length += 2 + size;
+                } else {
+                    chunks.push(Chunk {
+                        heading: block.heading.clone(),
+                        spans: vec![(group_start, group_end)],
+                        content: String::new(),
+                    });
+                    units.push(group_units);
+                    chunk_length = size;
+                }
+            }
+        }
+
+        for chunk_index in (1..chunks.len()).rev() {
+            if overlap == 0 || chunks[chunk_index - 1].heading != chunks[chunk_index].heading {
+                continue;
+            }
+            let mut prefix: Vec<(usize, usize)> = Vec::new();
+            let mut used = 0_usize;
+            for &(start, end) in units[chunk_index - 1].iter().rev() {
+                let size = utf16_len_range(&characters, start, end);
+                if !prefix.is_empty() && used + size > overlap {
+                    break;
+                }
+                prefix.push((start, end));
+                used += size;
+                if used >= overlap {
+                    break;
+                }
+            }
+            prefix.reverse();
+            prefix.extend(chunks[chunk_index].spans.iter().copied());
+            chunks[chunk_index].spans = prefix;
+        }
+
+        for chunk in &mut chunks {
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for &(start, end) in &chunk.spans {
+                match merged.last_mut() {
+                    Some(last) if start <= last.1 => {
+                        last.1 = last.1.max(end);
+                    }
+                    _ => merged.push((start, end)),
+                }
+            }
+            chunk.content = source_content_from(&characters, &merged);
+            chunk.spans = merged;
+        }
+        chunks
+    }
+
+    /// Compares `chunk_document` with the oracle field by field; returns the
+    /// chunk count so a caller can prove the corpus is not vacuous.
+    fn assert_matches_two_pass(source: &str, target: usize, path: Option<&str>) -> usize {
+        let expected = chunk_document_two_pass(source, target, path);
+        let actual = chunk_document(source, target, path);
+        let head: String = source.chars().take(120).collect();
+        let label = format!("path {path:?}, target {target}, source {head:?}");
+        assert_eq!(actual.len(), expected.len(), "chunk count: {label}");
+        for (index, (expected, actual)) in expected.iter().zip(&actual).enumerate() {
+            assert_eq!(
+                actual.heading, expected.heading,
+                "chunk {index} heading: {label}"
+            );
+            assert_eq!(actual.spans, expected.spans, "chunk {index} spans: {label}");
+            assert_eq!(
+                actual.content, expected.content,
+                "chunk {index} content: {label}"
+            );
+        }
+        actual.len()
+    }
+
+    /// A deterministic xorshift, so the generated corpus is reproducible
+    /// without a dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next_u64() % bound as u64) as usize
+        }
+    }
+
+    /// Markdown-shaped text: headings, fences, blank lines, CRLF, CJK, emoji
+    /// and both terminal-punctuation styles.
+    fn generated_document(rng: &mut Rng) -> String {
+        const TOKENS: &[&str] = &[
+            "word",
+            "text",
+            "。",
+            ".",
+            "!",
+            "？",
+            "?",
+            " ",
+            "  ",
+            "\t",
+            "\"",
+            ")",
+            "]",
+            "}",
+            "'",
+            "—",
+            "中文",
+            "检索索引",
+            "这是没有空格的句子",
+            "😀",
+            "𠀀",
+            "3.14",
+            "a.b",
+            "end.",
+        ];
+        let mut document = String::new();
+        for _ in 0..rng.below(80) {
+            match rng.below(14) {
+                0 => document.push_str("# "),
+                1 => document.push_str("## "),
+                2 => document.push_str("```"),
+                3 => document.push_str("~~~"),
+                4 => document.push_str("---"),
+                _ => {}
+            }
+            for _ in 0..rng.below(30) {
+                document.push_str(TOKENS[rng.below(TOKENS.len())]);
+                if rng.below(4) != 0 {
+                    document.push(' ');
+                }
+            }
+            document.push_str(if rng.below(8) == 0 { "\r\n" } else { "\n" });
+        }
+        document
+    }
+
+    #[test]
+    fn grouping_matches_the_two_pass_oracle_on_generated_text() {
+        for seed in [1_u64, 7, 42, 0x5eed_1234, 0xdead_beef] {
+            let mut rng = Rng(seed | 1);
+            for _ in 0..40 {
+                let source = generated_document(&mut rng);
+                for (target, path) in [
+                    (512, None),
+                    (2200, None),
+                    (512, Some("notes.txt")),
+                    (300, Some("module.py")),
+                    (161, Some("guide.markdown")),
+                    (2, None),
+                ] {
+                    assert_matches_two_pass(&source, target, path);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouping_matches_the_two_pass_oracle_on_adversarial_text() {
+        let cases: [(&str, String); 19] = [
+            ("empty", String::new()),
+            ("blank lines", "\n\n\n\t\n".to_owned()),
+            ("spaces only", "   \t  ".to_owned()),
+            ("empty blocks", "# A\n\n\n\nbody\n\n\n".to_owned()),
+            (
+                "fenced code",
+                "intro.\n```rust\nfn main() { let x = 1.0; }\nlet y = 2.0;\n```\ntail.\n"
+                    .to_owned(),
+            ),
+            ("unterminated fence", "intro.\n```\nstill code\n".to_owned()),
+            (
+                "front matter",
+                "---\ntitle: x\n---\n# A\nbody.\n".to_owned(),
+            ),
+            ("cjk no spaces", "这是没有空格的句子。".repeat(200)),
+            (
+                "cjk without terminal punctuation",
+                "这是没有结尾标点的句子".repeat(200),
+            ),
+            (
+                "no terminal punctuation",
+                "no terminal punctuation here ".repeat(200),
+            ),
+            ("over long sentence", format!("# H\n{}", "x".repeat(20_000))),
+            (
+                "closers",
+                "He said \"stop.\" Then (go.) [x.] {y.} 'z.'\n".repeat(40),
+            ),
+            ("periods inside words", "a.b.c 3.14 etc.al ".repeat(100)),
+            (
+                "crlf",
+                "line one.\r\nline two.\r\n\r\n# H\r\nbody.\r\n".repeat(30),
+            ),
+            ("lone cr", "a.\rb.\rc.".to_owned()),
+            ("surrogate pairs", "😀𠀀 text. ".repeat(500)),
+            ("heading only", "# only heading".to_owned()),
+            ("trailing newlines", format!("body.{}", "\n".repeat(50))),
+            ("dots at end", "one. two. three.".repeat(100)),
+        ];
+        let mut multi = 0_usize;
+        for (_name, source) in &cases {
+            for target in [2, 160, 161, 512, 2200, 10_000] {
+                for path in [
+                    None,
+                    Some("document.txt"),
+                    Some("module.py"),
+                    Some("Makefile"),
+                    Some("note.markdown"),
+                ] {
+                    if assert_matches_two_pass(source, target, path) > 1 {
+                        multi += 1;
+                    }
+                }
+            }
+        }
+        assert!(multi > 0, "no adversarial case produced several chunks");
+    }
+
+    #[test]
+    fn grouping_matches_the_two_pass_oracle_on_existing_fixtures() {
+        let cases: [(&str, &str); 4] = [
+            ("heading", "# heading\nbody"),
+            (
+                "anchor",
+                "Anchor birthplace depicts Alice Paul. Alice Paul. Bob Smith.",
+            ),
+            (
+                "guide",
+                "# 发布指南\n## 生产环境\n完整条件。超长句子。只有满足上述条件才能发布。",
+            ),
+            ("short sentences", "# A\nfirst.\n\nsecond."),
+        ];
+        let mut multi = 0_usize;
+        for (_, source) in cases {
+            for target in [64, 160, 512, 2200] {
+                for path in [None, Some("document.txt"), Some("module.py")] {
+                    if assert_matches_two_pass(source, target, path) > 1 {
+                        multi += 1;
+                    }
+                }
+            }
+        }
+
+        // The bench corpus is the repository's prose fixture set; it is absent
+        // when the crate is built outside the repository checkout.
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sag2-bench/fixtures/corpus");
+        let Ok(entries) = fs::read_dir(&corpus) else {
+            return;
+        };
+        let mut files: Vec<_> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "txt"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "corpus has no .txt fixtures");
+        let mut joined = String::new();
+        for path in &files {
+            let source = fs::read_to_string(path).expect("corpus fixture is UTF-8");
+            for target in [64, 160, 512, 2200] {
+                for chunk_path in [
+                    None,
+                    Some("document.txt"),
+                    Some("module.py"),
+                    Some("Makefile"),
+                ] {
+                    if assert_matches_two_pass(&source, target, chunk_path) > 1 {
+                        multi += 1;
+                    }
+                }
+            }
+            joined.push_str(&source);
+            joined.push_str("\n\n");
+        }
+        // The whole corpus as one document: many blocks, many groups and a
+        // populated overlap pass.
+        for target in [160, 512, 2200, 10_000] {
+            for chunk_path in [None, Some("document.txt"), Some("module.py")] {
+                if assert_matches_two_pass(&joined, target, chunk_path) > 1 {
+                    multi += 1;
+                }
+            }
+        }
+        assert!(multi > 0, "fixtures produced only single-chunk documents");
+    }
+
+    /// Old vs new grouping over a chunk-heavy corpus: 2,000 short blocks, one
+    /// group each, so the two-pass rescan pays a fresh boundary scan per group.
+    ///
+    /// Not an assertion.  `cargo test -p sag2-core --release -- --ignored \
+    /// --nocapture chunk_grouping_timing`
+    #[test]
+    #[ignore = "measurement, not a check"]
+    fn chunk_grouping_timing() {
+        let block = format!("# H\n{}", "One short sentence here. ".repeat(4));
+        let source = block.repeat(2_000);
+        let target = 512;
+        let path = Some("guide.md");
+        let rounds = 20_u32;
+
+        let _ = chunk_document(&source, target, path);
+        let _ = chunk_document_two_pass(&source, target, path);
+
+        let start = Instant::now();
+        let mut chunks = 0_usize;
+        for _ in 0..rounds {
+            chunks += chunk_document(&source, target, path).len();
+        }
+        let new = start.elapsed();
+        let start = Instant::now();
+        let mut oracle_chunks = 0_usize;
+        for _ in 0..rounds {
+            oracle_chunks += chunk_document_two_pass(&source, target, path).len();
+        }
+        let old = start.elapsed();
+
+        assert_eq!(chunks, oracle_chunks);
+        assert_eq!(chunks % rounds as usize, 0);
+        let per_round = |elapsed: std::time::Duration| elapsed.as_secs_f64() / rounds as f64;
+        println!(
+            "chunk_document: {:.3} ms/round; two-pass oracle: {:.3} ms/round; \
+             speedup {:.2}x; {} chunks/round; {} chars",
+            per_round(new) * 1e3,
+            per_round(old) * 1e3,
+            per_round(old) / per_round(new),
+            chunks / rounds as usize,
+            source.chars().count(),
+        );
     }
 }
