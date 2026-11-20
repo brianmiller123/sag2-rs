@@ -28,8 +28,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sag2_json::{compact_json, Value};
 
-use crate::retrieve::RankedRow;
-
 pub use build::{BuildError, Document};
 pub use expand::{
     ExpansionError, ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Seed, Selected,
@@ -322,27 +320,6 @@ impl CorpusIndex {
         ));
         self.pool
             .retrieve(expression, &excluded_ids, &excluded_json, limit, term)
-    }
-
-    /// [`retrieve`](Self::retrieve) without the row body: the per-term
-    /// `retrieve_expansion` ranking (`retrieve.rs` Q-1).
-    ///
-    /// Same SQL, `LIMIT`, order, exclusion and snapshot as [`retrieve`]; the
-    /// returned rows carry `id`, `document_id` and the score only, so the
-    /// interleave can discard most of them without decoding a chunk body.
-    pub(crate) fn retrieve_rows(
-        &self,
-        expression: &str,
-        excluded: &BTreeSet<i64>,
-        limit: usize,
-        term: Option<&str>,
-    ) -> Result<Vec<RankedRow>, QueryError> {
-        let excluded_ids: Vec<i64> = excluded.iter().copied().collect();
-        let excluded_json = compact_json(&Value::Array(
-            excluded_ids.iter().copied().map(Value::Int).collect(),
-        ));
-        self.pool
-            .retrieve_rows(expression, &excluded_ids, &excluded_json, limit, term)
     }
 }
 
