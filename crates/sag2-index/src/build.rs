@@ -150,14 +150,17 @@ pub fn build(
     // (truncated at commit, not deleted), so a process crash or power loss
     // leaves the pair mid-write — recoverable, not consistent on disk.  The
     // roll-back itself happens on the next **write-capable** open, and only
-    // `build` makes one: every other open this workspace performs (`inspect`,
-    // `CorpusIndex::open`, `verify`, the query pool) is
+    // this builder makes one: every other open this workspace performs
+    // (`inspect`, `CorpusIndex::open`'s read path, `verify`, the query pool) is
     // `SQLITE_OPEN_READ_ONLY`, and SQLite refuses hot-journal play-back on a
-    // read-only pager (`SQLITE_READONLY_ROLLBACK`).  A reader therefore reports
-    // that error and the artifact must be deleted or rebuilt by hand.  A
-    // MEMORY journal would drop those on-disk pre-images entirely and could
-    // leave the artifact corrupt instead.  `temp_store=MEMORY` only buys
-    // bulk-load speed and measured neutral in peak RSS (±0.04 MiB).
+    // read-only pager.  `inspect` therefore classifies the journal from its
+    // header without writing (a sibling `<index>-journal` that starts with the
+    // journal magic), the §3.4 decision table turns that into a rebuild under a
+    // rebuild policy or a dedicated refusal under `Strict`, and a rebuild
+    // reopens writable, which lets SQLite roll the journal back before the new
+    // transaction starts.  A MEMORY journal would drop those on-disk pre-images
+    // entirely and could leave the artifact corrupt instead.  `temp_store=MEMORY`
+    // only buys bulk-load speed and measured neutral in peak RSS (±0.04 MiB).
     // `journal_mode` is connection state, not a persistent file property
     // (unlike WAL), and no gate compares page layout or journal mode.  A clean
     // build therefore leaves a zero-byte `<index>-journal` beside the artifact;

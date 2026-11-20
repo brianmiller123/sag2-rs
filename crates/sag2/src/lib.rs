@@ -142,6 +142,11 @@ pub fn open_existing(path: impl AsRef<Path>, profile: Profile) -> Result<CorpusI
     if !existing.file_exists {
         return Err(OpenError::MissingDatabase(path.to_owned()));
     }
+    if let Some(journal) = &existing.hot_journal {
+        return Err(OpenError::HotJournal {
+            journal: journal.clone(),
+        });
+    }
     let signature = existing.signature.ok_or(OpenError::MissingSignature)?;
     open_readonly(path, &signature, profile, QueryOptions::default())
 }

@@ -36,6 +36,8 @@
 //! read-only open reports [`OpenError::AnalysisVersion`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -236,6 +238,9 @@ pub enum RebuildReason {
     /// The index records another multilingual pipeline revision, or none: its
     /// tokens came from a tokenizer this build no longer has.
     AnalysisVersionChanged,
+    /// A sibling rollback journal is hot: an interrupted transaction left the
+    /// file mid-write, and only a write-capable open can roll it back.
+    HotJournal,
 }
 
 /// The observable outcome of [`open`].
@@ -327,6 +332,15 @@ pub enum OpenError {
     UnknownAnalysisProfile {
         /// The stored value.
         value: String,
+    },
+    /// A sibling `<path>-journal` is a live SQLite rollback journal: the file
+    /// holds an interrupted transaction, and only a write-capable open can
+    /// roll it back.  Reading it is refused rather than attempted; a rebuild
+    /// policy replaces the artifact, and [`RebuildPolicy::Strict`] never
+    /// writes.
+    HotJournal {
+        /// The journal file that holds the interrupted transaction.
+        journal: PathBuf,
     },
     /// Building from the corpus failed.
     Build(BuildError),
@@ -421,6 +435,12 @@ impl std::fmt::Display for OpenError {
                 "index analysis profile {value:?} is not one this build knows; \
                  rebuild the index with sag2-zh-v1 or multilingual-v1-<lang>"
             ),
+            OpenError::HotJournal { journal } => write!(
+                formatter,
+                "the index has an interrupted transaction (hot journal {}); \
+                 rebuild it",
+                journal.display()
+            ),
             OpenError::BuildUnavailable => write!(
                 formatter,
                 "index building needs a corpus; use CorpusIndex::open with the corpus rows"
@@ -470,6 +490,15 @@ impl From<AnalysisError> for OpenError {
 pub struct ExistingIndex {
     /// Whether the path exists at all.
     pub file_exists: bool,
+    /// The sibling `<path>-journal` when it is a live SQLite rollback journal.
+    ///
+    /// Its presence means a transaction was interrupted: the database pages on
+    /// disk are mid-write, and only a write-capable open can roll them back.
+    /// [`inspect`] never writes, so it reports the journal by path instead of
+    /// recovering; the decision table turns that into a rebuild or a refusal.
+    /// A zero-length journal (the residue of a clean `TRUNCATE`-mode commit) is
+    /// not a live journal and stays `None`.
+    pub hot_journal: Option<PathBuf>,
     /// Any of `chunks`, `chunk_fts`, `source_files` exists.
     pub has_index_tables: bool,
     /// The `metadata` table exists and holds a row.
@@ -498,7 +527,11 @@ pub enum Decision {
 /// `profile` is the analysis profile the caller reads with.  An index built
 /// under another profile is rejected under every [`RebuildPolicy`] - before the
 /// signature is even considered - because a rebuild would silently replace the
-/// token stream the file was built for.  A multilingual profile additionally
+/// token stream the file was built for.  A hot journal
+/// ([`ExistingIndex::hot_journal`]) is decided before anything else: the file is
+/// mid-write, so no table or signature in it is trustworthy; a rebuild policy
+/// rebuilds it ([`RebuildReason::HotJournal`]) and `Strict` refuses with
+/// [`OpenError::HotJournal`].  A multilingual profile additionally
 /// requires the recorded [`ANALYSIS_VERSION_KEY`] to name this build's
 /// [`MULTILINGUAL_VERSION`]; a stale or unrecorded pipeline revision is a
 /// rebuild under [`RebuildPolicy::OnCorpusChange`] and
@@ -534,6 +567,21 @@ pub fn decide_with_dictionary(
 ) -> Decision {
     if !existing.file_exists {
         return Decision::Build;
+    }
+    // A hot journal is a half-applied write: no table or signature in the file
+    // can be trusted until a write-capable open rolls it back.  Decide before
+    // reading anything else, so the reason names the journal instead of a
+    // signature that is merely a consequence of it.  `Strict` never writes, so
+    // it reports the condition instead of rebuilding.
+    if let Some(journal) = &existing.hot_journal {
+        return match policy {
+            RebuildPolicy::Strict => Decision::Reject(OpenError::HotJournal {
+                journal: journal.clone(),
+            }),
+            RebuildPolicy::OnCorpusChange | RebuildPolicy::Always => {
+                Decision::Rebuild(RebuildReason::HotJournal)
+            }
+        };
     }
     if !existing.has_metadata_row {
         return if existing.has_index_tables {
@@ -732,10 +780,48 @@ fn check_versions(
     check_dictionary(Some(metadata), dictionary)
 }
 
+/// The SQLite rollback-journal magic (`pager.c`): the first eight bytes of a
+/// journal that holds a transaction SQLite has not committed or rolled back.
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+/// `<path>-journal`: the rollback journal SQLite derives from the database
+/// filename, in the same directory.
+fn journal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-journal");
+    PathBuf::from(name)
+}
+
+/// Whether `journal` begins with [`JOURNAL_MAGIC`].
+///
+/// A clean `TRUNCATE`-mode commit leaves a zero-byte journal behind; it has no
+/// header and is inert.  A journal that is missing or shorter than the magic is
+/// not classified either: the read-only open that follows reports its own
+/// error.
+fn is_hot_journal(journal: &Path) -> bool {
+    let Ok(mut file) = File::open(journal) else {
+        return false;
+    };
+    let mut magic = [0_u8; JOURNAL_MAGIC.len()];
+    file.read_exact(&mut magic).is_ok() && magic == JOURNAL_MAGIC
+}
+
 /// Read the open-relevant facts about `path` without writing anything.
 pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
     if !path.exists() {
         return Ok(ExistingIndex::default());
+    }
+    // A hot journal means SQLite left a transaction half-applied.  Reading it
+    // needs a write-capable open (which rolls the journal back); a read-only
+    // pager is refused with `SQLITE_READONLY`.  This function must not write,
+    // so it reports the journal and lets the decision table rebuild or refuse.
+    let journal = journal_path(path);
+    if is_hot_journal(&journal) {
+        return Ok(ExistingIndex {
+            file_exists: true,
+            hot_journal: Some(journal),
+            ..ExistingIndex::default()
+        });
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tables: BTreeSet<String> = db
@@ -774,6 +860,7 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
     };
     Ok(ExistingIndex {
         file_exists: true,
+        hot_journal: None,
         has_index_tables,
         has_metadata_row,
         signature,
@@ -945,6 +1032,11 @@ pub fn open_recorded(
     if !existing.file_exists {
         return Err(OpenError::MissingDatabase(path.to_owned()));
     }
+    if let Some(journal) = &existing.hot_journal {
+        return Err(OpenError::HotJournal {
+            journal: journal.clone(),
+        });
+    }
     let signature = existing
         .signature
         .clone()
@@ -993,6 +1085,13 @@ fn open_readonly_with(
     let existing = inspect(path)?;
     if !existing.file_exists {
         return Err(OpenError::MissingDatabase(path.to_owned()));
+    }
+    // A read-only open cannot roll the journal back; report the condition with
+    // the same dedicated error the decision table uses for `Strict`.
+    if let Some(journal) = &existing.hot_journal {
+        return Err(OpenError::HotJournal {
+            journal: journal.clone(),
+        });
     }
     let stored = existing.signature.ok_or(OpenError::MissingSignature)?;
     if stored != expected_signature {
@@ -1048,6 +1147,7 @@ fn has_materialised_chunks(db: &Connection) -> Result<bool, rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
     use super::{
         decide, decide_with_dictionary, Decision, ExistingIndex, Language, OpenError, Profile,
@@ -1091,6 +1191,7 @@ mod tests {
     fn existing(signature: Option<&str>, rust: Option<BTreeMap<String, String>>) -> ExistingIndex {
         ExistingIndex {
             file_exists: true,
+            hot_journal: None,
             has_index_tables: true,
             has_metadata_row: signature.is_some(),
             signature: signature.map(str::to_owned),
@@ -1188,6 +1289,7 @@ mod tests {
     fn foreign_database_is_rejected_unless_always() {
         let foreign = ExistingIndex {
             file_exists: true,
+            hot_journal: None,
             has_index_tables: true,
             has_metadata_row: false,
             signature: None,
@@ -1223,6 +1325,38 @@ mod tests {
             )),
             Some(RebuildReason::CompiledIn)
         );
+    }
+
+    #[test]
+    fn hot_journal_rebuilds_before_any_table_or_signature_check() {
+        // Every fact the table could otherwise use is stale or wrong; the hot
+        // journal alone must decide, because the file on disk is mid-write.
+        let hot = ExistingIndex {
+            file_exists: true,
+            hot_journal: Some(PathBuf::from("index.sqlite-journal")),
+            has_index_tables: true,
+            has_metadata_row: true,
+            signature: Some(OTHER.to_owned()),
+            rust_metadata: Some(rust_metadata(&[("format_version", "2")])),
+        };
+        for policy in [RebuildPolicy::OnCorpusChange, RebuildPolicy::Always] {
+            assert_eq!(
+                is_rebuild(decide(policy, &hot, EXPECTED, &RUNTIME, Profile::Sag2ZhV1)),
+                Some(RebuildReason::HotJournal)
+            );
+        }
+        match rejection(decide(
+            RebuildPolicy::Strict,
+            &hot,
+            EXPECTED,
+            &RUNTIME,
+            Profile::Sag2ZhV1,
+        )) {
+            OpenError::HotJournal { journal } => {
+                assert_eq!(journal, PathBuf::from("index.sqlite-journal"))
+            }
+            other => panic!("unexpected {other}"),
+        }
     }
 
     #[test]

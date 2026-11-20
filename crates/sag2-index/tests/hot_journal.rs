@@ -1,0 +1,310 @@
+//! A hot rollback journal is a rebuild, not a read error.
+//!
+//! The hot state is a **real** interrupted transaction: an index is built,
+//! opened read-write, and left mid-`BEGIN IMMEDIATE` while `<db>` and
+//! `<db>-journal` are copied to a new directory.  No hand-written magic header
+//! is involved, so the fixture is the state a crash leaves — only the crash is
+//! replaced by a copy.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use rusqlite::Connection;
+use sag2_index::{
+    decide, inspect, CorpusIndex, Decision, Document, IndexOptions, OpenAction, OpenError, Profile,
+    RebuildPolicy, RebuildReason, RUNTIME_VERSIONS,
+};
+
+/// SQLite's rollback-journal magic (`pager.c`).
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+const FINGERPRINT: &str = "hot-journal-fixture";
+
+fn options(rebuild: RebuildPolicy) -> IndexOptions {
+    IndexOptions {
+        rebuild,
+        ..IndexOptions::default()
+    }
+}
+
+fn journal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-journal");
+    PathBuf::from(name)
+}
+
+/// The fixture corpus.  Owns its rows so [`documents`](Corpus::documents) can
+/// lend them as [`Document`]s without leaking.
+struct Corpus {
+    rows: Vec<(String, String)>,
+}
+
+impl Corpus {
+    fn new() -> Self {
+        Corpus {
+            rows: (0..30)
+                .map(|index| {
+                    (
+                        format!("document {index}"),
+                        format!(
+                            "alpha beta gamma delta epsilon {}",
+                            "the river runs past the mill ".repeat(30)
+                        ),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn documents(&self) -> Vec<Document<'_>> {
+        self.rows
+            .iter()
+            .map(|(title, text)| Document {
+                title,
+                text,
+                path: None,
+                idx: None,
+            })
+            .collect()
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+}
+
+fn build(path: &Path, rebuild: RebuildPolicy) {
+    let corpus = Corpus::new();
+    let documents = corpus.documents();
+    let (index, _) = CorpusIndex::open(path, &documents, FINGERPRINT, options(rebuild))
+        .expect("build the index");
+    drop(index);
+}
+
+/// Leave `source` mid-`BEGIN IMMEDIATE` and copy the hot pair to `destination`.
+///
+/// `PRAGMA cache_size=2` forces dirtied pages to spill, so the journal holds
+/// SQLite's own header and pre-images instead of staying empty.
+fn interrupt(source: &Path, destination: &Path) {
+    let db = Connection::open(source).expect("open read-write");
+    db.execute_batch("PRAGMA journal_mode=TRUNCATE; PRAGMA cache_size=2;")
+        .expect("build pragmas");
+    db.execute_batch(
+        "BEGIN IMMEDIATE;
+         UPDATE chunks SET content = content || ' interrupted';
+         UPDATE chunk_fts SET body = body;",
+    )
+    .expect("interrupted write");
+
+    let journal = journal_path(source);
+    let bytes = fs::read(&journal).expect("journal while the transaction is open");
+    assert!(
+        bytes.len() > JOURNAL_MAGIC.len(),
+        "the journal must hold SQLite's header and pre-images, got {} bytes",
+        bytes.len()
+    );
+    assert_eq!(&bytes[..JOURNAL_MAGIC.len()], &JOURNAL_MAGIC);
+
+    fs::copy(source, destination).expect("copy the database");
+    fs::copy(&journal, journal_path(destination)).expect("copy the journal");
+    // Dropping the connection rolls the *source* back; the copies keep the
+    // mid-transaction state SQLite would have found after a crash.
+    drop(db);
+}
+
+#[test]
+fn a_hot_journal_is_classified_without_writing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let clean = temp.path().join("clean.sqlite");
+    build(&clean, RebuildPolicy::Always);
+    let hot = temp.path().join("hot.sqlite");
+    interrupt(&clean, &hot);
+
+    let journal = journal_path(&hot);
+    let before = fs::read(&journal).expect("journal");
+    let existing = inspect(&hot).expect("inspect");
+
+    assert!(existing.file_exists);
+    assert_eq!(existing.hot_journal.as_deref(), Some(journal.as_path()));
+    // The classification short-circuits the read-only inspection: nothing in a
+    // mid-write file is trustworthy, and `inspect` must not write.
+    assert!(existing.signature.is_none());
+    assert_eq!(
+        fs::read(&journal).expect("journal after inspect"),
+        before,
+        "inspect must not touch the hot journal"
+    );
+
+    for policy in [RebuildPolicy::OnCorpusChange, RebuildPolicy::Always] {
+        match decide(
+            policy,
+            &existing,
+            "another-corpus",
+            &RUNTIME_VERSIONS,
+            Profile::Sag2ZhV1,
+        ) {
+            Decision::Rebuild(RebuildReason::HotJournal) => {}
+            other => {
+                panic!("{policy:?} must rebuild rather than read a mid-write file, got {other:?}")
+            }
+        }
+    }
+
+    match decide(
+        RebuildPolicy::Strict,
+        &existing,
+        "another-corpus",
+        &RUNTIME_VERSIONS,
+        Profile::Sag2ZhV1,
+    ) {
+        Decision::Reject(error) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("interrupted transaction") && message.contains("rebuild it"),
+                "unexpected message: {message}"
+            );
+            match error {
+                OpenError::HotJournal { journal: found } => assert_eq!(found, journal),
+                other => panic!("Strict must refuse with HotJournal, got {other:?}"),
+            }
+        }
+        other => panic!("Strict must refuse a hot journal, got {other:?}"),
+    }
+}
+
+#[test]
+fn rebuilding_a_hot_index_matches_a_clean_build() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let clean = temp.path().join("clean.sqlite");
+    build(&clean, RebuildPolicy::Always);
+    let clean_bytes = fs::read(&clean).expect("clean bytes");
+    let hot = temp.path().join("hot.sqlite");
+    interrupt(&clean, &hot);
+    assert_eq!(
+        fs::read(&clean).expect("recovered bytes"),
+        clean_bytes,
+        "rolling the interrupted transaction back restores the artifact"
+    );
+
+    let corpus = Corpus::new();
+    let documents = corpus.documents();
+    let (index, outcome) = CorpusIndex::open(
+        &hot,
+        &documents,
+        FINGERPRINT,
+        options(RebuildPolicy::OnCorpusChange),
+    )
+    .expect("a hot journal is rebuilt, not refused");
+    assert_eq!(outcome.action, OpenAction::Rebuilt);
+    assert_eq!(outcome.rebuilt, Some(RebuildReason::HotJournal));
+    assert_eq!(index.statistics().total, corpus.len() as i64);
+    drop(index);
+
+    let journal = journal_path(&hot);
+    let leftover = fs::metadata(&journal).map(|meta| meta.len()).unwrap_or(0);
+    assert_eq!(leftover, 0, "the rebuild must clear the stale journal");
+
+    let db = Connection::open(&hot).expect("open the rebuilt index");
+    let check: String = db
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity_check");
+    assert_eq!(check, "ok");
+    let chunks: i64 = db
+        .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+        .expect("chunk count");
+    assert_eq!(chunks, corpus.len() as i64);
+    drop(db);
+
+    // The clean rebuild starts from the same artifact bytes (the rollback
+    // restored them above) and only differs in *why* it rebuilt.  A fresh
+    // build into a new file is not the comparator: rebuilding over an existing
+    // file advances the SQLite header counters differently.
+    let baseline = temp.path().join("clean-rebuild.sqlite");
+    fs::copy(&clean, &baseline).expect("copy the recovered artifact");
+    let (baseline_index, baseline_outcome) = CorpusIndex::open(
+        &baseline,
+        &documents,
+        FINGERPRINT,
+        options(RebuildPolicy::Always),
+    )
+    .expect("clean rebuild");
+    assert_eq!(baseline_outcome.action, OpenAction::Rebuilt);
+    drop(baseline_index);
+    assert_eq!(
+        fs::read(&hot).expect("rebuilt bytes"),
+        fs::read(&baseline).expect("clean bytes"),
+        "a rebuild after a hot journal must be byte-identical to a clean rebuild"
+    );
+}
+
+#[test]
+fn a_zero_length_journal_stays_inert() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let clean = temp.path().join("clean.sqlite");
+    build(&clean, RebuildPolicy::Always);
+
+    // The residue of a clean `TRUNCATE`-mode commit: no header, not hot.
+    let journal = journal_path(&clean);
+    assert_eq!(
+        fs::metadata(&journal)
+            .expect("a clean build leaves the journal file behind")
+            .len(),
+        0
+    );
+
+    let existing = inspect(&clean).expect("inspect");
+    assert_eq!(existing.hot_journal, None);
+    let signature = existing.signature.clone().expect("signature");
+    assert!(
+        matches!(
+            decide(
+                RebuildPolicy::OnCorpusChange,
+                &existing,
+                &signature,
+                &RUNTIME_VERSIONS,
+                Profile::Sag2ZhV1
+            ),
+            Decision::Reuse
+        ),
+        "a zero-length journal must not trigger a rebuild"
+    );
+
+    let corpus = Corpus::new();
+    let documents = corpus.documents();
+    let (_, outcome) = CorpusIndex::open(
+        &clean,
+        &documents,
+        FINGERPRINT,
+        options(RebuildPolicy::OnCorpusChange),
+    )
+    .expect("an idle journal is not an error");
+    assert_eq!(outcome.action, OpenAction::Reused);
+    assert_eq!(outcome.rebuilt, None);
+}
+
+/// A guard for the fixture itself: journal recovery happens on a write-capable
+/// open, which is what a rebuild uses.
+#[test]
+fn a_read_only_open_of_the_hot_pair_reports_the_dedicated_error() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let clean = temp.path().join("clean.sqlite");
+    build(&clean, RebuildPolicy::Always);
+    let hot = temp.path().join("hot.sqlite");
+    interrupt(&clean, &hot);
+
+    let existing = inspect(&hot).expect("inspect");
+    let signature = existing.signature.clone().unwrap_or_default();
+    match sag2_index::open_readonly(&hot, &signature, Profile::Sag2ZhV1, Default::default()) {
+        Err(OpenError::HotJournal { journal }) => assert_eq!(journal, journal_path(&hot)),
+        other => panic!("read-only open of a hot pair must be refused, got {other:?}"),
+    }
+
+    // Nothing wrote: the journal still starts with SQLite's magic.
+    let mut header = [0_u8; 8];
+    fs::File::open(journal_path(&hot))
+        .expect("journal")
+        .read_exact(&mut header)
+        .expect("header");
+    assert_eq!(header, JOURNAL_MAGIC);
+}
