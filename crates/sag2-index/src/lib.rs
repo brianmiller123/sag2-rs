@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sag2_json::{compact_json, Value};
+use crate::retrieve::RankRequest;
 
 pub use build::{BuildError, Document};
 pub use expand::{
@@ -314,12 +314,8 @@ impl CorpusIndex {
         limit: usize,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
-        let excluded_ids: Vec<i64> = excluded.iter().copied().collect();
-        let excluded_json = compact_json(&Value::Array(
-            excluded_ids.iter().copied().map(Value::Int).collect(),
-        ));
-        self.pool
-            .retrieve(expression, &excluded_ids, &excluded_json, limit, term)
+        let request = RankRequest::new(expression, excluded, limit);
+        self.pool.retrieve(&request, term)
     }
 }
 

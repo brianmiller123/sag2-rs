@@ -26,7 +26,7 @@ use sag2_json::{compact_json, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::retrieve::{QueryError, RankedRow};
+use crate::retrieve::{QueryError, RankRequest, RankedRow};
 use crate::CorpusIndex;
 
 /// `sag2.py:590,612` `" ".join(tokenize(...))`, with the index's own pipeline.
@@ -751,29 +751,23 @@ impl CorpusIndex {
                 .collect::<Vec<_>>()
                 .join(" OR ")
         );
+        // One request per hop: the expression, the excluded ids and the limit
+        // are identical for every term, so they are built once and every
+        // per-term cache key is a set of `Arc` bumps.
+        let request = RankRequest::new(&ranking, excluded, limit);
         // One stats lookup per hop: without it the per-term dispatch would let
         // every worker miss the shared map together on a cold hop and run the
         // same `SAG_STATS_SQL` up to `min(terms, workers)` times.
-        self.pool.prime_stats(&ranking)?;
+        self.pool.prime_stats(&request)?;
         // `sag2.py:699-710`: one list per term, in term order.  Each list is
         // ranking-only (`id`, `document_id`, `score`); the rows the interleave
         // keeps are materialised once, below.  The dispatch hands each whole
         // per-term call to one reader slot (terms by stride) and writes the
         // results back at their positions, so `lists` is the serial `Vec`.
-        let excluded_ids: Vec<i64> = excluded.iter().copied().collect();
-        let excluded_json = compact_json(&Value::Array(
-            excluded_ids.iter().copied().map(Value::Int).collect(),
-        ));
         let lists: Vec<Vec<RankedRow>> =
             map_terms(self.pool.workers(), resolved.len(), |position, slot| {
-                self.pool.retrieve_rows_on(
-                    slot,
-                    &ranking,
-                    &excluded_ids,
-                    &excluded_json,
-                    limit,
-                    Some(&resolved[position].term),
-                )
+                self.pool
+                    .retrieve_rows_on(slot, &request, Some(&resolved[position].term))
             })?;
         let mut queries: Vec<ExpansionQuery> = resolved
             .iter()

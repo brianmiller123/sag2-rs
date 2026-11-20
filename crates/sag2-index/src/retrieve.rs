@@ -4,7 +4,8 @@
 //! copied from the reference implementation; design §13.4 makes the SQL text
 //! itself part of the contract (`MATERIALIZED` and `+rowid` are load-bearing).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use rusqlite::{params, Connection};
 use sag2_json::{compact_json, Value};
@@ -58,6 +59,63 @@ pub struct Hit {
     pub source_id: String,
     /// The `sag_bm25` score (negative; lower is better).
     pub score: f64,
+}
+
+/// Everything one retrieval pass sends to the ranking query, built once.
+///
+/// `retrieve_expansion` ranks one expression per hop with up to twenty terms,
+/// and every term shares the expression, the excluded set and the limit.  The
+/// request builds the variable-length parts once; [`key`](Self::key) then
+/// produces the cache key with reference-count bumps only.
+pub(crate) struct RankRequest {
+    /// The hop's `ranking` expression, quoted terms joined by `OR`.
+    pub(crate) expression: Arc<str>,
+    /// The hop's ascending, de-duplicated excluded ids.
+    pub(crate) excluded: Arc<[i64]>,
+    /// `compact_json` of `excluded`, the single `json_each(?)` parameter.
+    pub(crate) excluded_json: String,
+    /// The ranking `LIMIT`.
+    pub(crate) limit: usize,
+}
+
+impl RankRequest {
+    pub(crate) fn new(expression: &str, excluded: &BTreeSet<i64>, limit: usize) -> Self {
+        let excluded: Arc<[i64]> = excluded.iter().copied().collect::<Vec<i64>>().into();
+        let excluded_json = compact_json(&Value::Array(
+            excluded.iter().copied().map(Value::Int).collect(),
+        ));
+        RankRequest {
+            expression: Arc::from(expression),
+            excluded,
+            excluded_json,
+            limit,
+        }
+    }
+
+    /// The functional key of one ranking: everything `rank` reads from its
+    /// arguments.  Reader identity is not part of it, because it cannot change
+    /// the rows or their order.
+    pub(crate) fn key(&self, term: Option<&str>) -> RankKey {
+        RankKey {
+            expression: Arc::clone(&self.expression),
+            excluded: Arc::clone(&self.excluded),
+            limit: self.limit,
+            term: term.map(Arc::from),
+        }
+    }
+}
+
+/// `(expression, sorted excluded ids, limit, term)` (`sag2.py:499`).
+///
+/// The variable-length parts are `Arc`-shared, so a clone is reference-count
+/// bumps, never a string or vector copy.  `Arc<str>`/`Arc<[i64]>` compare and
+/// hash by content, so `term: None` and `term: Some("")` stay distinct.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RankKey {
+    expression: Arc<str>,
+    excluded: Arc<[i64]>,
+    limit: usize,
+    term: Option<Arc<str>>,
 }
 
 /// A failure of the read path.

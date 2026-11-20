@@ -27,7 +27,7 @@ use crate::open::OpenError;
 use crate::py312;
 use crate::retrieve::{
     decode_idfs, materialize, pruned_sql, quoted_phrases, rank_rows, run_query, top_idf_indices,
-    Hit, QueryError, RankedRow, BASE_SQL, SAG_STATS_SQL,
+    Hit, QueryError, RankKey, RankRequest, RankedRow, BASE_SQL, SAG_STATS_SQL,
 };
 
 /// `sag2.py:35` `QUERY_WORKERS`.
@@ -65,19 +65,32 @@ impl Default for QueryOptions {
     }
 }
 
-/// `(expression, sorted excluded ids, limit, term)` (`sag2.py:499`).
-type CacheKey = (String, Vec<i64>, usize, Option<String>);
-
-/// A bounded LRU over `(i64, f64)` ranking lists.
+/// A bounded LRU over `(i64, f64)` ranking lists with O(1) recency updates.
 ///
-/// `entries` owns the lists; `recency` records use order, oldest first.  The
-/// values are shared (`Arc`), so a hit clones the pointer and moves the key to
-/// the young end, and a miss computes a list, inserts it and evicts the oldest
-/// entry while over capacity.  Nothing copies the list itself.
+/// `entries` maps a key to its value and arena node; `slots` is the intrusive
+/// doubly-linked recency list (MRU at `head`, LRU at `tail`); `free` recycles
+/// evicted node indices.  A hit relinks four indices and clones the `Arc` — no
+/// key walk and no allocation.  `slots.len() <= capacity` holds because an
+/// insertion at capacity recycles the evicted tail's slot instead of growing
+/// the arena.  Eviction order is unobservable (it is never part of a result).
 struct QueryCache {
     capacity: usize,
-    entries: HashMap<CacheKey, Arc<Vec<(i64, f64)>>>,
-    recency: VecDeque<CacheKey>,
+    entries: HashMap<RankKey, Entry>,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    head: Option<u32>,
+    tail: Option<u32>,
+}
+
+struct Entry {
+    value: Arc<Vec<(i64, f64)>>,
+    node: u32,
+}
+
+struct Slot {
+    key: RankKey,
+    prev: Option<u32>,
+    next: Option<u32>,
 }
 
 impl QueryCache {
@@ -85,37 +98,123 @@ impl QueryCache {
         QueryCache {
             capacity,
             entries: HashMap::new(),
-            recency: VecDeque::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
         }
     }
 
-    /// The cached list, refreshed to the young end of the recency list.
-    fn get(&mut self, key: &CacheKey) -> Option<Arc<Vec<(i64, f64)>>> {
-        let value = self.entries.get(key).map(Arc::clone)?;
-        self.recency.retain(|candidate| candidate != key);
-        self.recency.push_back(key.clone());
+    /// The cached list, relinked to the young end of the recency list.
+    fn get(&mut self, key: &RankKey) -> Option<Arc<Vec<(i64, f64)>>> {
+        let entry = self.entries.get(key)?;
+        let value = Arc::clone(&entry.value);
+        let node = entry.node;
+        self.touch(node);
         Some(value)
     }
 
-    fn put(&mut self, key: CacheKey, value: Arc<Vec<(i64, f64)>>) {
+    fn put(&mut self, key: RankKey, value: Arc<Vec<(i64, f64)>>) {
         if self.capacity == 0 {
             return;
         }
-        if self.entries.insert(key.clone(), value).is_some() {
-            self.recency.retain(|candidate| candidate != &key);
+        if let Some(node) = self.entries.get(&key).map(|entry| entry.node) {
+            self.entries.get_mut(&key).expect("checked above").value = value;
+            self.touch(node);
+            return;
         }
-        self.recency.push_back(key);
-        while self.entries.len() > self.capacity {
-            let Some(oldest) = self.recency.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-        }
+        let node = self.allocate(key.clone());
+        self.entries.insert(key, Entry { value, node });
+        self.push_front(node);
     }
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.recency.clear();
+        self.slots.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    /// A free arena index for `key`, evicting the LRU tail when the arena is
+    /// full so the slot count never exceeds `capacity`.
+    fn allocate(&mut self, key: RankKey) -> u32 {
+        if let Some(node) = self.free.pop() {
+            self.slots[node as usize] = Slot {
+                key,
+                prev: None,
+                next: None,
+            };
+            return node;
+        }
+        if self.slots.len() < self.capacity {
+            let node = self.slots.len() as u32;
+            self.slots.push(Slot {
+                key,
+                prev: None,
+                next: None,
+            });
+            return node;
+        }
+        self.evict_one();
+        let node = self.free.pop().expect("evicting the tail frees its slot");
+        self.slots[node as usize] = Slot {
+            key,
+            prev: None,
+            next: None,
+        };
+        node
+    }
+
+    /// Drop the least recently used entry and recycle its slot.
+    fn evict_one(&mut self) {
+        let Some(tail) = self.tail else {
+            return;
+        };
+        self.unlink(tail);
+        let key = self.slots[tail as usize].key.clone();
+        self.entries.remove(&key);
+        self.free.push(tail);
+    }
+
+    /// Move `node` to the young end of the recency list.
+    fn touch(&mut self, node: u32) {
+        if self.head == Some(node) {
+            return;
+        }
+        self.unlink(node);
+        self.push_front(node);
+    }
+
+    fn unlink(&mut self, node: u32) {
+        let (prev, next) = {
+            let slot = &self.slots[node as usize];
+            (slot.prev, slot.next)
+        };
+        match prev {
+            Some(prev) => self.slots[prev as usize].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(next) => self.slots[next as usize].prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_front(&mut self, node: u32) {
+        let old_head = self.head;
+        {
+            let slot = &mut self.slots[node as usize];
+            slot.prev = None;
+            slot.next = old_head;
+        }
+        if let Some(old_head) = old_head {
+            self.slots[old_head as usize].prev = Some(node);
+        }
+        self.head = Some(node);
+        if self.tail.is_none() {
+            self.tail = Some(node);
+        }
     }
 }
 
@@ -175,13 +274,13 @@ impl SharedQuery {
         inner.cache.clear();
     }
 
-    fn ranking(&self, key: &CacheKey) -> Option<Arc<Vec<(i64, f64)>>> {
+    fn ranking(&self, key: &RankKey) -> Option<Arc<Vec<(i64, f64)>>> {
         self.lock().cache.get(key)
     }
 
     /// Store `value` unless a reader invalidated the pool since it was
     /// computed.  A dropped insert costs nothing: the caller has the value.
-    fn insert_ranking(&self, key: CacheKey, value: Arc<Vec<(i64, f64)>>, generation: u64) {
+    fn insert_ranking(&self, key: RankKey, value: Arc<Vec<(i64, f64)>>, generation: u64) {
         let mut inner = self.lock();
         if inner.generation == generation {
             inner.cache.put(key, value);
@@ -266,16 +365,13 @@ impl Reader {
     fn retrieve(
         &mut self,
         shared: &SharedQuery,
-        expression: &str,
-        excluded: &[i64],
-        excluded_json: &str,
-        limit: usize,
+        request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
-        let key = self.cache_key(expression, excluded, limit, term);
+        let key = request.key(term);
         self.in_snapshot(move |reader| {
             reader.refresh_epoch(shared)?;
-            let ranked = reader.ranked(shared, &key, expression, excluded_json, limit, term)?;
+            let ranked = reader.ranked(shared, &key, request, term)?;
             materialize(&reader.db, &ranked)
         })
     }
@@ -284,16 +380,13 @@ impl Reader {
     fn retrieve_rows(
         &mut self,
         shared: &SharedQuery,
-        expression: &str,
-        excluded: &[i64],
-        excluded_json: &str,
-        limit: usize,
+        request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<RankedRow>, QueryError> {
-        let key = self.cache_key(expression, excluded, limit, term);
+        let key = request.key(term);
         self.in_snapshot(move |reader| {
             reader.refresh_epoch(shared)?;
-            let ranked = reader.ranked(shared, &key, expression, excluded_json, limit, term)?;
+            let ranked = reader.ranked(shared, &key, request, term)?;
             rank_rows(&reader.db, &ranked)
         })
     }
@@ -306,18 +399,16 @@ impl Reader {
     fn ranked(
         &mut self,
         shared: &SharedQuery,
-        key: &CacheKey,
-        expression: &str,
-        excluded_json: &str,
-        limit: usize,
+        key: &RankKey,
+        request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Arc<Vec<(i64, f64)>>, QueryError> {
         if let Some(cached) = shared.ranking(key) {
             return Ok(cached);
         }
         let generation = shared.generation();
-        let stats = shared.stats(expression, &self.db)?;
-        let ranked = Arc::new(self.rank(expression, excluded_json, limit, term, &stats)?);
+        let stats = shared.stats(&request.expression, &self.db)?;
+        let ranked = Arc::new(self.rank(request, term, &stats)?);
         shared.insert_ranking(key.clone(), Arc::clone(&ranked), generation);
         Ok(ranked)
     }
@@ -345,21 +436,6 @@ impl Reader {
         result
     }
 
-    fn cache_key(
-        &self,
-        expression: &str,
-        excluded: &[i64],
-        limit: usize,
-        term: Option<&str>,
-    ) -> CacheKey {
-        (
-            expression.to_owned(),
-            excluded.to_vec(),
-            limit,
-            term.map(str::to_owned),
-        )
-    }
-
     /// `data_version` pins the read snapshot and detects writes by other
     /// connections (`sag2.py:470-476`).
     ///
@@ -378,12 +454,13 @@ impl Reader {
 
     fn rank(
         &mut self,
-        expression: &str,
-        excluded_json: &str,
-        limit: usize,
+        request: &RankRequest,
         term: Option<&str>,
         stats: &[u8],
     ) -> Result<Vec<(i64, f64)>, QueryError> {
+        let expression: &str = &request.expression;
+        let excluded_json = request.excluded_json.as_str();
+        let limit = request.limit;
         let query = match term {
             Some(term) => format!("({expression}) AND {}", quote_term(term)),
             None => expression.to_owned(),
@@ -550,23 +627,20 @@ impl QueryPool {
     /// the shared map together and run the same `SAG_STATS_SQL` each; priming
     /// makes the count one per `(expression, generation)`.  The reader slot is
     /// the round-robin one, the same a serial caller would take.
-    pub(crate) fn prime_stats(&self, expression: &str) -> Result<(), QueryError> {
+    pub(crate) fn prime_stats(&self, request: &RankRequest) -> Result<(), QueryError> {
         let readers = self.readers().map_err(QueryError::Pool)?;
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
         let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reader.refresh_epoch(&self.shared)?;
-        self.shared.stats(expression, &reader.db)?;
+        self.shared.stats(&request.expression, &reader.db)?;
         Ok(())
     }
 
     pub(crate) fn retrieve(
         &self,
-        expression: &str,
-        excluded: &[i64],
-        excluded_json: &str,
-        limit: usize,
+        request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
         let readers = self.readers().map_err(QueryError::Pool)?;
@@ -574,14 +648,7 @@ impl QueryPool {
         let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.retrieve(
-            &self.shared,
-            expression,
-            excluded,
-            excluded_json,
-            limit,
-            term,
-        )
+        reader.retrieve(&self.shared, request, term)
     }
 
     /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1),
@@ -593,10 +660,7 @@ impl QueryPool {
     pub(crate) fn retrieve_rows_on(
         &self,
         slot: usize,
-        expression: &str,
-        excluded: &[i64],
-        excluded_json: &str,
-        limit: usize,
+        request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<RankedRow>, QueryError> {
         let readers = self.readers().map_err(QueryError::Pool)?;
@@ -604,14 +668,7 @@ impl QueryPool {
         let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.retrieve_rows(
-            &self.shared,
-            expression,
-            excluded,
-            excluded_json,
-            limit,
-            term,
-        )
+        reader.retrieve_rows(&self.shared, request, term)
     }
 
     /// Materialise an explicit ranked list once the interleave has chosen it.
@@ -676,7 +733,7 @@ impl QueryPool {
 mod tests {
     use super::{QueryOptions, QueryPool, QUERY_WORKERS};
     use crate::open::OpenError;
-    use crate::retrieve::QueryError;
+    use crate::retrieve::{QueryError, RankRequest};
     use crate::{CorpusIndex, Document, IndexOptions, Profile, RebuildPolicy};
 
     /// Build a one-document index in `directory` and return it cold.
@@ -712,7 +769,8 @@ mod tests {
             other => panic!("a directory is not a database: {other:?}"),
         }
         assert!(!pool.is_warm(), "a failed warm leaves the pool cold");
-        match pool.retrieve("\"term\"", &[], "[]", 10, None) {
+        let request = RankRequest::new("\"term\"", &std::collections::BTreeSet::new(), 10);
+        match pool.retrieve(&request, None) {
             Err(QueryError::Pool(OpenError::Sqlite(_))) => {}
             other => panic!("unexpected result: {other:?}"),
         }
@@ -735,22 +793,15 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let index = cold_index(&directory);
         let pool = &index.pool;
-        let expression = "\"anchor\"";
-        pool.prime_stats(expression).expect("prime the stats map");
+        let request = RankRequest::new("\"anchor\"", &std::collections::BTreeSet::new(), 10);
+        pool.prime_stats(&request).expect("prime the stats map");
         // One hop's per-term retrievals share one `ranking` expression: the
         // stats blob is a function of that expression alone, so all twenty
         // calls must find (or insert) exactly one entry.
         for position in 0..20 {
             let term = format!("anchor{position}");
-            pool.retrieve_rows_on(
-                position % QUERY_WORKERS,
-                expression,
-                &[],
-                "[]",
-                10,
-                Some(&term),
-            )
-            .expect("a per-term retrieval");
+            pool.retrieve_rows_on(position % QUERY_WORKERS, &request, Some(&term))
+                .expect("a per-term retrieval");
         }
         assert_eq!(pool.stats_len(), 1, "one expression, one stats blob");
     }
