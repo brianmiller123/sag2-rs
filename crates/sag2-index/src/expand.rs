@@ -460,9 +460,9 @@ impl CorpusIndex {
         if unknown.len() > 1 {
             let terms: Vec<String> = unknown.into_iter().collect();
             // Independent counts; the merge below is a `BTreeMap`, so only the
-            // set is observable.  The probes stay serial: the measured Q-9
-            // sweep found no threshold where dispatching them pays for the
-            // spawn (see the X2 report).
+            // set is observable.  The probes stay serial: design §D2's
+            // amendment records the measured sweep where dispatching them cost
+            // more than the spawn.
             let mut counts: Vec<i64> = Vec::with_capacity(terms.len());
             for term in &terms {
                 counts.push(self.pool.frequency(term)?);
@@ -684,18 +684,16 @@ impl CorpusIndex {
         );
         // One request per hop: the expression, the excluded ids and the limit
         // are identical for every term, so they are built once and every
-        // per-term cache key is a set of `Arc` bumps.
+        // per-term cache key is a set of `Arc` bumps.  The first per-term
+        // retrieval computes the hop's stats blob inside its own snapshot and
+        // every later term finds it, so the count is one per
+        // `(expression, generation)` without a separate priming hop.
         let request = RankRequest::new(&ranking, excluded, limit);
-        // One stats lookup per hop: without it the first term of each cold hop
-        // would miss the shared map and every following term would find the
-        // blob anyway, so priming keeps the count at one per
-        // `(expression, generation)` instead of one per racing first call.
-        self.pool.prime_stats(&request)?;
         // `sag2.py:699-710`: one list per term, in term order.  Each list is
         // ranking-only (`id`, `document_id`, `score`); the rows the interleave
-        // keeps are materialised once, below.  The loop stays serial: the Q-9
-        // sweep measured no parallel threshold that does not regress a corpus
-        // (see the X2 report).
+        // keeps are materialised once, below.  The loop stays serial: design
+        // §D2's amendment records the measured sweep where no parallel
+        // threshold kept both corpora non-regressing.
         let mut lists: Vec<Vec<RankedRow>> = Vec::with_capacity(resolved.len());
         for term in &resolved {
             lists.push(self.pool.retrieve_rows(&request, Some(&term.term))?);

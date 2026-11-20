@@ -1,12 +1,15 @@
-//! Read-only connection pool with the reference LRU and epoch semantics
+//! Read-only connection pool with the reference epoch semantics
 //! (`sag2.py:466-549`, `sag2.py:551-565`).
 //!
 //! Python keeps one reader connection per worker thread, each with its own
 //! `OrderedDict` cache and its own `(PRAGMA data_version, total_changes)` epoch.
-//! The Rust pool keeps the same shape: `workers` independent read-only
-//! connections, each with its own LRU, dispatched round-robin.  Because the
-//! cache only memoises a pure function of the query, `workers = 1` and
-//! `workers = 8` must return identical hits (tested in `tests/gate_a.rs`).
+//! The Rust pool keeps the `workers` independent read-only connections and the
+//! per-connection epoch, but shares the state: one ranking cache and one
+//! statistics map per pool ([`SharedQuery`]), so a value any reader computed is
+//! valid for every reader.  Dispatch is round-robin and, with the state shared,
+//! which connection serves a call cannot change its hits — `workers = 1` and
+//! `workers = 8` must return identical results (tested in `tests/gate_a.rs`).
+//! A reader that observes a write invalidates the pool-wide state (design §D3).
 //!
 //! The connections are opened lazily.  [`QueryPool::new`] is infallible and does
 //! no I/O, so a builder entry point — which never queries — does not pay for a
@@ -289,9 +292,17 @@ impl SharedQuery {
 
     /// The `sag_stats` blob for `expression`, computed on `db` on a miss.
     ///
-    /// The shared lock is not held while the SQL runs: a lock held across the
-    /// query would serialise the parallel dispatch.
-    fn stats(&self, expression: &str, db: &Connection) -> Result<Arc<Vec<u8>>, QueryError> {
+    /// `generation` is the generation the caller read **before** this SQL ran,
+    /// so the blob is published under the state it was computed from (design
+    /// §D3's insert guard).  The shared lock is not held while the SQL runs: it
+    /// guards only the maps, so a miss on one reader does not block another
+    /// reader's query.
+    fn stats(
+        &self,
+        expression: &str,
+        db: &Connection,
+        generation: u64,
+    ) -> Result<Arc<Vec<u8>>, QueryError> {
         let cached = {
             let inner = self.lock();
             inner.stats.get(expression).map(Arc::clone)
@@ -303,7 +314,6 @@ impl SharedQuery {
             .query_row(SAG_STATS_SQL, [expression], |row| row.get(0))
             .optional()?;
         let blob = Arc::new(blob.flatten().unwrap_or_default());
-        let generation = self.generation();
         self.insert_stats(Arc::from(expression), Arc::clone(&blob), generation);
         Ok(blob)
     }
@@ -333,9 +343,10 @@ impl SharedQuery {
 
 struct Reader {
     db: Connection,
-    /// `Some` from [`open`](Reader::open) on, so the first query is not an
-    /// epoch transition.
-    epoch: Option<(i64, u64)>,
+    /// The `(PRAGMA data_version, total_changes)` this connection last
+    /// observed, recorded by [`open`](Reader::open) so the first query is not
+    /// an epoch transition.
+    epoch: (i64, u64),
 }
 
 impl Reader {
@@ -351,10 +362,7 @@ impl Reader {
             .prepare_cached(DATA_VERSION_SQL)?
             .query_row([], |row| row.get(0))?;
         let epoch = (data_version, db.total_changes());
-        Ok(Reader {
-            db,
-            epoch: Some(epoch),
-        })
+        Ok(Reader { db, epoch })
     }
 
     fn data_version(&self) -> Result<i64, rusqlite::Error> {
@@ -407,7 +415,7 @@ impl Reader {
             return Ok(cached);
         }
         let generation = shared.generation();
-        let stats = shared.stats(&request.expression, &self.db)?;
+        let stats = shared.stats(&request.expression, &self.db, generation)?;
         let ranked = Arc::new(self.rank(request, term, &stats)?);
         shared.insert_ranking(key.clone(), Arc::clone(&ranked), generation);
         Ok(ranked)
@@ -445,8 +453,8 @@ impl Reader {
     /// invalidation — [`open`](Self::open) recorded the epoch it started at.
     fn refresh_epoch(&mut self, shared: &SharedQuery) -> Result<(), QueryError> {
         let epoch = (self.data_version()?, self.db.total_changes());
-        if self.epoch != Some(epoch) {
-            self.epoch = Some(epoch);
+        if self.epoch != epoch {
+            self.epoch = epoch;
             shared.invalidate();
         }
         Ok(())
@@ -621,21 +629,16 @@ impl QueryPool {
         self.options.workers.max(1)
     }
 
-    /// Compute one hop's `ranking` statistics before the parallel dispatch.
+    /// The next reader in round-robin order, locked.
     ///
-    /// Without this, a cold hop lets up to `min(terms, workers)` workers miss
-    /// the shared map together and run the same `SAG_STATS_SQL` each; priming
-    /// makes the count one per `(expression, generation)`.  The reader slot is
-    /// the round-robin one, the same a serial caller would take.
-    pub(crate) fn prime_stats(&self, request: &RankRequest) -> Result<(), QueryError> {
+    /// One selection site for every query entry point: the state is shared, so
+    /// the slot is inconsequential for hits, and a pool error is mapped once.
+    fn next_reader(&self) -> Result<std::sync::MutexGuard<'_, Reader>, QueryError> {
         let readers = self.readers().map_err(QueryError::Pool)?;
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
-        let mut reader = readers[slot]
+        Ok(readers[slot]
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.refresh_epoch(&self.shared)?;
-        self.shared.stats(&request.expression, &reader.db)?;
-        Ok(())
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
     pub(crate) fn retrieve(
@@ -643,12 +646,7 @@ impl QueryPool {
         request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
-        let readers = self.readers().map_err(QueryError::Pool)?;
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
-        let mut reader = readers[slot]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.retrieve(&self.shared, request, term)
+        self.next_reader()?.retrieve(&self.shared, request, term)
     }
 
     /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1).
@@ -657,33 +655,19 @@ impl QueryPool {
         request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<RankedRow>, QueryError> {
-        let readers = self.readers().map_err(QueryError::Pool)?;
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
-        let mut reader = readers[slot]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.retrieve_rows(&self.shared, request, term)
+        self.next_reader()?
+            .retrieve_rows(&self.shared, request, term)
     }
 
     /// Materialise an explicit ranked list once the interleave has chosen it.
     pub(crate) fn materialize(&self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
-        let readers = self.readers().map_err(QueryError::Pool)?;
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
-        let mut reader = readers[slot]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.materialize(ranked)
+        self.next_reader()?.materialize(ranked)
     }
 
     /// The reference runs this on `self.db`, the writer connection; any reader
     /// returns the same count.
     pub(crate) fn frequency(&self, term: &str) -> Result<i64, QueryError> {
-        let readers = self.readers().map_err(QueryError::Pool)?;
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
-        let reader = readers[slot]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.frequency(term)
+        self.next_reader()?.frequency(term)
     }
 
     pub(crate) fn has_match(
@@ -691,12 +675,7 @@ impl QueryPool {
         expression: &str,
         excluded_json: &str,
     ) -> Result<bool, QueryError> {
-        let readers = self.readers().map_err(QueryError::Pool)?;
-        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
-        let reader = readers[slot]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.has_match(expression, excluded_json)
+        self.next_reader()?.has_match(expression, excluded_json)
     }
 
     /// Whether the readers have been opened (`#[cfg(test)]`).
@@ -714,13 +693,20 @@ impl QueryPool {
 
 #[cfg(test)]
 mod tests {
-    use super::{QueryOptions, QueryPool};
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use rusqlite::Connection;
+
+    use super::{QueryCache, QueryOptions, QueryPool};
     use crate::open::OpenError;
-    use crate::retrieve::{QueryError, RankRequest};
+    use crate::retrieve::{QueryError, RankKey, RankRequest};
     use crate::{CorpusIndex, Document, IndexOptions, Profile, RebuildPolicy};
 
-    /// Build a one-document index in `directory` and return it cold.
-    fn cold_index(directory: &tempfile::TempDir) -> CorpusIndex {
+    /// Build a one-document index in `directory`, returning its path and the
+    /// built (cold) index.
+    fn cold_index(directory: &tempfile::TempDir) -> (PathBuf, CorpusIndex) {
         let path = directory.path().join("index.sqlite");
         let corpus = [Document {
             title: "Anchor",
@@ -739,7 +725,12 @@ mod tests {
             },
         )
         .expect("build the fixture index");
-        index
+        (path, index)
+    }
+
+    /// A cache key for one expression, built the way `ranked` builds it.
+    fn key(expression: &str) -> RankKey {
+        RankRequest::new(expression, &BTreeSet::new(), 10).key(None)
     }
 
     #[test]
@@ -774,18 +765,151 @@ mod tests {
     #[test]
     fn stats_are_computed_once_per_expression() {
         let directory = tempfile::tempdir().expect("temp dir");
-        let index = cold_index(&directory);
+        let (_, index) = cold_index(&directory);
         let pool = &index.pool;
         let request = RankRequest::new("\"anchor\"", &std::collections::BTreeSet::new(), 10);
-        pool.prime_stats(&request).expect("prime the stats map");
         // One hop's per-term retrievals share one `ranking` expression: the
-        // stats blob is a function of that expression alone, so all twenty
-        // calls must find (or insert) exactly one entry.
+        // first call computes the stats blob inside its own snapshot and every
+        // later one finds it, so all twenty calls leave exactly one entry.
         for position in 0..20 {
             let term = format!("anchor{position}");
             pool.retrieve_rows(&request, Some(&term))
                 .expect("a per-term retrieval");
         }
         assert_eq!(pool.stats_len(), 1, "one expression, one stats blob");
+    }
+
+    #[test]
+    fn stats_computed_under_a_superseded_generation_are_not_published() {
+        // The W1 interleaving, driven without threads: A reads the generation
+        // and runs `SAG_STATS_SQL`; B observes a write and invalidates; A
+        // stores.  The blob is labeled with the generation A read, so the
+        // store is dropped.  Sampling the generation after the SQL — the old
+        // code — makes the guard compare it with itself and publishes the
+        // stale blob under the new generation.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (_, index) = cold_index(&directory);
+        let pool = &index.pool;
+        let readers = pool.readers().expect("warm the pool");
+        let mut reader = readers[0]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reader.refresh_epoch(&pool.shared).expect("first epoch");
+        let expression = "\"anchor\"";
+
+        let stale = pool.shared.generation();
+        pool.shared.invalidate();
+        pool.shared
+            .stats(expression, &reader.db, stale)
+            .expect("the stats SQL runs");
+        assert_eq!(
+            pool.shared.stats_len(),
+            0,
+            "a blob labeled with the pre-SQL generation is dropped"
+        );
+
+        // Control: the same call labeled with the current generation stores.
+        let current = pool.shared.generation();
+        pool.shared
+            .stats(expression, &reader.db, current)
+            .expect("the stats SQL runs");
+        assert_eq!(pool.shared.stats_len(), 1);
+    }
+
+    #[test]
+    fn an_observed_write_invalidates_and_forces_recomputation() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (path, index) = cold_index(&directory);
+        let pool = &index.pool;
+        let readers = pool.readers().expect("warm the pool");
+        let mut reader = readers[0]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let expression = "\"anchor\"";
+
+        reader.refresh_epoch(&pool.shared).expect("first epoch");
+        let generation = pool.shared.generation();
+        let first = pool
+            .shared
+            .stats(expression, &reader.db, generation)
+            .expect("first stats");
+        assert_eq!(
+            pool.shared.generation(),
+            0,
+            "the epoch recorded at open is not a transition"
+        );
+        assert_eq!(pool.shared.stats_len(), 1);
+
+        // A committed write through another connection moves `data_version`.
+        let writer = Connection::open(&path).expect("open the index read-write");
+        writer
+            .execute_batch("CREATE TABLE probe(x)")
+            .expect("commit a write");
+        drop(writer);
+
+        reader
+            .refresh_epoch(&pool.shared)
+            .expect("observe the write");
+        assert_eq!(
+            pool.shared.generation(),
+            1,
+            "one invalidation per observed write"
+        );
+        assert_eq!(pool.shared.stats_len(), 0, "invalidation clears the map");
+        let generation = pool.shared.generation();
+        let second = pool
+            .shared
+            .stats(expression, &reader.db, generation)
+            .expect("recompute the stats");
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "the cleared blob is recomputed, not served from the map"
+        );
+        assert_eq!(pool.shared.stats_len(), 1);
+
+        reader.refresh_epoch(&pool.shared).expect("second epoch");
+        assert_eq!(
+            pool.shared.generation(),
+            1,
+            "no further write, no further invalidation"
+        );
+    }
+
+    #[test]
+    fn cache_at_capacity_touches_evicts_and_recycles() {
+        let mut cache = QueryCache::new(2);
+        let value = |score: f64| Arc::new(vec![(1, score)]);
+        let first = key("\"a\"");
+        let second = key("\"b\"");
+        let third = key("\"c\"");
+
+        cache.put(first.clone(), value(1.0));
+        cache.put(second.clone(), value(2.0));
+        assert_eq!(cache.slots.len(), 2);
+
+        // Hit-touch: `first` becomes MRU, so `second` is the eviction victim.
+        assert!(cache.get(&first).is_some());
+        cache.put(third.clone(), value(3.0));
+        assert_eq!(cache.slots.len(), 2, "the arena never exceeds capacity");
+        assert!(cache.free.is_empty(), "the evicted slot is reused at once");
+        assert!(
+            cache.get(&second).is_none(),
+            "the untouched key was evicted"
+        );
+        assert!(cache.get(&first).is_some());
+        assert!(cache.get(&third).is_some());
+        assert_eq!(cache.entries.len(), 2);
+
+        // `clear` (reached through `invalidate`) resets the arena.
+        cache.clear();
+        assert!(cache.entries.is_empty() && cache.slots.is_empty() && cache.free.is_empty());
+        assert_eq!((cache.head, cache.tail), (None, None));
+        cache.put(first, value(1.0));
+        assert_eq!(cache.slots.len(), 1, "the arena restarts after clear");
+
+        // Capacity 0 stores nothing.
+        let mut store_nothing = QueryCache::new(0);
+        store_nothing.put(second, value(2.0));
+        assert!(store_nothing.entries.is_empty() && store_nothing.slots.is_empty());
     }
 }
