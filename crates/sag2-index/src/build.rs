@@ -166,14 +166,18 @@ pub fn build(
     // build therefore leaves a zero-byte `<index>-journal` beside the artifact;
     // it has no header and is not a hot journal, so it is inert.
     //
-    // No `cache_size` pragma, on purpose (measured 2026-11-19, A1): the
-    // `-65536` KiB page cache used to sit here and cost +9.69 MiB peak RSS
-    // while buying nothing — the artifact is ~20 MB, the build is insert-bound,
-    // and interleaved samples put dropping it 3.6 ms *faster* at the median.
-    // SQLite's default cache (~2 MiB) is enough at this scale.  Unmeasured
-    // edge: an artifact far larger than 64 MiB, where a bigger cache could
-    // still pay.  If a large-corpus measurement ever demands one, scale it to
-    // the artifact instead of pinning a flat 64 MiB.
+    // No `cache_size` pragma, on purpose.  Measured twice: 2026-11-19 at 2000
+    // documents (20 MB artifact — the `-65536` KiB page cache cost +9.69 MiB
+    // peak RSS and interleaved samples put dropping it 3.6 ms *faster*), and
+    // 2026-11-20 at 8000 documents (`docs=8000,words=400,seed=7`, a 69.6 MiB
+    // artifact — past the 64 MiB point where a bigger cache could still pay).
+    // At this size the cache fills completely instead of half-filling and
+    // still loses: 36 interleaved processes / 72 measured builds put `-65536`
+    // 57.7 ms ± 19.3 (1 SE) faster than SQLite's default while costing
+    // +64.5 MiB peak RSS (116.2 → 182.2 MiB), and `-16384` was inside the
+    // noise band (−28.1 ms ± 19.3) for +14.6 MiB.  Under half a percent of a
+    // one-off build is not worth tens of MiB of peak at either size measured,
+    // so SQLite's default cache (~2 MiB) stays.
     db.execute_batch("PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY;")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS metadata (signature TEXT NOT NULL)")?;
     let tx = db.transaction()?;
