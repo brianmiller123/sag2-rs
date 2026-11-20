@@ -751,6 +751,10 @@ impl CorpusIndex {
                 .collect::<Vec<_>>()
                 .join(" OR ")
         );
+        // One stats lookup per hop: without it the per-term dispatch would let
+        // every worker miss the shared map together on a cold hop and run the
+        // same `SAG_STATS_SQL` up to `min(terms, workers)` times.
+        self.pool.prime_stats(&ranking)?;
         // `sag2.py:699-710`: one list per term, in term order.  Each list is
         // ranking-only (`id`, `document_id`, `score`); the rows the interleave
         // keeps are materialised once, below.  The dispatch hands each whole

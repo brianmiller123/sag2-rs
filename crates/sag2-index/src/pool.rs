@@ -18,7 +18,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sag2_core::quote_term;
@@ -51,7 +51,8 @@ const DATA_VERSION_SQL: &str = "PRAGMA data_version";
 pub struct QueryOptions {
     /// Number of read-only connections; clamped to at least one.
     pub workers: usize,
-    /// `QUERY_CACHE_ENTRIES` per connection.
+    /// `QUERY_CACHE_ENTRIES`: entries in the pool's shared ranking LRU (and the
+    /// cap on its shared statistics map).
     pub cache_entries: usize,
 }
 
@@ -69,12 +70,13 @@ type CacheKey = (String, Vec<i64>, usize, Option<String>);
 
 /// A bounded LRU over `(i64, f64)` ranking lists.
 ///
-/// `entries` owns the lists; `recency` records use order, oldest first.  A hit
-/// moves its list out (a miss computes one), the caller consumes it, and
-/// [`put`](QueryCache::put) hands it back, so neither path clones the vector.
+/// `entries` owns the lists; `recency` records use order, oldest first.  The
+/// values are shared (`Arc`), so a hit clones the pointer and moves the key to
+/// the young end, and a miss computes a list, inserts it and evicts the oldest
+/// entry while over capacity.  Nothing copies the list itself.
 struct QueryCache {
     capacity: usize,
-    entries: HashMap<CacheKey, Vec<(i64, f64)>>,
+    entries: HashMap<CacheKey, Arc<Vec<(i64, f64)>>>,
     recency: VecDeque<CacheKey>,
 }
 
@@ -87,14 +89,15 @@ impl QueryCache {
         }
     }
 
-    /// Move the cached list out and forget its recency slot.
-    fn take(&mut self, key: &CacheKey) -> Option<Vec<(i64, f64)>> {
-        let value = self.entries.remove(key)?;
+    /// The cached list, refreshed to the young end of the recency list.
+    fn get(&mut self, key: &CacheKey) -> Option<Arc<Vec<(i64, f64)>>> {
+        let value = self.entries.get(key).map(Arc::clone)?;
         self.recency.retain(|candidate| candidate != key);
+        self.recency.push_back(key.clone());
         Some(value)
     }
 
-    fn put(&mut self, key: CacheKey, value: Vec<(i64, f64)>) {
+    fn put(&mut self, key: CacheKey, value: Arc<Vec<(i64, f64)>>) {
         if self.capacity == 0 {
             return;
         }
@@ -116,24 +119,142 @@ impl QueryCache {
     }
 }
 
+/// The state one open index shares across its readers.
+///
+/// One cache and one statistics map per pool, not per connection: reader
+/// identity is not part of the functional key (`(expression, excluded, limit,
+/// term)`), so a value any reader computed is valid for every reader.  The
+/// `generation` counter is the database-state half of the key — a reader bumps
+/// it when it observes a write — and an insert computed before a bump is
+/// dropped instead of published under the new generation.
+struct SharedQuery {
+    inner: Mutex<SharedInner>,
+}
+
+struct SharedInner {
+    /// Cap for both the ranking LRU and the statistics map.
+    capacity: usize,
+    /// Bumped whenever a reader observes a new `(data_version, total_changes)`.
+    generation: u64,
+    /// `ranking` expression -> `SAG_STATS_SQL` blob, evicted in insertion order
+    /// once it exceeds `capacity` (a miss recomputes; output never changes).
+    stats: HashMap<Arc<str>, Arc<Vec<u8>>>,
+    stats_order: VecDeque<Arc<str>>,
+    cache: QueryCache,
+}
+
+impl SharedQuery {
+    fn new(capacity: usize) -> Self {
+        SharedQuery {
+            inner: Mutex::new(SharedInner {
+                capacity,
+                generation: 0,
+                stats: HashMap::new(),
+                stats_order: VecDeque::new(),
+                cache: QueryCache::new(capacity),
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Forget every value computed from an older database state.
+    fn invalidate(&self) {
+        let mut inner = self.lock();
+        inner.generation += 1;
+        inner.stats.clear();
+        inner.stats_order.clear();
+        inner.cache.clear();
+    }
+
+    fn ranking(&self, key: &CacheKey) -> Option<Arc<Vec<(i64, f64)>>> {
+        self.lock().cache.get(key)
+    }
+
+    /// Store `value` unless a reader invalidated the pool since it was
+    /// computed.  A dropped insert costs nothing: the caller has the value.
+    fn insert_ranking(&self, key: CacheKey, value: Arc<Vec<(i64, f64)>>, generation: u64) {
+        let mut inner = self.lock();
+        if inner.generation == generation {
+            inner.cache.put(key, value);
+        }
+    }
+
+    /// The `sag_stats` blob for `expression`, computed on `db` on a miss.
+    ///
+    /// The shared lock is not held while the SQL runs: a lock held across the
+    /// query would serialise the parallel dispatch.
+    fn stats(&self, expression: &str, db: &Connection) -> Result<Arc<Vec<u8>>, QueryError> {
+        let cached = {
+            let inner = self.lock();
+            inner.stats.get(expression).map(Arc::clone)
+        };
+        if let Some(blob) = cached {
+            return Ok(blob);
+        }
+        let blob: Option<Option<Vec<u8>>> = db
+            .query_row(SAG_STATS_SQL, [expression], |row| row.get(0))
+            .optional()?;
+        let blob = Arc::new(blob.flatten().unwrap_or_default());
+        let generation = self.generation();
+        self.insert_stats(Arc::from(expression), Arc::clone(&blob), generation);
+        Ok(blob)
+    }
+
+    fn insert_stats(&self, expression: Arc<str>, blob: Arc<Vec<u8>>, generation: u64) {
+        let mut inner = self.lock();
+        if inner.generation != generation || inner.capacity == 0 {
+            return;
+        }
+        if inner.stats.insert(Arc::clone(&expression), blob).is_none() {
+            inner.stats_order.push_back(expression);
+        }
+        while inner.stats.len() > inner.capacity {
+            let Some(oldest) = inner.stats_order.pop_front() else {
+                break;
+            };
+            inner.stats.remove(&oldest);
+        }
+    }
+
+    /// The number of cached statistics blobs (`#[cfg(test)]`).
+    #[cfg(test)]
+    fn stats_len(&self) -> usize {
+        self.lock().stats.len()
+    }
+}
+
 struct Reader {
     db: Connection,
+    /// `Some` from [`open`](Reader::open) on, so the first query is not an
+    /// epoch transition.
     epoch: Option<(i64, u64)>,
-    cache: QueryCache,
-    rank_stats: HashMap<String, Vec<u8>>,
 }
 
 impl Reader {
-    fn open(path: &Path, cache_entries: usize) -> Result<Self, OpenError> {
+    fn open(path: &Path) -> Result<Self, OpenError> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // `_initialize_queries` (`sag2.py:424-425`) for every connection.
         db.execute_batch("PRAGMA mmap_size=2147483648")?;
         register_rank(&db)?;
+        // Record the epoch this connection starts at: the first query then
+        // compares against the state it opened on, so it is not mistaken for a
+        // write and does not discard entries another reader just filled.
+        let data_version: i64 = db
+            .prepare_cached(DATA_VERSION_SQL)?
+            .query_row([], |row| row.get(0))?;
+        let epoch = (data_version, db.total_changes());
         Ok(Reader {
             db,
-            epoch: None,
-            cache: QueryCache::new(cache_entries),
-            rank_stats: HashMap::new(),
+            epoch: Some(epoch),
         })
     }
 
@@ -144,6 +265,7 @@ impl Reader {
 
     fn retrieve(
         &mut self,
+        shared: &SharedQuery,
         expression: &str,
         excluded: &[i64],
         excluded_json: &str,
@@ -152,20 +274,16 @@ impl Reader {
     ) -> Result<Vec<Hit>, QueryError> {
         let key = self.cache_key(expression, excluded, limit, term);
         self.in_snapshot(move |reader| {
-            reader.refresh_epoch()?;
-            let ranked = match reader.cache.take(&key) {
-                Some(cached) => cached,
-                None => reader.rank(expression, excluded_json, limit, term)?,
-            };
-            let hits = materialize(&reader.db, &ranked)?;
-            reader.cache.put(key, ranked);
-            Ok(hits)
+            reader.refresh_epoch(shared)?;
+            let ranked = reader.ranked(shared, &key, expression, excluded_json, limit, term)?;
+            materialize(&reader.db, &ranked)
         })
     }
 
     /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1).
     fn retrieve_rows(
         &mut self,
+        shared: &SharedQuery,
         expression: &str,
         excluded: &[i64],
         excluded_json: &str,
@@ -174,15 +292,34 @@ impl Reader {
     ) -> Result<Vec<RankedRow>, QueryError> {
         let key = self.cache_key(expression, excluded, limit, term);
         self.in_snapshot(move |reader| {
-            reader.refresh_epoch()?;
-            let ranked = match reader.cache.take(&key) {
-                Some(cached) => cached,
-                None => reader.rank(expression, excluded_json, limit, term)?,
-            };
-            let rows = rank_rows(&reader.db, &ranked)?;
-            reader.cache.put(key, ranked);
-            Ok(rows)
+            reader.refresh_epoch(shared)?;
+            let ranked = reader.ranked(shared, &key, expression, excluded_json, limit, term)?;
+            rank_rows(&reader.db, &ranked)
         })
+    }
+
+    /// The cache-or-compute step both retrieval shapes share.
+    ///
+    /// The generation is read before the statistics lookup and carried to the
+    /// insert, so a value computed against a database state another reader has
+    /// since invalidated is dropped rather than published under the new one.
+    fn ranked(
+        &mut self,
+        shared: &SharedQuery,
+        key: &CacheKey,
+        expression: &str,
+        excluded_json: &str,
+        limit: usize,
+        term: Option<&str>,
+    ) -> Result<Arc<Vec<(i64, f64)>>, QueryError> {
+        if let Some(cached) = shared.ranking(key) {
+            return Ok(cached);
+        }
+        let generation = shared.generation();
+        let stats = shared.stats(expression, &self.db)?;
+        let ranked = Arc::new(self.rank(expression, excluded_json, limit, term, &stats)?);
+        shared.insert_ranking(key.clone(), Arc::clone(&ranked), generation);
+        Ok(ranked)
     }
 
     /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
@@ -225,14 +362,16 @@ impl Reader {
 
     /// `data_version` pins the read snapshot and detects writes by other
     /// connections (`sag2.py:470-476`).
-    fn refresh_epoch(&mut self) -> Result<(), QueryError> {
+    ///
+    /// A change from this connection's recorded epoch invalidates the shared
+    /// state: every value in it was computed from a database state this reader
+    /// has now seen replaced.  A cold pool's first observation is not an
+    /// invalidation — [`open`](Self::open) recorded the epoch it started at.
+    fn refresh_epoch(&mut self, shared: &SharedQuery) -> Result<(), QueryError> {
         let epoch = (self.data_version()?, self.db.total_changes());
         if self.epoch != Some(epoch) {
-            self.cache.clear();
-            if self.epoch.is_some() {
-                self.rank_stats.clear();
-            }
             self.epoch = Some(epoch);
+            shared.invalidate();
         }
         Ok(())
     }
@@ -243,23 +382,8 @@ impl Reader {
         excluded_json: &str,
         limit: usize,
         term: Option<&str>,
+        stats: &[u8],
     ) -> Result<Vec<(i64, f64)>, QueryError> {
-        if !self.rank_stats.contains_key(expression) {
-            let blob: Option<Option<Vec<u8>>> = self
-                .db
-                .query_row(SAG_STATS_SQL, [expression], |row| row.get(0))
-                .optional()?;
-            self.rank_stats
-                .insert(expression.to_owned(), blob.flatten().unwrap_or_default());
-        }
-        // Borrowed, not cloned: the pruning branch is the only reader that needs
-        // the blob and it now runs after the guard (`retrieve.rs` Q-6).
-        let stats: &[u8] = self
-            .rank_stats
-            .get(expression)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
         let query = match term {
             Some(term) => format!("({expression}) AND {}", quote_term(term)),
             None => expression.to_owned(),
@@ -357,6 +481,8 @@ pub(crate) struct QueryPool {
     /// Serialises the one-time open so two racing first queries cannot build
     /// two pools; released on failure so a later call may retry.
     init: Mutex<()>,
+    /// The one cache and statistics map every reader in this pool uses.
+    shared: SharedQuery,
     next: AtomicUsize,
 }
 
@@ -369,6 +495,7 @@ impl QueryPool {
             options,
             readers: OnceLock::new(),
             init: Mutex::new(()),
+            shared: SharedQuery::new(options.cache_entries),
             next: AtomicUsize::new(0),
         }
     }
@@ -402,10 +529,7 @@ impl QueryPool {
         }
         let mut readers = Vec::with_capacity(self.workers());
         for _ in 0..self.workers() {
-            readers.push(Mutex::new(Reader::open(
-                &self.path,
-                self.options.cache_entries,
-            )?));
+            readers.push(Mutex::new(Reader::open(&self.path)?));
         }
         let _ = self.readers.set(readers);
         Ok(self.readers.get().expect("just set above"))
@@ -418,6 +542,23 @@ impl QueryPool {
     /// callers that shape their own fan-out do not depend on the lazy open.
     pub(crate) fn workers(&self) -> usize {
         self.options.workers.max(1)
+    }
+
+    /// Compute one hop's `ranking` statistics before the parallel dispatch.
+    ///
+    /// Without this, a cold hop lets up to `min(terms, workers)` workers miss
+    /// the shared map together and run the same `SAG_STATS_SQL` each; priming
+    /// makes the count one per `(expression, generation)`.  The reader slot is
+    /// the round-robin one, the same a serial caller would take.
+    pub(crate) fn prime_stats(&self, expression: &str) -> Result<(), QueryError> {
+        let readers = self.readers().map_err(QueryError::Pool)?;
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % readers.len();
+        let mut reader = readers[slot]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reader.refresh_epoch(&self.shared)?;
+        self.shared.stats(expression, &reader.db)?;
+        Ok(())
     }
 
     pub(crate) fn retrieve(
@@ -433,7 +574,14 @@ impl QueryPool {
         let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.retrieve(expression, excluded, excluded_json, limit, term)
+        reader.retrieve(
+            &self.shared,
+            expression,
+            excluded,
+            excluded_json,
+            limit,
+            term,
+        )
     }
 
     /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1),
@@ -456,7 +604,14 @@ impl QueryPool {
         let mut reader = readers[slot]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.retrieve_rows(expression, excluded, excluded_json, limit, term)
+        reader.retrieve_rows(
+            &self.shared,
+            expression,
+            excluded,
+            excluded_json,
+            limit,
+            term,
+        )
     }
 
     /// Materialise an explicit ranked list once the interleave has chosen it.
@@ -509,13 +664,43 @@ impl QueryPool {
     pub(crate) fn is_warm(&self) -> bool {
         self.readers.get().is_some()
     }
+
+    /// The number of cached statistics blobs (`#[cfg(test)]`).
+    #[cfg(test)]
+    fn stats_len(&self) -> usize {
+        self.shared.stats_len()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{QueryOptions, QueryPool};
+    use super::{QueryOptions, QueryPool, QUERY_WORKERS};
     use crate::open::OpenError;
     use crate::retrieve::QueryError;
+    use crate::{CorpusIndex, Document, IndexOptions, Profile, RebuildPolicy};
+
+    /// Build a one-document index in `directory` and return it cold.
+    fn cold_index(directory: &tempfile::TempDir) -> CorpusIndex {
+        let path = directory.path().join("index.sqlite");
+        let corpus = [Document {
+            title: "Anchor",
+            text: "the anchor document with words",
+            path: None,
+            idx: None,
+        }];
+        let (index, _) = CorpusIndex::open(
+            &path,
+            &corpus,
+            "fixture",
+            IndexOptions {
+                profile: Profile::Sag2ZhV1,
+                rebuild: RebuildPolicy::Always,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the fixture index");
+        index
+    }
 
     #[test]
     fn a_broken_pool_maps_to_a_query_error() {
@@ -543,5 +728,30 @@ mod tests {
             QueryError::Pool(OpenError::RankExtension(1)).to_string(),
             "query pool: sag_register_rank failed with SQLite code 1"
         );
+    }
+
+    #[test]
+    fn stats_are_computed_once_per_expression() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let index = cold_index(&directory);
+        let pool = &index.pool;
+        let expression = "\"anchor\"";
+        pool.prime_stats(expression).expect("prime the stats map");
+        // One hop's per-term retrievals share one `ranking` expression: the
+        // stats blob is a function of that expression alone, so all twenty
+        // calls must find (or insert) exactly one entry.
+        for position in 0..20 {
+            let term = format!("anchor{position}");
+            pool.retrieve_rows_on(
+                position % QUERY_WORKERS,
+                expression,
+                &[],
+                "[]",
+                10,
+                Some(&term),
+            )
+            .expect("a per-term retrieval");
+        }
+        assert_eq!(pool.stats_len(), 1, "one expression, one stats blob");
     }
 }
