@@ -51,8 +51,8 @@ const DATA_VERSION_SQL: &str = "PRAGMA data_version";
 pub struct QueryOptions {
     /// Number of read-only connections; clamped to at least one.
     pub workers: usize,
-    /// `QUERY_CACHE_ENTRIES`: entries in the pool's shared ranking LRU (and the
-    /// cap on its shared statistics map).
+    /// `QUERY_CACHE_ENTRIES`: per-worker entries, summed into the pool's one
+    /// shared ranking LRU and statistics map (`cache_entries × workers`).
     pub cache_entries: usize,
 }
 
@@ -572,7 +572,7 @@ impl QueryPool {
             options,
             readers: OnceLock::new(),
             init: Mutex::new(()),
-            shared: SharedQuery::new(options.cache_entries),
+            shared: SharedQuery::new(options.cache_entries.saturating_mul(options.workers.max(1))),
             next: AtomicUsize::new(0),
         }
     }
