@@ -9,16 +9,28 @@
 //! name grounding were silently wrong and nothing failed.  Every read now
 //! re-checks the signature, provenance and statistics this handle validated at
 //! open and refuses a changed file instead of mixing.
+//!
+//! The refusal is latched on the pool and the epoch is committed only with a
+//! verdict, so the tests below read **every** public entry point twice on a
+//! single-connection pool: the first call observes the replacement, the second
+//! proves the guard is still armed.  A one-shot fix passes the first call and
+//! fails the second — which is exactly the defect this file now pins.
 
 use std::collections::BTreeSet;
 
+use rusqlite::Connection;
 use sag2_index::{
-    CorpusIndex, Document, IndexOptions, OpenAction, OpenError, QueryError, RebuildPolicy,
+    open_recorded, CorpusIndex, Document, ExpansionError, IndexOptions, OpenAction, OpenError,
+    QueryError, QueryOptions, RebuildPolicy, Seed,
 };
 
 /// Three documents, every one containing `alpha`: the fixture query matches.
+///
+/// The first title is accented so the corpus has one alias (`muller` →
+/// `müller`): a name repair is the one query-side path whose output depends on
+/// the open-time statistics, and it is what `match_query` below exercises.
 const A: &[(&str, &str)] = &[
-    ("Alpha", "alpha beta gamma delta"),
+    ("Müller", "alpha beta gamma delta"),
     ("Beta", "alpha alpha beta gamma"),
     ("Gamma", "beta gamma delta alpha"),
 ];
@@ -50,13 +62,51 @@ fn options(rebuild: RebuildPolicy) -> IndexOptions {
     }
 }
 
+/// One read connection: every call lands on the same reader, so a refusal that
+/// is not latched is visible on the second call instead of hidden by the
+/// round-robin (`QueryPool::next_reader`).
+fn one_worker() -> QueryOptions {
+    QueryOptions {
+        workers: 1,
+        ..QueryOptions::default()
+    }
+}
+
+/// Assert a `QueryError` entry point answered with the latched refusal.
+fn assert_refused<T: std::fmt::Debug>(entry: &str, round: u32, result: Result<T, QueryError>) {
+    match result {
+        Err(QueryError::IndexReplaced { field }) => {
+            assert_eq!(field, "fingerprint", "{entry} round {round}")
+        }
+        other => panic!("{entry} round {round}: the rebuilt file must be refused, got {other:?}"),
+    }
+}
+
+/// Assert an `ExpansionError` entry point answered with the latched refusal.
+fn assert_expansion_refused<T: std::fmt::Debug>(
+    entry: &str,
+    round: u32,
+    result: Result<T, ExpansionError>,
+) {
+    match result {
+        Err(ExpansionError::Query(QueryError::IndexReplaced { field })) => {
+            assert_eq!(field, "fingerprint", "{entry} round {round}")
+        }
+        other => panic!("{entry} round {round}: the rebuilt file must be refused, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_rebuilt_file_is_refused_instead_of_mixing_the_statistics() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("index.sqlite");
     let a = documents(A);
-    let (handle, _) = CorpusIndex::open(&path, &a, "corpus-a", options(RebuildPolicy::Always))
+    let (built, _) = CorpusIndex::open(&path, &a, "corpus-a", options(RebuildPolicy::Always))
         .expect("build corpus A");
+    drop(built);
+
+    // The handle that goes stale is this read-only open, on one connection.
+    let handle = open_recorded(&path, None, one_worker()).expect("open corpus A");
     let before = handle
         .retrieve("\"alpha\"", &BTreeSet::new(), 10, None)
         .expect("corpus A answers");
@@ -73,39 +123,93 @@ fn a_rebuilt_file_is_refused_instead_of_mixing_the_statistics() {
     assert_eq!(outcome.action, OpenAction::Rebuilt);
     drop(rebuilt);
 
-    // Before the fix this answered `Ok` from corpus B's `chunk_fts` rows
-    // scored with corpus A's `statistics.total`, `frequencies` and
-    // `diversity_idf` (and `statistics()` kept reporting 3 while the file held
-    // 4 documents).
-    match handle.retrieve("\"alpha\"", &BTreeSet::new(), 10, None) {
-        Err(QueryError::IndexReplaced { field }) => assert_eq!(
-            field, "fingerprint",
-            "the signature names the corpus that changed"
-        ),
-        Ok(hits) => panic!("a rebuilt file must not answer from the old handle: {hits:?}"),
-        Err(other) => panic!("unexpected error: {other}"),
-    }
+    let seeds = [Seed {
+        document_id: 1,
+        jev_score: 1.0,
+        content: "alpha beta gamma delta".to_owned(),
+    }];
 
-    // The readers that touch the file without ranking are refused too: this
-    // term is absent from corpus A's memo, so it probes the rebuilt file.
-    match handle.frequency("epsilon") {
-        Err(QueryError::IndexReplaced { .. }) => {}
-        other => panic!("frequency must not read the rebuilt file: {other:?}"),
-    }
-    match handle.has_match("\"epsilon\"", &BTreeSet::new()) {
-        Err(QueryError::IndexReplaced { .. }) => {}
-        other => panic!("has_match must not read the rebuilt file: {other:?}"),
+    // Every public read entry point, twice.  Before the latch the first call
+    // after the rebuild was refused and the second answered `Ok` from corpus
+    // B's rows scored with corpus A's `statistics.total`, `frequencies` and
+    // `diversity_idf`.
+    for round in 1..=2 {
+        assert_refused(
+            "retrieve",
+            round,
+            handle.retrieve("\"alpha\"", &BTreeSet::new(), 10, None),
+        );
+        assert_expansion_refused(
+            "expansion_terms",
+            round,
+            handle.expansion_terms("alpha", &seeds, 10),
+        );
+        assert_expansion_refused(
+            "retrieve_expansion",
+            round,
+            handle.retrieve_expansion("\"alpha\"", &[], &BTreeSet::new(), 10),
+        );
+        // A term corpus A's memo already holds: it used to answer `Ok` without
+        // touching the pool at all.
+        assert_refused("frequency(memo)", round, handle.frequency("alpha"));
+        // A term the memo does not hold: the probe reads the rebuilt file.
+        assert_refused("frequency(probe)", round, handle.frequency("epsilon"));
+        assert_refused(
+            "has_match",
+            round,
+            handle.has_match("\"epsilon\"", &BTreeSet::new()),
+        );
+        // The alias table is an open-time fact; a text that contains an alias
+        // (`muller` → `müller`) makes the repair depend on the corpus, so it
+        // must not be applied to the replaced file.
+        assert_expansion_refused("match_query", round, handle.match_query("muller"));
     }
 
     // The refusal is about the stale handle, not the file: a fresh open serves
     // corpus B.
-    let fresh = sag2_index::open_recorded(&path, None, Default::default())
-        .expect("the rebuilt file is a valid index");
+    let fresh =
+        open_recorded(&path, None, one_worker()).expect("the rebuilt file is a valid index");
     assert_eq!(fresh.statistics().total, 4, "corpus B has four chunks");
     assert!(!fresh
         .retrieve("\"epsilon\"", &BTreeSet::new(), 10, None)
         .expect("corpus B answers")
         .is_empty());
+}
+
+#[test]
+fn an_unreadable_identity_keeps_the_guard_armed() {
+    // The epoch is committed only with a verdict: a commit whose identity
+    // cannot be read (here the other writer dropped the `metadata` table) must
+    // surface a typed error and must not disable the check for later calls.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("index.sqlite");
+    let a = documents(A);
+    let (built, _) = CorpusIndex::open(&path, &a, "corpus-a", options(RebuildPolicy::Always))
+        .expect("build corpus A");
+    drop(built);
+    let handle = open_recorded(&path, None, one_worker()).expect("open corpus A");
+    assert!(!handle
+        .retrieve("\"alpha\"", &BTreeSet::new(), 10, None)
+        .expect("corpus A answers")
+        .is_empty());
+
+    {
+        let writer = Connection::open(&path).expect("open for the breaking write");
+        writer
+            .execute_batch("DROP TABLE metadata")
+            .expect("drop the identity table");
+    }
+
+    match handle.retrieve("\"alpha\"", &BTreeSet::new(), 10, None) {
+        Err(QueryError::IndexUnreadable { .. }) => {}
+        other => panic!("an unreadable identity is a typed refusal, got {other:?}"),
+    }
+    // The memo is behind the same guard, and the second call re-checks instead
+    // of trusting an epoch a failed verdict would have committed.
+    match handle.frequency("alpha") {
+        Err(QueryError::IndexUnreadable { .. }) => {}
+        other => panic!("the guard must stay armed after a failed verdict, got {other:?}"),
+    }
 }
 
 #[test]
@@ -128,6 +232,12 @@ fn a_cold_handle_refuses_a_file_rebuilt_before_its_first_query() {
             assert_eq!(field, "fingerprint")
         }
         other => panic!("a cold handle must verify the file it opens: {other:?}"),
+    }
+    // The cold path stays cold on failure, so a second call re-runs the open
+    // and refuses again instead of serving the file.
+    match handle.retrieve("\"alpha\"", &BTreeSet::new(), 10, None) {
+        Err(QueryError::Pool(OpenError::IndexReplaced { .. })) => {}
+        other => panic!("a cold handle stays refused: {other:?}"),
     }
 }
 
@@ -156,4 +266,10 @@ fn an_identical_rebuild_keeps_answering_the_same_rows() {
         .retrieve("\"alpha\"", &BTreeSet::new(), 10, None)
         .expect("an unchanged identity is not a refusal");
     assert_eq!(after, before, "the identical rebuild changes no answer");
+    // An unchanged identity commits the new epoch, so the next calls are not
+    // refusals either.
+    assert!(handle.frequency("alpha").expect("the memo answers") > 0);
+    assert!(handle
+        .has_match("\"alpha\"", &BTreeSet::new())
+        .expect("the rebuilt file answers"));
 }

@@ -416,11 +416,15 @@ workers chunk and tokenise the corpus; it is
 throughput-only, not an analysis option: Gate C builds the same golden corpus at
 `index_workers` 1 and 4 and compares the payload bytes and returned candidates,
 so the parallel build is proven equivalent.  `--output` must be a new file or an
-index this port wrote: a SQLite database holding tables outside the sag2 schema
-is refused and left byte for byte untouched, because creating the index there
-would add the sag2 tables to the user's file and replace a same-shaped
-`metadata` row.  `--force` accepts that deliberately (also on `sag2-bench
-build`).  `search` opens the
+index this port wrote: an existing SQLite database is accepted only when every
+table is a sag2 table and the core schema (`metadata`, `chunks`, `chunk_fts`,
+`index_statistics`) has the columns this build writes — so a user file whose
+only table happens to be called `metadata` is refused too, and a file with a hot
+journal is judged on a private recovered copy so it is refused with its bytes
+untouched.  A refused file is left byte for byte untouched, because creating the
+index there would add the sag2 tables to the user's file and replace a
+same-shaped `metadata` row.  `--force` accepts that deliberately (also on
+`sag2-bench build`).  `search` opens the
 index **as the profile it records** and tokenises the query with that same
 pipeline.  Exit codes: `0` success, `3` a usage, build or open failure (the
 message is the typed error, never a panic).

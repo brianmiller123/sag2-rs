@@ -38,6 +38,13 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 - `ExistingIndex::hot_journal: Option<PathBuf>` — `inspect` reports a live
   SQLite rollback journal (a journal whose header is SQLite's journal magic)
   instead of treating the interrupted file as unreadable (`a8054f6`).
+- `ExistingIndex::tables: BTreeSet<String>` — every `sqlite_master` table of the
+  inspected file, the evidence the positive ownership check reads. It is a field
+  of a public struct, so a literal spelling every field must add it
+  (`..Default::default()` keeps compiling). It is empty when a hot journal
+  short-circuits `inspect` — the file is mid-write and cannot be read without
+  writing — and ownership for that case is decided on a recovered copy instead
+  (`073471e`, the accepting behaviour audit 2026-11-21 F5 found).
 - `RebuildReason::HotJournal` and `OpenError::HotJournal { journal }` — the
   §3.4 decision table names the interrupted transaction instead of leaving the
   cause implicit in a generic read failure (`a8054f6`).
@@ -60,6 +67,12 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 - `OpenError::IndexReplaced { field }` and `QueryError::IndexReplaced
   { field }` — a live handle whose file was rebuilt from another corpus fails
   instead of answering (`073471e`, the mixed-state behaviour F1 found).
+- `QueryError::IndexUnreadable { source }` — a live handle's file changed and
+  the identity could not be read (a `metadata` table dropped by another writer,
+  an I/O error). The pool retries once, keeps the guard armed — the epoch is not
+  committed — and reports this instead of a bare `Sqlite` error, so a caller can
+  tell "reopen the path" from "a statement failed" (`073471e`, audit 2026-11-21
+  F1).
 
 ### Changed
 
@@ -116,12 +129,35 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   was still cold re-checks them once when it opens its readers), inside the
   query's own read snapshot. An unchanged identity keeps serving — a rebuild of
   the same corpus changes no answer — while a rebuild from another corpus fails
-  every read (`retrieve`, `frequency`, `has_match`, `materialize`) with
-  `QueryError::IndexReplaced` instead of scoring corpus B's rows with corpus
-  A's statistics, frequency memo, alias map and title phrases. The unchanged
-  path adds no SQL: the identity is compared only after the `data_version`
-  sample the pool already took reports a commit (`073471e`, audit 2026-11-21
-  F1).
+  every read with `QueryError::IndexReplaced` instead of scoring corpus B's rows
+  with corpus A's statistics, frequency memo, alias map and title phrases. The
+  refusal is **latched on the pool** and the epoch is committed only with a
+  verdict: every later read on every reader keeps refusing until the path is
+  reopened (the first form of the guard assigned the epoch *before* the verdict,
+  so the second call on a connection found an unchanged epoch and served the
+  replaced file), and an identity that cannot be read is retried once, reported
+  as `QueryError::IndexUnreadable`, and leaves the guard armed. The handle's
+  memos are consulted only behind the guard — the frequency map, the open-time
+  statistics and the compiled alias pattern — so `frequency` cannot answer from
+  its memo and `expansion_terms`' memo-only path is checked too. The
+  `IndexReplaced.field` vocabulary is a signature component (`fingerprint`,
+  `chunk_chars`, `index_schema`, `source_dir`, `chunk_policy`,
+  `plain_text_default`), `signature`, `rust_index_metadata[.<key>]` or
+  `index_statistics`; a whole-file swap that lands with an identical 16-byte
+  header region is invisible to SQLite's pager epoch and is documented as
+  undetectable (`073471e`, audit 2026-11-21 F1).
+- The identity guard costs one snapshot per query, not one per helper call.
+  `frequency` and `has_match` were first wrapped in their own read snapshot,
+  which put a `BEGIN` + `PRAGMA data_version` + `ROLLBACK` on every expansion
+  probe: measured on the fixture corpus, `query --max-hops 2` p50 moved 1.516 →
+  1.568 ms (**+3.43 %**, 1.3 % band) from ≈1.6 µs per expansion query, while
+  the two queries that produce no expansion moved 0.0–0.5 µs — so the earlier
+  claim that the unchanged path adds no SQL was false for those two paths. The
+  pool now opens one session per public entry point (`expansion_terms`,
+  `retrieve_expansion`, `retrieve`, the memo-only paths, …): the snapshot is
+  pinned and the identity verified once, then every helper reuses it. Measured
+  after the change: see `reviews/b2l-index-health-and-parity/l1-fix.md`
+  (`073471e`, audit 2026-11-21 F1).
 - A hot rollback journal is classified the way SQLite classifies it: any
   non-zero first byte is hot, so a header torn to 1..7 bytes (or overwritten by
   a foreign file) reaches the rebuild or the `Strict`
@@ -129,13 +165,19 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `SQLITE_READONLY_ROLLBACK`; a zero-length or zero-first-byte journal stays
   inert. The eight-byte magic was a subset of SQLite's test, which reads one
   byte (`sqlite3.c:63254-63257`) (`073471e`, audit 2026-11-21 F4).
-- `build --output notes.db` refuses an existing SQLite database holding tables
-  outside the sag2 schema instead of creating the index inside the user's file
-  and replacing a same-shaped `metadata` row; the file is left byte-identical.
-  Only the writing decisions (`Build`/`Rebuild`) are guarded, a hot journal
-  short-circuits the table list (rolling it back is itself a write), and
-  `--force` / `IndexOptions::force` accepts the write deliberately (`073471e`,
-  audit 2026-11-21 F5).
+- `build --output notes.db` refuses an existing SQLite database that is not a
+  sag2 index instead of creating the index inside the user's file and replacing
+  a same-shaped `metadata` row; the file is left byte-identical. Ownership is
+  proved **positively**, not by excluding unknown names: the file must consist
+  of sag2 tables, carry `metadata`, `chunks`, `chunk_fts` and
+  `index_statistics` with the columns this build writes, and — when a hot
+  journal hides the table list, since rolling it back is itself a write —
+  recover to that schema on a private copy, so a user database whose only table
+  is called `metadata` (or `chunks`) is refused as well and a refused hot pair
+  keeps its database *and* journal bytes. Only the writing decisions
+  (`Build`/`Rebuild`) are guarded, a file with no tables is an empty database
+  and is accepted, and `--force` / `IndexOptions::force` accepts the write
+  deliberately (`073471e`, audit 2026-11-21 F5).
 - A hot rollback journal is recovered instead of surfacing as a read-only pager
   failure. `inspect` reports `<index>-journal` when it starts with SQLite's
   journal magic (a zero-length journal from a clean `TRUNCATE`-mode commit is
@@ -168,8 +210,10 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Compatibility decisions
 
-This stream added variants to public enums that were not `#[non_exhaustive]`,
-which breaks downstream exhaustive matches. The verdict recorded for each type:
+This stream added variants to public enums that were not `#[non_exhaustive]`
+(which breaks downstream exhaustive matches) and fields to public structs that
+have no attribute (which breaks a literal that spells every field). The verdict
+recorded for each public type that gained members:
 
 | Type | Hazard | Decision |
 |---|---|---|
@@ -177,3 +221,4 @@ which breaks downstream exhaustive matches. The verdict recorded for each type:
 | `OpenError` (`sag2-index`, re-exported by `sag2`) | `HotJournal` was added in `a8054f6`, a breaking change for every exhaustive match, and every future variant would be another | **Marked `#[non_exhaustive]`.** One deliberate break now instead of one per future variant. No workspace crate outside `sag2-index` matches `OpenError` exhaustively (the `sag2` facade only constructs it, and `sag2-cli` handles one rebuild-refusal variant with an `Err(error)` fallback), so the cost inside the workspace is zero. Counter-evidence: callers who want the compiler to enumerate every failure lose that, and a wildcard arm can silently swallow a new variant — accepted for a pre-1.0, unpublished crate where the alternative is an unpredictable compile break on each release. |
 | `RebuildReason` | Same hazard, already realised: `HotJournal` was added in `a8054f6` | **Marked `#[non_exhaustive]`.** Its matches are usually `match reason { … }` over a small, closed set of causes; callers that intend to handle every reason must now write the wildcard arm — the one-time cost of every future reason compiling without a downstream edit. No workspace match is exhaustive, so the cost inside the workspace is zero. |
 | `ExistingIndex` | Not an enum: a `pub struct` with all-public fields. Adding `hot_journal` (`a8054f6`) breaks a full struct literal, which is the analogous break | **No attribute.** `#[non_exhaustive]` on a struct forbids literal construction *entirely*, a larger break than field addition. `inspect` is the intended producer, the struct derives `Default`, and `ExistingIndex { file_exists: true, ..Default::default() }` keeps compiling across field additions; only a caller spelling every field is affected, and that caller must be updated deliberately. |
+| `IndexOptions` (`sag2-index`) | Not an enum either: a `pub struct` with all-public fields, and `force` was added to it in this stream (`073471e`) — the same hazard as `ExistingIndex` | **No attribute.** Same reasoning: `#[non_exhaustive]` would forbid the `IndexOptions { rebuild, ..IndexOptions::default() }` construction every caller uses, while a field addition only breaks a literal that spells every field — and that literal must add `force: false` deliberately (the mechanical part of this change). |

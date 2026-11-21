@@ -465,6 +465,13 @@ mod label {
 /// memory-model legality.
 struct SharedQuery {
     inner: Mutex<SharedInner>,
+    /// The field of the first identity mismatch any reader observed.
+    ///
+    /// Latched, never cleared: once a handle has seen the file replaced, every
+    /// later call on every reader of this pool refuses until the path is
+    /// reopened.  Without it the refusal was one-shot per reader — the next
+    /// call found an unchanged epoch and served the replaced file.
+    replaced: OnceLock<String>,
     /// The seam armed by [`intercept_ranked`](SharedQuery::intercept_ranked)
     /// and the hook it runs, consumed by the first matching
     /// [`Reader::ranked`] call (`#[cfg(test)]`).
@@ -503,11 +510,23 @@ impl SharedQuery {
                 stats_order: VecDeque::new(),
                 cache: QueryCache::new(capacity),
             }),
+            replaced: OnceLock::new(),
             #[cfg(test)]
             seam: Mutex::new(None),
             #[cfg(test)]
             dropped: AtomicU64::new(0),
         }
+    }
+
+    /// The latched replacement, if any reader has observed one.
+    fn replaced(&self) -> Option<&str> {
+        self.replaced.get().map(String::as_str)
+    }
+
+    /// Latch the first replacement this pool observed; later calls keep the
+    /// original field.
+    fn latch(&self, field: &str) {
+        let _ = self.replaced.set(field.to_owned());
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SharedInner> {
@@ -787,37 +806,6 @@ impl Reader {
         statement.query_row([], |row| row.get(0))
     }
 
-    fn retrieve(
-        &mut self,
-        shared: &SharedQuery,
-        identity: &IndexIdentity,
-        request: &RankRequest,
-        term: Option<&str>,
-    ) -> Result<Vec<Hit>, QueryError> {
-        let key = request.key(term);
-        self.in_snapshot(move |reader| {
-            reader.refresh_epoch(shared, identity)?;
-            let ranked = reader.ranked(shared, &key, request, term)?;
-            materialize(&reader.db, &ranked)
-        })
-    }
-
-    /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1).
-    fn retrieve_rows(
-        &mut self,
-        shared: &SharedQuery,
-        identity: &IndexIdentity,
-        request: &RankRequest,
-        term: Option<&str>,
-    ) -> Result<Vec<RankedRow>, QueryError> {
-        let key = request.key(term);
-        self.in_snapshot(move |reader| {
-            reader.refresh_epoch(shared, identity)?;
-            let ranked = reader.ranked(shared, &key, request, term)?;
-            rank_rows(&reader.db, &ranked)
-        })
-    }
-
     /// The cache-or-compute step both retrieval shapes share.
     ///
     /// The generation is read before the statistics lookup and carried to the
@@ -847,37 +835,6 @@ impl Reader {
         Ok(ranked)
     }
 
-    /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
-    /// selects rows from several per-term rankings and reads their bodies once.
-    fn materialize(
-        &mut self,
-        shared: &SharedQuery,
-        identity: &IndexIdentity,
-        ranked: &[(i64, f64)],
-    ) -> Result<Vec<Hit>, QueryError> {
-        self.in_snapshot(|reader| {
-            reader.refresh_epoch(shared, identity)?;
-            materialize(&reader.db, ranked)
-        })
-    }
-
-    /// `sag2.py:454-464`: pin one read snapshot for the statistics lookup, the
-    /// ranking query and the `chunks` lookup.
-    fn in_snapshot<T>(
-        &mut self,
-        run: impl FnOnce(&mut Self) -> Result<T, QueryError>,
-    ) -> Result<T, QueryError> {
-        let own_transaction = self.db.is_autocommit();
-        if own_transaction {
-            self.db.execute_batch("BEGIN")?;
-        }
-        let result = run(self);
-        if own_transaction && !self.db.is_autocommit() {
-            self.db.execute_batch("ROLLBACK")?;
-        }
-        result
-    }
-
     /// `data_version` pins the read snapshot and detects writes by other
     /// connections (`sag2.py:470-476`).
     ///
@@ -888,26 +845,69 @@ impl Reader {
     ///
     /// The commit may be the same corpus rebuilt in place or another corpus:
     /// the identity decides.  An unchanged identity (same signature,
-    /// provenance and statistics) keeps the in-memory statistics valid; any
-    /// difference means the rows this snapshot holds and the statistics this
-    /// index cached describe different corpora, which is [`QueryError::IndexReplaced`]
-    /// rather than a mixed answer.  The check runs inside the caller's read
-    /// snapshot, so the facts it compares and the rows it guards come from the
-    /// same database state.
+    /// provenance and statistics) keeps the in-memory statistics valid and the
+    /// new epoch is recorded.  Any difference means the rows this snapshot
+    /// holds and the statistics this index cached describe different corpora,
+    /// which is [`QueryError::IndexReplaced`] rather than a mixed answer.
+    ///
+    /// The refusal is **latched on the pool** and the epoch is left
+    /// unadvanced, so:
+    ///
+    /// * every later call on every reader of this pool refuses without
+    ///   re-reading the file — the guard cannot be outrun by a second call, a
+    ///   round-robin slot or a reader opened after the replacement;
+    /// * a failed identity read (a table dropped by another writer, an I/O
+    ///   error) does not commit the epoch, so the next query re-checks instead
+    ///   of serving a file whose identity was never compared.
+    ///
+    /// The check runs inside the caller's read snapshot, so the facts it
+    /// compares and the rows it guards come from the same database state.
     fn refresh_epoch(
         &mut self,
         shared: &SharedQuery,
         identity: &IndexIdentity,
     ) -> Result<(), QueryError> {
+        if let Some(field) = shared.replaced() {
+            return Err(QueryError::IndexReplaced {
+                field: field.to_owned(),
+            });
+        }
         let epoch = (self.data_version()?, self.db.total_changes());
         if self.epoch == epoch {
             return Ok(());
         }
-        self.epoch = epoch;
         shared.invalidate();
-        match identity.changed_field(&self.db)? {
-            Some(field) => Err(QueryError::IndexReplaced { field }),
-            None => Ok(()),
+        match self.verdict(identity)? {
+            Some(field) => {
+                shared.latch(&field);
+                Err(QueryError::IndexReplaced { field })
+            }
+            None => {
+                // Commit only a verdict: an identity that could not be read
+                // leaves the previous epoch in place, so the guard retries.
+                self.epoch = epoch;
+                Ok(())
+            }
+        }
+    }
+
+    /// [`IndexIdentity::changed_field`] with one retry.
+    ///
+    /// The retry covers a transient read failure (a page locked mid-write, an
+    /// I/O hiccup) that would otherwise surface as a raw SQL error on a path
+    /// that has already decided the file changed.  A second failure is typed as
+    /// [`QueryError::IndexUnreadable`], and the unadvanced epoch means the next
+    /// query retries rather than trusting the file.
+    fn verdict(&self, identity: &IndexIdentity) -> Result<Option<String>, QueryError> {
+        match identity.changed_field(&self.db) {
+            Ok(verdict) => Ok(verdict),
+            Err(_) => {
+                identity
+                    .changed_field(&self.db)
+                    .map_err(|error| QueryError::IndexUnreadable {
+                        source: error.into(),
+                    })
+            }
         }
     }
 
@@ -969,51 +969,93 @@ impl Reader {
             None,
         )?)
     }
+}
+
+/// One pinned read snapshot for a query, shared by every statement it issues.
+///
+/// `retrieve` and `retrieve_rows` are one statement, but the expansion path is
+/// a burst: `expansion_terms` probes `frequency` for every unknown term and
+/// `retrieve_expansion` probes `has_match` and `repair_names` per term before
+/// its per-term retrievals.  Paying the epoch sample and a `BEGIN`/`ROLLBACK`
+/// snapshot per probe put a measurable cost on every expansion query (measured
+/// 2026-11-21: +3.4 % p50 on an expansion-heavy fixture), so the pool opens
+/// **one** session per public entry point: the snapshot is pinned once, the
+/// identity is verified once, and every helper reuses the same transaction.
+/// The guard is not weakened: the statements a session issues and the identity
+/// it verified belong to the same snapshot.
+pub(crate) struct Session<'a> {
+    reader: std::sync::MutexGuard<'a, Reader>,
+    shared: &'a SharedQuery,
+    /// Whether this session opened the transaction, and therefore rolls it
+    /// back on drop.  A session is never nested — it owns the reader's mutex —
+    /// so this is `true` unless a caller already held a transaction.
+    own_transaction: bool,
+}
+
+impl Session<'_> {
+    /// `CorpusIndex.retrieve` (`sag2.py:454-464`) without a new snapshot.
+    pub(crate) fn retrieve(
+        &mut self,
+        request: &RankRequest,
+        term: Option<&str>,
+    ) -> Result<Vec<Hit>, QueryError> {
+        let key = request.key(term);
+        let ranked = self.reader.ranked(self.shared, &key, request, term)?;
+        materialize(&self.reader.db, &ranked)
+    }
+
+    /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1).
+    pub(crate) fn retrieve_rows(
+        &mut self,
+        request: &RankRequest,
+        term: Option<&str>,
+    ) -> Result<Vec<RankedRow>, QueryError> {
+        let key = request.key(term);
+        let ranked = self.reader.ranked(self.shared, &key, request, term)?;
+        rank_rows(&self.reader.db, &ranked)
+    }
+
+    /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
+    /// selects rows from several per-term rankings and reads their bodies once.
+    pub(crate) fn materialize(&mut self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
+        materialize(&self.reader.db, ranked)
+    }
 
     /// `self.frequency(term)` (`sag2.py:582-591`): the body column's row count.
-    ///
-    /// The epoch check runs first: this count feeds the statistics-derived
-    /// memo, so it must not be read from a file another corpus replaced.
-    fn frequency(
-        &mut self,
-        shared: &SharedQuery,
-        identity: &IndexIdentity,
-        term: &str,
-    ) -> Result<i64, QueryError> {
+    pub(crate) fn frequency(&mut self, term: &str) -> Result<i64, QueryError> {
         let expression = format!("body : {}", quote_term(term));
-        // The epoch/identity check and the count share one read snapshot, so a
-        // rebuild cannot land between them and pair corpus B's count with
-        // corpus A's statistics.
-        self.in_snapshot(move |reader| {
-            reader.refresh_epoch(shared, identity)?;
-            let mut statement = reader.db.prepare_cached(FREQUENCY_SQL)?;
-            statement
-                .query_row([expression.as_str()], |row| row.get(0))
-                .map_err(QueryError::from)
-        })
+        let mut statement = self.reader.db.prepare_cached(FREQUENCY_SQL)?;
+        statement
+            .query_row([expression.as_str()], |row| row.get(0))
+            .map_err(QueryError::from)
     }
 
     /// `self.has_match(expression, excluded)` (`sag2.py:444-452`).
-    fn has_match(
+    pub(crate) fn has_match(
         &mut self,
-        shared: &SharedQuery,
-        identity: &IndexIdentity,
         expression: &str,
         excluded_json: &str,
     ) -> Result<bool, QueryError> {
-        // Same snapshot as the epoch/identity check: a rebuild cannot land
-        // between them and ground corpus B's rows against corpus A's titles.
-        self.in_snapshot(move |reader| {
-            reader.refresh_epoch(shared, identity)?;
-            let mut statement = reader.db.prepare_cached(HAS_MATCH_SQL)?;
-            let found: Option<i64> = statement
-                .query_row(rusqlite::params![expression, excluded_json], |row| {
-                    row.get(0)
-                })
-                .optional()
-                .map_err(QueryError::from)?;
-            Ok(found.is_some())
-        })
+        let mut statement = self.reader.db.prepare_cached(HAS_MATCH_SQL)?;
+        let found: Option<i64> = statement
+            .query_row(rusqlite::params![expression, excluded_json], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(QueryError::from)?;
+        Ok(found.is_some())
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        // A read-only `ROLLBACK` cannot fail in a way that changes a result:
+        // the connection closing releases the snapshot anyway.  The explicit
+        // rollback is what keeps a long-lived reader out of a stale snapshot
+        // between queries.
+        if self.own_transaction && !self.reader.db.is_autocommit() {
+            let _ = self.reader.db.execute_batch("ROLLBACK");
+        }
     }
 }
 
@@ -1135,45 +1177,50 @@ impl QueryPool {
             .unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
+    /// Pin one read snapshot for a query: the reader is selected, the
+    /// transaction opened and the file's identity verified once.
+    ///
+    /// Every public read entry point starts here, so the epoch sample and the
+    /// identity comparison happen once per query even when the query issues a
+    /// burst of helper statements (`expansion_terms`' frequency probes,
+    /// `retrieve_expansion`' per-term `has_match`/`retrieve_rows`).  A latched
+    /// replacement, or an identity that no longer matches, fails here — before
+    /// the caller issues the first statement.
+    pub(crate) fn session(&self) -> Result<Session<'_>, QueryError> {
+        let reader = self.next_reader()?;
+        let own_transaction = reader.db.is_autocommit();
+        if own_transaction {
+            reader.db.execute_batch("BEGIN")?;
+        }
+        let mut session = Session {
+            reader,
+            shared: &self.shared,
+            own_transaction,
+        };
+        let shared = session.shared;
+        session.reader.refresh_epoch(shared, &self.identity)?;
+        Ok(session)
+    }
+
     pub(crate) fn retrieve(
         &self,
         request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
-        self.next_reader()?
-            .retrieve(&self.shared, &self.identity, request, term)
+        self.session()?.retrieve(request, term)
     }
 
-    /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1).
-    pub(crate) fn retrieve_rows(
+    /// [`Session::retrieve_rows`] on a fresh session (`#[cfg(test)]`).
+    ///
+    /// The expansion path holds one session across its burst; these tests drive
+    /// single calls and compare them to a reference pool.
+    #[cfg(test)]
+    fn retrieve_rows(
         &self,
         request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<RankedRow>, QueryError> {
-        self.next_reader()?
-            .retrieve_rows(&self.shared, &self.identity, request, term)
-    }
-
-    /// Materialise an explicit ranked list once the interleave has chosen it.
-    pub(crate) fn materialize(&self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
-        self.next_reader()?
-            .materialize(&self.shared, &self.identity, ranked)
-    }
-
-    /// The reference runs this on `self.db`, the writer connection; any reader
-    /// returns the same count.
-    pub(crate) fn frequency(&self, term: &str) -> Result<i64, QueryError> {
-        self.next_reader()?
-            .frequency(&self.shared, &self.identity, term)
-    }
-
-    pub(crate) fn has_match(
-        &self,
-        expression: &str,
-        excluded_json: &str,
-    ) -> Result<bool, QueryError> {
-        self.next_reader()?
-            .has_match(&self.shared, &self.identity, expression, excluded_json)
+        self.session()?.retrieve_rows(request, term)
     }
 
     /// Whether the readers have been opened (`#[cfg(test)]`).
@@ -1292,11 +1339,13 @@ mod tests {
         let pool = &index.pool;
         let request = RankRequest::new("\"anchor\"", &std::collections::BTreeSet::new(), 10);
         // One hop's per-term retrievals share one `ranking` expression: the
-        // first call computes the stats blob inside its own snapshot and every
-        // later one finds it, so all twenty calls leave exactly one entry.
+        // first call computes the stats blob inside the session's snapshot and
+        // every later one finds it, so all twenty calls leave exactly one entry.
+        let mut session = pool.session().expect("a session");
         for position in 0..20 {
             let term = format!("anchor{position}");
-            pool.retrieve_rows(&request, Some(&term))
+            session
+                .retrieve_rows(&request, Some(&term))
                 .expect("a per-term retrieval");
         }
         assert_eq!(pool.stats_len(), 1, "one expression, one stats blob");
@@ -1900,7 +1949,9 @@ mod tests {
                             // the loop: a change here means an invalidation
                             // landed inside this reader's own work.
                             let before = pool.shared.generation();
-                            let result = pool.retrieve_rows(request, None);
+                            let result = pool
+                                .session()
+                                .and_then(|mut session| session.retrieve_rows(request, None));
                             if pool.shared.generation() != before {
                                 overlapped += 1;
                                 overlapped_total.fetch_add(1, Ordering::Relaxed);

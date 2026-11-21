@@ -64,8 +64,8 @@ const BUILD_USAGE: &str =
 Each repeat builds into <output>/r<i> with RebuildPolicy::Always.  Repeat 0 is\n\
 warmup: it is reported but excluded from the summary.  Defaults: --repeat 3,\n\
 --profile sag2-zh-v1, --index-workers <available parallelism capped at 8>,\n\
---format tsv.  --force lets a build write into a database whose tables are not\n\
-part of the sag2 schema; without it such a file is refused.  TSV lines starting with\n\
+--format tsv.  --force lets a build write into a database that is not a sag2\n\
+index; without it such a file is refused.  TSV lines starting with\n\
 `#` are metadata; the body has the columns metric, repeat, value.\n\n\
 Determinism compares documents, chunks, freq_keys and index_bytes against the\n\
 warmup.  --repeat 1 has nothing to compare: it prints\n\

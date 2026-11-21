@@ -210,10 +210,11 @@ repeat builds a fresh directory and the bundled SQLite is version-pinned.
 ## Why zero dependencies, and why no library counters
 
 `criterion` is not vendored and the point of the harness is to run on an *old*
-revision: `ab.sh` copies this crate into a worktree at the base revision, where
-only the API subset both revisions share exists. A crate with `sag2` as its only
-dependency resolves offline anywhere the library itself builds. The TSV outputs
-are machine-readable already; `awk` is enough for the comparison table.
+revision: `ab.sh` copies this crate into a worktree at a base revision that does
+not ship it, where only the API subset both revisions share exists. A crate with
+`sag2` as its only dependency resolves offline anywhere the library itself
+builds. The TSV outputs are machine-readable already; `awk` is enough for the
+comparison table.
 
 There is no instrumentation inside the library (plan decision DB-4). The most
 valuable counter — rows materialised per hop (audit finding Q-1) — stopped being
@@ -337,11 +338,23 @@ bash crates/sag2-bench/ab.sh 5d7b6c6 5d7b6c6   # the same revision twice = the n
 The script refuses a dirty tree (two committed states are the point; untracked
 `target/`, `vendor/` and `.cargo/` artifacts only warn), adds one detached
 worktree per revision under `target/bench-ab/` with its own
-`CARGO_TARGET_DIR`, copies this crate in (it does not exist at old revisions) and
-inserts its workspace member line — verified, because a silent miss would build
-another crate — then builds both offline in release mode and runs one identical
-command matrix against each binary. Worktrees are re-created on every run, so a
-re-run is idempotent.
+`CARGO_TARGET_DIR`, then gives each worktree a harness and builds both offline
+in release mode before running one identical command matrix against each binary.
+Worktrees are re-created on every run, so a re-run is idempotent.
+
+**Each side is measured with the harness its revision ships.** A revision that
+contains `crates/sag2-bench/Cargo.toml` keeps its own crate; the invoking
+checkout's crate is copied in only for a revision that predates the crate (with
+its workspace member line inserted — verified, because a silent miss would build
+another crate). This matters for pairs that change a public API the harness
+uses: the L1 index-health commit added `IndexOptions::force`, so head's harness
+cannot compile against base's library (`E0560`) and a copy-everywhere rule would
+make the pair unmeasurable. It is also the honest comparison — each side runs the
+code it ships, and a harness difference that is inactive in the measured argv
+(build-only flags) cannot move a query number. When the two harnesses differ,
+the report still compares like for like only if the differing option is not in
+the command matrix; check `git diff <base> <head> -- crates/sag2-bench/src`
+before trusting a delta.
 
 Every input path handed to a binary is absolute and points into that revision's
 own worktree (`WT/golden/sources`, `WT/crates/sag2-bench/fixtures/…`), so a

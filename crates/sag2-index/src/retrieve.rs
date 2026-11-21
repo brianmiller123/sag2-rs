@@ -143,10 +143,55 @@ pub enum QueryError {
     /// rows a query would read and the statistics it would score them with
     /// describe different corpora.  Reopen the path instead of querying this
     /// handle.
+    ///
+    /// The refusal is latched on the handle: once any reader has observed a
+    /// replacement, every later read of this index returns this variant (with
+    /// the first observed field), whatever connection would have served it,
+    /// until the path is reopened.  Handle memos loaded at open (the statistics,
+    /// the frequency map, the alias pattern) are consulted only inside the
+    /// guarded snapshot, so no memo can answer after the corpus moved.
+    ///
+    /// # `field`
+    ///
+    /// The persisted fact that differs, in these shapes:
+    ///
+    /// * a `metadata.signature` component: `fingerprint`, `chunk_chars`,
+    ///   `index_schema`, `source_dir`, `chunk_policy`, `plain_text_default`;
+    /// * `signature` itself when the stored value is not a signature array, has
+    ///   another length, or the `metadata` row is gone;
+    /// * `rust_index_metadata` when the provenance map differs or is absent,
+    ///   or `rust_index_metadata.<key>` naming the first differing key
+    ///   (`format_version`, `tokenizer_version`, `analysis`, `sqlite_version`,
+    ///   `sag2_rs_version`, …);
+    /// * `index_statistics` when the persisted statistics differ from the ones
+    ///   this handle loaded.
+    ///
+    /// # What the check cannot see
+    ///
+    /// Detection rests on SQLite's pager epoch (`PRAGMA data_version`), which
+    /// moves when the 16-byte database header region SQLite compares changes.
+    /// A whole-file copy or rename that lands with an identical header region —
+    /// the usual shape of a replacement made outside SQLite — therefore moves
+    /// nothing: the pager keeps its cache and the handle keeps serving the rows
+    /// it opened on.  The check also cannot tell a same-corpus rebuild by an
+    /// upgraded binary apart from a corpus change: the provenance rows differ
+    /// (`rust_index_metadata.<key>`), so it is refused exactly like a
+    /// replacement even though its answers would be the same; reopening the path
+    /// is the remedy in both cases.
     IndexReplaced {
-        /// The persisted fact that changed (`fingerprint`, a
-        /// `rust_index_metadata` key, or `index_statistics`).
+        /// The persisted fact that changed; see the variant docs for the full
+        /// vocabulary.
         field: String,
+    },
+    /// The file's identity could not be read while this handle was live.
+    ///
+    /// The pool retried once; the guard stays armed and its epoch is not
+    /// advanced, so the next query compares the file again rather than serving
+    /// it unverified.  Reopen the path if this persists; the raw SQLite cause
+    /// is kept.
+    IndexUnreadable {
+        /// What SQLite reported while reading the identity.
+        source: crate::SqliteError,
     },
     /// The lazy query pool could not open its readers.
     ///
@@ -174,6 +219,11 @@ impl std::fmt::Display for QueryError {
                 formatter,
                 "the index was rebuilt while this handle was open: {field} changed; \
                  reopen the path"
+            ),
+            QueryError::IndexUnreadable { source } => write!(
+                formatter,
+                "the index file's identity could not be read ({source}); the handle \
+                 stays guarded, retry or reopen the path"
             ),
             QueryError::Pool(error) => write!(formatter, "query pool: {error}"),
         }

@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -56,6 +57,9 @@ use crate::CorpusIndex;
 
 /// `rust_index_metadata.format_version` this build reads and writes.
 pub const FORMAT_VERSION: i64 = 1;
+
+/// Distinguishes concurrent recovery copies in the temp directory.
+static RECOVERY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// [`FORMAT_VERSION`] in the string form the provenance table stores.
 pub const FORMAT_VERSION_STR: &str = "1";
@@ -380,15 +384,22 @@ pub enum OpenError {
         /// The journal file that holds the interrupted transaction.
         journal: PathBuf,
     },
-    /// The file holds a SQLite database this build does not own.
+    /// The file is a SQLite database this build does not own.
     ///
     /// Building there would create the sag2 tables inside someone else's file
     /// and replace a same-shaped `metadata` row, so
     /// [`CorpusIndex::open`] refuses unless
     /// [`IndexOptions::force`](crate::IndexOptions::force) says to write there
-    /// deliberately.
+    /// deliberately.  Ownership is proved positively: the file must consist of
+    /// sag2 tables, carry `metadata`, `chunks`, `chunk_fts` and
+    /// `index_statistics` with the columns this build writes, and (for a file
+    /// with a hot journal) recover to such a schema on a private copy.  A file
+    /// with no tables at all is an empty database and is accepted.  The file is
+    /// left byte-identical.
     NotAnIndex {
-        /// The tables outside the sag2 schema, in name order.
+        /// The tables that failed the check, in name order; empty when the
+        /// file could not be verified (a hot journal it cannot be recovered
+        /// from).
         tables: Vec<String>,
     },
     /// The file behind a live handle was rebuilt as another index.
@@ -501,6 +512,12 @@ impl std::fmt::Display for OpenError {
                  rebuild it",
                 journal.display()
             ),
+            OpenError::NotAnIndex { tables } if tables.is_empty() => write!(
+                formatter,
+                "the file could not be verified as a sag2 index (a hot journal \
+                 hides its schema); refusing to write, use a new path or --force \
+                 to override"
+            ),
             OpenError::NotAnIndex { tables } => write!(
                 formatter,
                 "the file is a SQLite database this build does not own \
@@ -579,27 +596,15 @@ pub struct ExistingIndex {
     pub signature: Option<String>,
     /// Present when the index was written by this port.
     pub rust_metadata: Option<BTreeMap<String, String>>,
-    /// Every `sqlite_master` table, so a build can tell an index from an
-    /// unrelated database.  Empty when a hot journal short-circuits
-    /// [`inspect`]: the file is mid-write and cannot be read without writing.
-    pub tables: BTreeSet<String>,
-}
-
-impl ExistingIndex {
-    /// Tables this build does not own, in name order.
+    /// Every `sqlite_master` table.
     ///
-    /// Empty for a file with no tables and for an index this build wrote.  A
-    /// non-empty list means the file is someone else's database: building there
-    /// would add the sag2 tables inside it and replace a same-shaped `metadata`
-    /// row, which is what [`CorpusIndex::open`] refuses without
-    /// [`IndexOptions::force`].
-    fn foreign_tables(&self) -> Vec<String> {
-        self.tables
-            .iter()
-            .filter(|name| !is_index_table(name))
-            .cloned()
-            .collect()
-    }
+    /// This is the evidence the build's ownership check reads: a file is a
+    /// sag2 index only if every table is a sag2 table, the core tables are
+    /// present and their columns match (see [`CorpusIndex::open`]).  Empty for
+    /// a missing file and when a hot journal short-circuits [`inspect`]: the
+    /// file is mid-write and cannot be read without writing, so ownership for
+    /// such a file is proved on a recovered copy instead.
+    pub tables: BTreeSet<String>,
 }
 
 /// Whether `name` is a table of the sag2 schema, or SQLite's own bookkeeping.
@@ -618,6 +623,160 @@ fn is_index_table(name: &str) -> bool {
             | "rust_index_metadata"
             | "sqlite_sequence"
     ) || name.starts_with("chunk_fts_")
+}
+
+/// `chunks` columns for a materialised index (`build::build`).
+const CHUNKS_MATERIALISED: [&str; 9] = [
+    "id",
+    "document_id",
+    "title",
+    "heading",
+    "content",
+    "full_doc",
+    "spans",
+    "characters",
+    "source_id",
+];
+
+/// `chunks` columns for a `source_dir` index (`build::build`).
+const CHUNKS_CONTENTLESS: [&str; 9] = [
+    "id",
+    "document_id",
+    "title",
+    "heading",
+    "start_char",
+    "end_char",
+    "spans",
+    "characters",
+    "source_id",
+];
+
+/// The tables every sag2 index carries.
+const CORE_TABLES: [&str; 4] = ["metadata", "chunks", "chunk_fts", "index_statistics"];
+
+/// Whether `columns` is exactly `expected`, in order.
+fn has_columns(columns: &[String], expected: &[&str]) -> bool {
+    columns.len() == expected.len()
+        && columns
+            .iter()
+            .zip(expected)
+            .all(|(column, name)| column == name)
+}
+
+/// Whether `table` has the columns this build reads and writes for it.
+///
+/// Only the tables a build writes into are checked; the FTS5 shadow tables are
+/// FTS5's own layout, and a missing `rust_index_metadata` is a Python-built
+/// index this build may rebuild.
+fn has_index_columns(table: &str, columns: &[String]) -> bool {
+    match table {
+        "metadata" => has_columns(columns, &["signature"]),
+        "chunks" => {
+            has_columns(columns, &CHUNKS_MATERIALISED) || has_columns(columns, &CHUNKS_CONTENTLESS)
+        }
+        "chunk_fts" => has_columns(columns, &["title", "heading", "body"]),
+        "index_statistics" => has_columns(columns, &["signature", "data"]),
+        "rust_index_metadata" => has_columns(columns, &["key", "value"]),
+        "source_files" => has_columns(columns, &["document_id", "path", "sha256"]),
+        _ => true,
+    }
+}
+
+/// The tables that keep `path` from being a sag2 index; empty when it is one.
+///
+/// Ownership is proved **positively**, not by rejecting unknown names: the file
+/// must consist only of sag2 tables, carry the four core tables, and have each
+/// core table's columns equal to the schema this build reads and writes.  A
+/// user database whose only table is called `metadata` (or `chunks`) therefore
+/// fails here — every name it has is a sag2 name — instead of being accepted
+/// and having its `metadata` row replaced by a build.
+///
+/// A file with no tables at all is an empty SQLite database: there is nothing
+/// to replace, so a build may use it.
+fn not_an_index(path: &Path, tables: &BTreeSet<String>) -> Result<Vec<String>, OpenError> {
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let foreign: Vec<String> = tables
+        .iter()
+        .filter(|name| !is_index_table(name))
+        .cloned()
+        .collect();
+    if !foreign.is_empty() {
+        return Ok(foreign);
+    }
+    if CORE_TABLES.iter().any(|name| !tables.contains(*name)) {
+        // Our names without our schema: the file's own tables are the evidence.
+        return Ok(tables.iter().cloned().collect());
+    }
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for table in tables {
+        let mut statement = db.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?;
+        let columns: Vec<String> = statement
+            .query_map([table], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        if !has_index_columns(table, &columns) {
+            return Ok(vec![table.clone()]);
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// The tables that keep an existing file from being a sag2 index, or `None`
+/// when it is one.
+///
+/// A hot journal short-circuits [`inspect`]'s table list — the file is mid-write
+/// and rolling the journal back is itself a write — so the verdict for such a
+/// file is taken on a private copy (see [`hot_journal_verdict`]).  An empty
+/// table list means "could not be verified", which is also a refusal.
+fn refusal_for(path: &Path, existing: &ExistingIndex) -> Result<Option<Vec<String>>, OpenError> {
+    if existing.hot_journal.is_some() {
+        return Ok(hot_journal_verdict(path));
+    }
+    not_an_index(path, &existing.tables).map(|tables| (!tables.is_empty()).then_some(tables))
+}
+
+/// The ownership verdict for a file whose journal is hot.
+///
+/// SQLite only plays a hot journal back on a write-capable open, and the
+/// caller's file must not be written.  A private copy of `<path>` and its
+/// journal is opened write-capable instead: playback recovers exactly the state
+/// the rebuild would start from, and the original keeps its bytes whether the
+/// answer is yes or no — a foreign database is refused byte-identical even with
+/// a hot journal beside it.
+///
+/// A copy that cannot be made or recovered fails closed
+/// (`Some(vec![])`: "could not be verified") rather than risking the write.
+fn hot_journal_verdict(path: &Path) -> Option<Vec<String>> {
+    let directory = std::env::temp_dir().join(format!(
+        "sag2-index-verify-{}-{}",
+        std::process::id(),
+        RECOVERY_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let copy = directory.join("index.sqlite");
+    // Every failure here is "could not verify": the file is refused, not
+    // written.  A path-specific I/O error would add nothing a caller could act
+    // on (a clean rebuild into the same index stays the remedy).
+    let verdict = (|| -> Option<Vec<String>> {
+        std::fs::create_dir(&directory).ok()?;
+        std::fs::copy(path, &copy).ok()?;
+        std::fs::copy(journal_path(path), journal_path(&copy)).ok()?;
+        {
+            let db = Connection::open(&copy).ok()?;
+            // A write-capable open plays the journal back before the first
+            // statement; `BEGIN IMMEDIATE` asks for the write lock explicitly
+            // instead of relying on which read touches the pager first.
+            db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").ok()?;
+        }
+        let facts = read_index_facts(&copy).ok()?;
+        not_an_index(&copy, &facts.tables).ok()
+    })();
+    let _ = std::fs::remove_dir_all(&directory);
+    match verdict {
+        Some(tables) if tables.is_empty() => None,
+        Some(tables) => Some(tables),
+        None => Some(Vec::new()),
+    }
 }
 
 /// Everything a live handle validated about the file at open, re-checked when
@@ -1045,6 +1204,16 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
             ..ExistingIndex::default()
         });
     }
+    read_index_facts(path)
+}
+
+/// The facts of a file whose journal is not hot.
+///
+/// Split from [`inspect`] so the ownership check can read a *recovered copy*
+/// directly: on a copy SQLite has already played the journal back, and asking
+/// [`is_hot_journal`] again would re-classify a torn header the same way and
+/// hide the table list the check needs.
+fn read_index_facts(path: &Path) -> Result<ExistingIndex, OpenError> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tables: BTreeSet<String> = db
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
@@ -1172,12 +1341,15 @@ impl CorpusIndex {
         // An unrelated SQLite file is not an index output: writing there adds
         // the sag2 tables inside the user's database and replaces a same-shaped
         // `metadata` row.  Only the writing decisions are guarded (reusing an
-        // index only reads its own tables), and a hot journal short-circuits
-        // `inspect`'s table list, because rolling it back is itself a write.
+        // index only reads its own tables).  Ownership is proved positively —
+        // sag2 tables only, the core schema present, the columns this build
+        // writes — so a user file whose only table is called `metadata` is
+        // refused; a hot journal is decided on a recovered copy, because the
+        // table list cannot be read from the mid-write file itself and the
+        // original must stay byte-identical either way.
         if !options.force && matches!(decision, Decision::Build | Decision::Rebuild(_)) {
-            let foreign = existing.foreign_tables();
-            if !foreign.is_empty() {
-                return Err(OpenError::NotAnIndex { tables: foreign });
+            if let Some(tables) = refusal_for(path, &existing)? {
+                return Err(OpenError::NotAnIndex { tables });
             }
         }
         // P-8: a build returns the statistics it just wrote, so the read-only

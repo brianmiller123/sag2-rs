@@ -26,6 +26,7 @@ use sag2_json::{compact_json, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::pool::Session;
 use crate::retrieve::{QueryError, RankRequest, RankedRow};
 use crate::CorpusIndex;
 
@@ -300,6 +301,16 @@ impl NamePattern {
         }
         None
     }
+
+    /// Whether any position starts an alias match.
+    ///
+    /// [`CorpusIndex::repair_names`] uses this to decide whether the repair can
+    /// change the text at all: with no match it returns the input unchanged, so
+    /// it needs no guarded snapshot; with a match every replacement probes the
+    /// file through one.
+    fn matches(&self, characters: &[char]) -> bool {
+        (0..characters.len()).any(|start| self.match_at(characters, start).is_some())
+    }
 }
 
 impl CorpusIndex {
@@ -311,7 +322,21 @@ impl CorpusIndex {
 
     /// `self.frequency(term)` (`sag2.py:582-591`), memoised in the statistics
     /// map the reference mutates in place.
+    ///
+    /// The memo is checked **after** the pool's identity guard, not before:
+    /// every entry is an open-time fact about the corpus this handle opened on,
+    /// so serving it ahead of the guard is exactly the mixed state the guard
+    /// exists to prevent (a term of corpus A answered `Ok` from the memo while
+    /// the file held corpus B).  The guard is one snapshot for the whole call;
+    /// a memo hit adds no SQL, and the burst callers below share one guard
+    /// across their probes.
     pub fn frequency(&self, term: &str) -> Result<i64, QueryError> {
+        let mut session = self.pool.session()?;
+        self.frequency_in(&mut session, term)
+    }
+
+    /// [`frequency`](Self::frequency) inside an already-guarded snapshot.
+    fn frequency_in(&self, session: &mut Session<'_>, term: &str) -> Result<i64, QueryError> {
         if let Some(count) = self
             .frequencies
             .lock()
@@ -320,7 +345,7 @@ impl CorpusIndex {
         {
             return Ok(*count);
         }
-        let count = self.pool.frequency(term)?;
+        let count = session.frequency(term)?;
         self.frequencies
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -337,7 +362,7 @@ impl CorpusIndex {
         let excluded_json = compact_json(&Value::Array(
             excluded.iter().copied().map(Value::Int).collect(),
         ));
-        self.pool.has_match(expression, &excluded_json)
+        self.pool.session()?.has_match(expression, &excluded_json)
     }
 
     /// `self.repair_names(text, excluded)` (`sag2.py:403-421`).
@@ -346,8 +371,32 @@ impl CorpusIndex {
     /// `str.casefold()`; a match whose tokenised form is present in the corpus
     /// is returned unchanged; and the target only replaces the source when the
     /// target's own tokenised form is present.
+    ///
+    /// The alias pattern is compiled from the statistics loaded at open and
+    /// never rebuilt.  It can only change the output when a name actually
+    /// matches, and every replacement probes the file (`has_match`) — so the
+    /// guarded snapshot is opened at the first match.  A query with no alias
+    /// returns its input unchanged without a snapshot (nothing corpus-derived is
+    /// served), while a match is decided entirely inside one.
     pub fn repair_names(
         &self,
+        text: &str,
+        excluded: &BTreeSet<i64>,
+    ) -> Result<String, ExpansionError> {
+        let Some(pattern) = self.name_pattern() else {
+            return Ok(text.to_owned());
+        };
+        let characters: Vec<char> = text.chars().collect();
+        if !pattern.matches(&characters) {
+            return Ok(text.to_owned());
+        }
+        let mut session = self.pool.session()?;
+        self.repair_names_in(&mut session, text, excluded)
+    }
+
+    fn repair_names_in(
+        &self,
+        session: &mut Session<'_>,
         text: &str,
         excluded: &BTreeSet<i64>,
     ) -> Result<String, ExpansionError> {
@@ -368,7 +417,7 @@ impl CorpusIndex {
             let end = index + length;
             let source = &text[offsets[index]..offsets[end]];
             repaired.push_str(&text[cursor..offsets[index]]);
-            repaired.push_str(&self.replacement(source, excluded)?);
+            repaired.push_str(&self.replacement(session, source, excluded)?);
             cursor = offsets[end];
             index = end;
         }
@@ -379,10 +428,15 @@ impl CorpusIndex {
     /// The `replace` callback of `sag2.py:405-416`.
     fn replacement(
         &self,
+        session: &mut Session<'_>,
         source: &str,
         excluded: &BTreeSet<i64>,
     ) -> Result<String, ExpansionError> {
-        if self.has_match(&quote_term(&tokenized_phrase(self, source)?), excluded)? {
+        if self.has_match_in(
+            session,
+            &quote_term(&tokenized_phrase(self, source)?),
+            excluded,
+        )? {
             return Ok(source.to_owned());
         }
         let target = self
@@ -390,11 +444,28 @@ impl CorpusIndex {
             .aliases
             .get(&sag2_core::casefold(source))
             .ok_or_else(|| ExpansionError::UnknownAlias(source.to_owned()))?;
-        if self.has_match(&quote_term(&tokenized_phrase(self, target)?), excluded)? {
+        if self.has_match_in(
+            session,
+            &quote_term(&tokenized_phrase(self, target)?),
+            excluded,
+        )? {
             Ok(target.clone())
         } else {
             Ok(source.to_owned())
         }
+    }
+
+    /// [`has_match`](Self::has_match) inside an already-guarded snapshot.
+    fn has_match_in(
+        &self,
+        session: &mut Session<'_>,
+        expression: &str,
+        excluded: &BTreeSet<i64>,
+    ) -> Result<bool, QueryError> {
+        let excluded_json = compact_json(&Value::Array(
+            excluded.iter().copied().map(Value::Int).collect(),
+        ));
+        session.has_match(expression, &excluded_json)
     }
 
     /// `sag2.py:420-421`: `match_query(self.repair_names(query, set()))`.
@@ -425,12 +496,19 @@ impl CorpusIndex {
     /// seeds.  The "already in the query" filter is per profile (the
     /// module-private `term_in_query`) and the reference profile's rule is
     /// byte-identical to `sag2.py:585-663`.
+    ///
+    /// One guarded snapshot covers the whole call, including the memo filter
+    /// and every `frequency` probe: the statistics this function scores with
+    /// and the counts it probes must describe the same corpus, and the probes
+    /// cost one epoch sample for the burst rather than one each.  A call that
+    /// only reads the memo is still guarded — it returns corpus-derived terms.
     pub fn expansion_terms(
         &self,
         query: &str,
         seeds: &[Seed],
         limit: usize,
     ) -> Result<Vec<ExpansionTerm>, ExpansionError> {
+        let mut session = self.pool.session()?;
         let sentences: Vec<Vec<&str>> = seeds
             .iter()
             .map(|seed| names::sentences(&seed.content))
@@ -465,7 +543,7 @@ impl CorpusIndex {
             // more than the spawn.
             let mut counts: Vec<i64> = Vec::with_capacity(terms.len());
             for term in &terms {
-                counts.push(self.pool.frequency(term)?);
+                counts.push(self.frequency_in(&mut session, term)?);
             }
             let mut frequencies = self
                 .frequencies
@@ -542,7 +620,7 @@ impl CorpusIndex {
                     if !original.contains(term) {
                         continue;
                     }
-                    let frequency = self.frequency(term)?;
+                    let frequency = self.frequency_in(&mut session, term)?;
                     let ratio = (self.statistics.total - frequency) as f64 + 0.5;
                     context += (1.0 + ratio / (frequency as f64 + 0.5)).ln();
                 }
@@ -562,7 +640,7 @@ impl CorpusIndex {
                         0.0
                     };
             for (term, term_frequency) in &counts {
-                let document_frequency = self.frequency(term)?;
+                let document_frequency = self.frequency_in(&mut session, term)?;
                 let term_tokens = self.tokenize(term)?;
                 if term_in_query(
                     self.profile(),
@@ -631,6 +709,11 @@ impl CorpusIndex {
     }
 
     /// `sag2.py:665-754` `retrieve_expansion`.
+    ///
+    /// One guarded snapshot covers the whole hop: every per-term `has_match`,
+    /// the alias repair and the per-term ranking reads happen inside the
+    /// transcript the identity was verified in, and the burst costs one epoch
+    /// sample instead of one per statement.
     pub fn retrieve_expansion(
         &self,
         expression: &str,
@@ -638,19 +721,20 @@ impl CorpusIndex {
         excluded: &BTreeSet<i64>,
         limit: usize,
     ) -> Result<(Vec<ExpansionHit>, Vec<ExpansionQuery>), ExpansionError> {
+        let mut session = self.pool.session()?;
         // `sag2.py:666-690`: repair and title grounding, on copies.
         let mut resolved: Vec<ExpansionTerm> = Vec::with_capacity(terms.len());
         for item in terms {
             let mut term = item.clone();
             let original = item.name.clone().unwrap_or_else(|| item.term.clone());
-            if !self.has_match(&quote_term(&term.term), excluded)? {
-                let repaired = self.repair_names(&original, excluded)?;
+            if !self.has_match_in(&mut session, &quote_term(&term.term), excluded)? {
+                let repaired = self.repair_names_in(&mut session, &original, excluded)?;
                 if repaired != original {
                     term.term = tokenized_phrase(self, &repaired)?;
                 }
             }
             if term.kind == ExpansionKind::NamePhrase
-                && !self.has_match(&quote_term(&term.term), excluded)?
+                && !self.has_match_in(&mut session, &quote_term(&term.term), excluded)?
             {
                 let words: Vec<String> = term.term.split_whitespace().map(str::to_owned).collect();
                 let mut matches: Vec<Vec<String>> = Vec::new();
@@ -666,7 +750,7 @@ impl CorpusIndex {
                     right.len().cmp(&left.len()).then_with(|| left.cmp(right))
                 }) {
                     let grounded = grounded.join(" ");
-                    if self.has_match(&quote_term(&grounded), excluded)? {
+                    if self.has_match_in(&mut session, &quote_term(&grounded), excluded)? {
                         term.term = grounded;
                     }
                 }
@@ -696,7 +780,7 @@ impl CorpusIndex {
         // threshold kept both corpora non-regressing.
         let mut lists: Vec<Vec<RankedRow>> = Vec::with_capacity(resolved.len());
         for term in &resolved {
-            lists.push(self.pool.retrieve_rows(&request, Some(&term.term))?);
+            lists.push(session.retrieve_rows(&request, Some(&term.term))?);
         }
         let mut queries: Vec<ExpansionQuery> = resolved
             .iter()
@@ -742,7 +826,7 @@ impl CorpusIndex {
             .iter()
             .map(|(_, _, row)| (row.id, row.score))
             .collect();
-        let materialised = self.pool.materialize(&ranked)?;
+        let materialised = session.materialize(&ranked)?;
         let mut hits: Vec<ExpansionHit> = Vec::with_capacity(materialised.len());
         for ((position, rank, row), hit) in selected.into_iter().zip(materialised) {
             queries[position].selected.push(Selected {

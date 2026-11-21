@@ -1,10 +1,25 @@
 //! A hot rollback journal is a rebuild, not a read error.
 //!
-//! The hot state is a **real** interrupted transaction: an index is built,
-//! opened read-write, and left mid-`BEGIN IMMEDIATE` while `<db>` and
-//! `<db>-journal` are copied to a new directory.  No hand-written magic header
-//! is involved, so the fixture is the state a crash leaves — only the crash is
-//! replaced by a copy.
+//! Two kinds of fixture back the classifier:
+//!
+//! * the **real** interrupted transaction (`interrupt`): an index is built,
+//!   opened read-write, and left mid-`BEGIN IMMEDIATE` while `<db>` and
+//!   `<db>-journal` are copied to a new directory.  Nothing is hand-written —
+//!   the pair is the state a crash leaves, only the crash is replaced by a
+//!   copy — and it is what the rebuild tests replay;
+//! * the **classified header** cases: a copy of a clean index with a journal of
+//!   1..7 bytes of SQLite's magic, a full-length non-magic header, or a
+//!   zero-first-byte journal.  These headers *are* hand-written, because a
+//!   crash cannot be asked to tear a header to an exact length.  They are
+//!   sound for the classifier's contract, which reads exactly one byte
+//!   (`open.rs::is_hot_journal`), but only the 1-byte case is also replayed
+//!   through a rebuild — the longer non-magic ones are refused or ignored by
+//!   SQLite itself, so they pin classification rather than recovery.
+//!
+//! A refused write on a hot file is decided on a recovered private copy
+//! (`open.rs::hot_journal_verdict`), so a foreign database with a hot journal
+//! is refused with its database *and* journal bytes unchanged
+//! (`foreign_database.rs`).
 
 use std::fs;
 use std::io::Read;

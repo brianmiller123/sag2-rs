@@ -13,9 +13,16 @@
 #      the two binaries never overwrite each other. When both revisions are the
 #      same the head side gets a `-head` suffix, giving the self-comparison two
 #      independent checkouts, target dirs and processes.
-#   3. Copies crates/sag2-bench into each worktree (it does not exist at old
-#      revisions) and inserts its workspace member line. The insertion is
-#      verified; a silent miss would build the wrong crate.
+#   3. Uses each revision's *own* crates/sag2-bench when that revision ships
+#      one, and copies the invoking checkout's crate only into a revision that
+#      does not. A revision's harness must compile against that revision's
+#      library: copying head's harness into base makes the pair unmeasurable as
+#      soon as a public API the harness uses changes (a new `IndexOptions` field
+#      fails the base build with `E0560`), and it would also measure head's
+#      harness against base's library on one side and base's against base's on
+#      the other. When the crate is copied, its workspace member line is
+#      inserted too. The member line is verified either way; a silent miss would
+#      build the wrong crate.
 #   4. Builds both offline in release mode and runs an identical command matrix
 #      against each binary, with every input path absolute and taken from that
 #      revision's own worktree.
@@ -151,11 +158,21 @@ prepare_rev() {
 	git worktree add --detach "$wt" "$sha" >/dev/null ||
 		{ EXIT_CODE=4 die "git worktree add failed: $wt $sha"; }
 
-	# `cp -a src dst/` nests when dst/src already exists (the head worktree has
-	# the committed crate), so remove the destination first.
-	rm -rf "$wt/crates/sag2-bench"
-	cp -a "$repo_root/crates/sag2-bench" "$wt/crates/" ||
-		{ EXIT_CODE=4 die "copying crates/sag2-bench into $wt failed"; }
+	# A revision that ships `crates/sag2-bench` is measured with its own harness:
+	# its crate may use public API that only its own library has (`IndexOptions`
+	# gained `force` in the L1 commit, which makes head's harness fail the base
+	# build with E0560). Copy the invoking checkout's crate only into a revision
+	# that does not ship one, and never overwrite a shipped crate.
+	if [ -f "$wt/crates/sag2-bench/Cargo.toml" ]; then
+		printf 'ab.sh: %s ships crates/sag2-bench; using its own harness\n' \
+			"${sha:0:12}" >&2
+	else
+		# `cp -a src dst/` nests when dst/src already exists, so remove the
+		# destination first.
+		rm -rf "$wt/crates/sag2-bench"
+		cp -a "$repo_root/crates/sag2-bench" "$wt/crates/" ||
+			{ EXIT_CODE=4 die "copying crates/sag2-bench into $wt failed"; }
+	fi
 
 	if ! grep -q '"crates/sag2-bench"' "$wt/Cargo.toml"; then
 		awk '

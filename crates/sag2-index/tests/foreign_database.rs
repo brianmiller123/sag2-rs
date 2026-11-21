@@ -4,15 +4,30 @@
 //! The build creates its tables with `CREATE TABLE IF NOT EXISTS` and replaces
 //! every `metadata` row, so pointing it at an unrelated database added a whole
 //! index inside the user's file and could overwrite a same-shaped `metadata`
-//! table.  A database holding tables outside the sag2 schema is refused unless
+//! table.  Ownership is then proved **positively** — sag2 tables only, the core
+//! schema present, the columns this build writes — so a user database whose
+//! only table is called `metadata` (or `chunks`) is refused, not accepted
+//! because every name it has is a sag2 name.  A hot journal hides the table
+//! list from `inspect`, so that case is decided on a recovered private copy;
+//! either way the file is left byte-identical unless
 //! [`IndexOptions::force`] (`--force`) says to write there deliberately.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use sag2_index::{CorpusIndex, Document, IndexOptions, OpenAction, OpenError, RebuildPolicy};
+
+/// SQLite's rollback-journal magic (`pager.c`): a journal whose first byte is
+/// non-zero is hot to SQLite's one-byte test.
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+fn journal_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-journal");
+    PathBuf::from(name)
+}
 
 fn documents() -> Vec<Document<'static>> {
     vec![
@@ -168,4 +183,152 @@ fn the_force_flag_adds_the_index_to_the_foreign_database() {
         signature.contains("corpus-fingerprint"),
         "the index replaced the metadata row: {signature}"
     );
+}
+
+/// The user's database with **only** a table that carries a sag2 name.
+///
+/// Every name here is a sag2 name, so an exclusion-by-name check finds nothing
+/// foreign and the old guard let the build run: `DELETE FROM metadata` replaced
+/// the user's row.  The positive check refuses it.
+fn lone_metadata(path: &Path) {
+    let db = Connection::open(path).expect("create the user's database");
+    db.execute_batch(
+        "CREATE TABLE metadata (signature TEXT NOT NULL);
+         INSERT INTO metadata VALUES ('my own signature');",
+    )
+    .expect("the user's schema");
+}
+
+/// Assert the user's row is still exactly what they wrote.
+fn assert_user_row_intact(path: &Path, select: &str, expected: &str) {
+    let db = Connection::open(path).expect("reopen the user's database");
+    let found: String = db
+        .query_row(select, [], |row| row.get(0))
+        .expect("the user's row");
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_lone_sag2_named_table_is_not_an_index() {
+    // Every name here is a sag2 name, so an exclusion-by-name check finds
+    // nothing foreign and the old guard let the build run: `DELETE FROM
+    // metadata` replaced the user's row.  The positive check refuses both
+    // shapes because neither is *positively* an index (no core schema).
+    for (table, create, select) in [
+        (
+            "metadata",
+            "CREATE TABLE metadata (signature TEXT NOT NULL);
+             INSERT INTO metadata VALUES ('my own signature');",
+            "SELECT signature FROM metadata",
+        ),
+        (
+            "chunks",
+            "CREATE TABLE chunks (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO chunks VALUES (1, 'keep me');",
+            "SELECT body FROM chunks",
+        ),
+    ] {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("user.db");
+        {
+            let db = Connection::open(&path).expect("create the user's database");
+            db.execute_batch(create).expect("the user's schema");
+        }
+        let before = fs::read(&path).expect("the database bytes");
+
+        match CorpusIndex::open(
+            &path,
+            &documents(),
+            "corpus-fingerprint",
+            // `Always` reaches the ownership check for both shapes; under
+            // `OnCorpusChange` a lone `chunks` table is refused one step
+            // earlier (`ForeignDatabase`, no `metadata` row) instead.
+            options(RebuildPolicy::Always),
+        ) {
+            Err(OpenError::NotAnIndex { tables }) => {
+                assert_eq!(tables, vec![table.to_owned()], "a lone {table} table")
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok((_, outcome)) => panic!("a lone {table} table must be refused, got {outcome:?}"),
+        }
+
+        assert_eq!(
+            fs::read(&path).expect("the database bytes after the refusal"),
+            before,
+            "a refused build must not touch the database"
+        );
+        let expected = if table == "metadata" {
+            "my own signature"
+        } else {
+            "keep me"
+        };
+        assert_user_row_intact(&path, select, expected);
+    }
+}
+
+#[test]
+fn a_hot_journal_does_not_hide_a_foreign_database() {
+    // `inspect` cannot read a hot file's tables, and rolling the journal back
+    // is a write the refusal must not perform on someone else's file.  The
+    // verdict is taken on a private recovered copy instead, so the original
+    // stays byte-identical with its journal.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("user.db");
+    lone_metadata(&path);
+    let journal = journal_path(&path);
+    fs::write(&journal, JOURNAL_MAGIC).expect("write the hot journal");
+    let database_before = fs::read(&path).expect("the database bytes");
+    let journal_before = fs::read(&journal).expect("the journal bytes");
+
+    match CorpusIndex::open(
+        &path,
+        &documents(),
+        "corpus-fingerprint",
+        options(RebuildPolicy::OnCorpusChange),
+    ) {
+        Err(OpenError::NotAnIndex { tables }) => assert_eq!(tables, vec!["metadata".to_owned()]),
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok((_, outcome)) => panic!("a hot foreign database must be refused, got {outcome:?}"),
+    }
+
+    assert_eq!(
+        fs::read(&path).expect("the database bytes after the refusal"),
+        database_before,
+        "a refused build must not roll the user's journal back"
+    );
+    assert_eq!(
+        fs::read(&journal).expect("the journal after the refusal"),
+        journal_before,
+        "a refused build must not touch the journal"
+    );
+    assert_user_row_intact(&path, "SELECT signature FROM metadata", "my own signature");
+}
+
+#[test]
+fn an_index_this_build_wrote_is_not_refused() {
+    // The positive check must accept the schema it wrote: same corpus, another
+    // fingerprint is a rebuild decision, and the file passes ownership.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("index.sqlite");
+    let (first, _) = CorpusIndex::open(
+        &path,
+        &documents(),
+        "corpus-fingerprint",
+        options(RebuildPolicy::Always),
+    )
+    .expect("build the index");
+    drop(first);
+
+    let (index, outcome) = CorpusIndex::open(
+        &path,
+        &documents(),
+        "another-fingerprint",
+        options(RebuildPolicy::OnCorpusChange),
+    )
+    .expect("an index this build wrote is not a foreign database");
+    assert_eq!(outcome.action, OpenAction::Rebuilt);
+    assert!(!index
+        .retrieve("\"alpha\"", &BTreeSet::new(), 10, None)
+        .expect("the rebuilt index answers")
+        .is_empty());
 }

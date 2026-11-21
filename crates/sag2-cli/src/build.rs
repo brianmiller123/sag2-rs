@@ -20,8 +20,8 @@ pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--index-workers <n>] [--force]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 8.  It \
 changes build throughput only, never the inserted rows.  --force lets the build add \
-the sag2 tables to an existing SQLite database whose tables are not part of the sag2 \
-schema (a mistyped --output).  Without it such a file is refused and left untouched.";
+the sag2 tables to an existing SQLite database that is not a sag2 index (a mistyped \
+--output).  Without it such a file is refused and left byte for byte untouched.";
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.
