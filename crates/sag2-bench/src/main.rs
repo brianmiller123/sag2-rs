@@ -42,6 +42,7 @@ mod dump;
 mod metrics;
 mod query;
 mod recall;
+mod search_dump;
 mod stats;
 
 use std::fs;
@@ -59,6 +60,7 @@ commands:\n  \
 build  (--input <jsonl|dir> | --synthetic docs=N,words=M[,seed=S]) --output <dir> [options]\n  \
 query  --index <path> --queries <tsv> [options]\n  \
 dump   --index <path> --queries <tsv> [--limit N] [--max-hops 0|1]\n  \
+search-dump --index <path> --queries <tsv> --judge parity [options]\n  \
 recall --index <path> --qrels <tsv> [options]\n\n\
 Run `sag2-bench <command> --help` for a command's options.";
 
@@ -110,6 +112,7 @@ fn dispatch() -> Result<(), Failure> {
         "build" => build(&args[1..]),
         "query" => query::run(&args[1..]),
         "dump" => dump::run(&args[1..]),
+        "search-dump" => search_dump::run(&args[1..]),
         "recall" => recall::run(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");

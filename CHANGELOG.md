@@ -42,6 +42,24 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   counts and strings are exact; every float is compared by `f64` bits with ULP
   distance on mismatch. `--prune-corpus` adds a corpus that makes the pruning
   branch accept and asserts that decision. Both flags default off (`#Q-1`).
+- `sag2-bench search-dump` — a TSV dump of the judge loop under a shared
+  deterministic judge (`--judge parity`): `baseline` ids, the final
+  `candidates` with `hop`/`jev_score`/`fusion_score`/`previous_jev_score`,
+  every `RetrievalTrace` and `JudgeTrace` field as compact JSON, `usage` and
+  `algorithm`, with `--max-hops 0..=2`, `--candidate-k`, `--seed-k` and
+  `--expansion-term-limit`. It writes the `term_scores` key set the reference's
+  `expansion_terms` record carries (no `idf`; Q-1 compares that factor) and the
+  error identity of a failed search. `sag2-cli` output is untouched (`#Q-2`).
+- `tools/differential/run.py --with-judge` / `--max-hops` — a judge-loop
+  differential: the port's `sag2-bench search-dump` against `search_sag2`
+  driven in-process by a duck-typed judge with only `score`
+  (`judge_reference.py`). Both judges compute
+  `(sum(utf8(title + "\n" + content)) % 997) / 997.0` as `"parity-stub"`, so
+  `jev_score`, `ranked()`, the pool, the hop-2 split and the DPP head are
+  directly diffable. Every id list is exact and every number is compared by
+  `f64` bits; the corpus fingerprint is asserted before each configuration's
+  reference run. The matrix is `max_hops {0,1,2}` × the reference's defaults ×
+  one non-default parameter set, over the five seeds. Defaults off (`#Q-2`).
 
 - `CorpusIndex::warm()` — open the index's lazy query pool explicitly.
   `open_readonly` and `open_recorded` call it before returning, so an index

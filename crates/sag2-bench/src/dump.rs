@@ -432,7 +432,7 @@ fn dump_query(
 /// The differential comparator compares identities, not two languages' error
 /// spellings, so this vocabulary is the port's half of the contract; the
 /// reference driver maps its exceptions onto the same names.
-fn query_class(error: &QueryError) -> &'static str {
+pub(crate) fn query_class(error: &QueryError) -> &'static str {
     match error {
         QueryError::Sqlite(_) => "sqlite",
         QueryError::InvalidRankStats => "invalid_rank_stats",
@@ -445,7 +445,7 @@ fn query_class(error: &QueryError) -> &'static str {
     }
 }
 
-fn expansion_class(error: &ExpansionError) -> &'static str {
+pub(crate) fn expansion_class(error: &ExpansionError) -> &'static str {
     match error {
         ExpansionError::Query(inner) => query_class(inner),
         ExpansionError::UnknownAlias(_) => "unknown_alias",
@@ -492,7 +492,12 @@ fn emit_row(out: &mut impl Write, qid: &str, item: &str, rank: usize, hit: &Hit)
     )
 }
 
-fn emit(out: &mut impl Write, qid: &str, item: &str, fields: &[String]) -> io::Result<()> {
+pub(crate) fn emit(
+    out: &mut impl Write,
+    qid: &str,
+    item: &str,
+    fields: &[String],
+) -> io::Result<()> {
     write!(out, "{}\t{}", escape(qid), escape(item))?;
     for field in fields {
         write!(out, "\t{}", escape(field))?;
@@ -500,18 +505,18 @@ fn emit(out: &mut impl Write, qid: &str, item: &str, fields: &[String]) -> io::R
     writeln!(out)
 }
 
-fn float(value: f64) -> String {
+pub(crate) fn float(value: f64) -> String {
     // `{:?}` is Rust's shortest round-trip representation: parsing it back
     // yields the same bits, which is what the comparator needs.
     format!("{value:?}")
 }
 
-fn io_text(error: io::Error) -> String {
+pub(crate) fn io_text(error: io::Error) -> String {
     format!("cannot write the dump: {error}")
 }
 
 /// Escape a field so a tab, newline or backslash survives the row layout.
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {

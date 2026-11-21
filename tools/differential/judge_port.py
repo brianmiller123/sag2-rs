@@ -1,0 +1,217 @@
+"""Port side of the judge-loop differential: drive `sag2-bench search-dump`.
+
+The dump is a development surface (`crates/sag2-bench/src/search_dump.rs`);
+parsing it back into the same record shape `judge_reference` produces lets the
+comparator work on values, not on two text formats.  Floats were written with
+Rust's `{:?}` (shortest round-trip), so `float()` recovers the exact bits, and
+trace records were written with `sag2_json::compact_json`, so `json.loads`
+recovers the same value types the reference's dicts hold (ints, floats,
+strings, lists, objects).
+
+`# corpus_fingerprint` is the fingerprint the index's `metadata.signature`
+certifies; the harness asserts it against the corpus it built before the
+reference side runs.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+# The `#` keys the judge stage trusts; `compare_judge` checks them against the
+# driver's parameters and the corpus fingerprint.
+HEADER_KEYS = (
+    "judge",
+    "corpus_fingerprint",
+    "max_hops",
+    "candidate_k",
+    "seed_k",
+    "expansion_term_limit",
+)
+
+TRACE_ITEMS = {"trace.retrieval": "retrieval", "trace.judge": "judge"}
+
+
+class PortError(RuntimeError):
+    """The port dump failed; the harness cannot compare anything."""
+
+
+def unescape(text: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if character != "\\":
+            out.append(character)
+            index += 1
+            continue
+        following = text[index + 1] if index + 1 < len(text) else ""
+        if following == "t":
+            out.append("\t")
+        elif following == "n":
+            out.append("\n")
+        elif following == "r":
+            out.append("\r")
+        elif following == "\\":
+            out.append("\\")
+        else:
+            out.append("\\")
+            out.append(following)
+        index += 2
+    return "".join(out)
+
+
+def dump(
+    bench: Path,
+    index: Path,
+    queries: Path,
+    max_hops: int,
+    config: dict,
+    query_text: dict[str, str] | None = None,
+) -> dict:
+    completed = subprocess.run(
+        [
+            str(bench),
+            "search-dump",
+            "--index",
+            str(index),
+            "--queries",
+            str(queries),
+            "--judge",
+            "parity",
+            "--max-hops",
+            str(max_hops),
+            "--candidate-k",
+            str(config["candidate_k"]),
+            "--seed-k",
+            str(config["seed_k"]),
+            "--expansion-term-limit",
+            str(config["expansion_term_limit"]),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if completed.returncode != 0:
+        raise PortError(
+            f"sag2-bench search-dump exited {completed.returncode}: "
+            f"{(completed.stderr or completed.stdout).strip()}"
+        )
+    return parse(completed.stdout, query_text)
+
+
+def _record(qid: str, query: str) -> dict:
+    return {
+        "qid": qid,
+        "query": query,
+        "error": None,
+        "baseline": [],
+        "candidates": [],
+        "trace": [],
+        "usage": None,
+        "algorithm": None,
+    }
+
+
+def _error(payload: list[str]) -> dict:
+    if len(payload) != 2:
+        raise PortError(f"an error row needs a class and a detail, found {payload!r}")
+    return {"class": payload[0], "detail": payload[1]}
+
+
+def parse(text: str, queries: dict[str, str] | None = None) -> dict:
+    """Parse the dump TSV into `{"queries": {qid: record}, "meta": header}`."""
+    records: dict[str, dict] = {}
+    meta: dict[str, str] = {}
+    queries = queries or {}
+    for line in text.splitlines():
+        if not line:
+            continue
+        if line.startswith("#"):
+            key, _, value = line[1:].strip().partition(" ")
+            if key in HEADER_KEYS:
+                meta[key] = value.strip()
+            continue
+        fields = [unescape(field) for field in line.split("\t")]
+        if len(fields) < 2:
+            raise PortError(f"dump row has no item column: {line!r}")
+        qid, item, payload = fields[0], fields[1], fields[2:]
+        record = records.setdefault(qid, _record(qid, queries.get(qid, "")))
+        try:
+            apply(record, item, payload)
+        except (IndexError, ValueError) as error:
+            raise PortError(f"dump row malformed ({item}): {line!r}: {error}") from error
+    missing = [key for key in HEADER_KEYS if key not in meta]
+    if missing:
+        raise PortError(f"dump header is missing {missing}")
+    for qid, record in records.items():
+        if record["error"] is not None:
+            continue
+        absent = [
+            field
+            for field in ("usage", "algorithm")
+            if record[field] is None
+        ]
+        if absent:
+            raise PortError(
+                f"query {qid!r} is missing the {', '.join(absent)} row(s); "
+                "the dump is incomplete"
+            )
+    return {"queries": records, "meta": meta}
+
+
+def apply(record: dict, item: str, payload: list[str]) -> None:
+    if item == "baseline":
+        record["baseline"].append(
+            {
+                "rank": int(payload[0]),
+                "id": int(payload[1]),
+                "document_id": int(payload[2]),
+            }
+        )
+    elif item == "candidate":
+        record["candidates"].append(
+            {
+                "rank": int(payload[0]),
+                "id": int(payload[1]),
+                "document_id": int(payload[2]),
+                "hop": int(payload[3]),
+                "jev_score": float(payload[4]),
+                "fusion_score": float(payload[5]),
+                "previous_jev_score": (
+                    None if payload[6] == "null" else float(payload[6])
+                ),
+            }
+        )
+    elif item in TRACE_ITEMS:
+        position = int(payload[0])
+        if position != len(record["trace"]):
+            raise PortError(
+                f"{item} row is at position {position}, but {len(record['trace'])} "
+                "trace records were already read"
+            )
+        raw = payload[1]
+        parsed = json.loads(raw)
+        kind = TRACE_ITEMS[item]
+        if "stage" not in parsed:
+            raise PortError(f"{item} record has no stage: {raw!r}")
+        actual = "judge" if parsed["stage"] == "jev" else "retrieval"
+        if actual != kind:
+            raise PortError(
+                f"{item} row carries a {actual!r} stage; the item says {kind!r}"
+            )
+        record["trace"].append({"kind": kind, "record": parsed})
+    elif item == "usage":
+        record["usage"] = {
+            "requests": int(payload[0]),
+            "judgments": int(payload[1]),
+            "input_tokens": int(payload[2]),
+            "output_tokens": int(payload[3]),
+            "batches": int(payload[4]),
+        }
+    elif item == "algorithm":
+        record["algorithm"] = payload[0]
+    elif item == "error":
+        record["error"] = _error(payload)
+    else:
+        raise PortError(f"unknown dump item {item!r}")

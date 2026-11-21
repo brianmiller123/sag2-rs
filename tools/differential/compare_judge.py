@@ -1,0 +1,736 @@
+"""Compare the reference and port judge-loop surfaces item by item.
+
+Both drivers produce the same record shape per query (see
+`judge_reference._record` and `judge_port.parse`).  This module compares:
+
+* `baseline` chunk ids and document ids, in order;
+* the final `candidates`: rank order, chunk ids, document ids, hops, and
+  `jev_score` / `fusion_score` / `previous_jev_score` by `f64` bits;
+* every `RetrievalTrace` field and every `JudgeTrace` field, by value: ids,
+  counts, ranks and strings exact; numbers by the `f64` bits of their value
+  (the reference's record can carry a Python `int` where the port carries
+  `f64`; see `_first_difference`);
+* `usage` (`requests`, `judgments`, `input_tokens`, `output_tokens`, batch
+  count), the `algorithm` string, and the corpus fingerprint premise.
+
+An `error` row is compared by identity (`class`, stable detail), never by
+agreement: a port error is one `judge.error` divergence unless both sides failed
+with the same identity, and a reference-only failure is `judge.reference_error`
+and also fails the run.
+
+A run where an item only ever compared two empty lists is vacuous, so
+`Coverage` counts content-bearing comparisons and the harness refuses a run
+whose coverage is empty.
+"""
+
+from __future__ import annotations
+
+from compare_query import COLLATOR_STUB, float_bits, ulp_distance
+
+BASELINE_COUNT = "judge.baseline.count"
+BASELINE_IDS = "judge.baseline.ids"
+BASELINE_DOCUMENTS = "judge.baseline.document_ids"
+CANDIDATE_COUNT = "judge.candidates.count"
+CANDIDATE_IDS = "judge.candidates.ids"
+CANDIDATE_DOCUMENTS = "judge.candidates.document_ids"
+CANDIDATE_HOPS = "judge.candidates.hops"
+CANDIDATE_JEV = "judge.candidates.jev_scores"
+CANDIDATE_FUSION = "judge.candidates.fusion_scores"
+CANDIDATE_PREVIOUS = "judge.candidates.previous_jev_scores"
+TRACE_COUNT = "judge.trace.count"
+TRACE_ORDER = "judge.trace.order"
+USAGE = "judge.usage"
+ALGORITHM = "judge.algorithm"
+ERROR = "judge.error"
+REFERENCE_ERROR = "judge.reference_error"
+PARAMETERS = "judge.parameters"
+FINGERPRINT = "judge.corpus_fingerprint"
+REFERENCE_COLLATION = "judge.reference_collation"
+MISSING = "judge.missing"
+UNEXPECTED = "judge.unexpected"
+
+#: The `term_scores` entry's fields, split by comparison kind.  `name` is only
+#: present on a name-phrase term (`sag2.py:659`); a missing key and a `null`
+#: both read as `None` here, so the key's presence is not part of the contract.
+TERM_EXACT = (
+    "term",
+    "term_frequency",
+    "document_frequency",
+    "seed_document_id",
+    "kind",
+    "name",
+)
+TERM_FLOATS = (
+    "score",
+    "unweighted_score",
+    "seed_weight",
+    "seed_jev_score",
+    "query_context_score",
+)
+
+#: The same wording the query stage uses for its reference-side substitution.
+REFERENCE_COLLATION_MECHANISM = (
+    "the reference's `pyuca` dependency is absent, so its driver installs the "
+    "code-point `Collator` stub; expansion terms with equal scores are ordered "
+    "by code point instead of UCA 9.0.0, while the port uses the DUCET 9.0.0 "
+    "table.  This differential does not evidence collation parity; Gate B's "
+    "`sortkeys` fixtures do"
+)
+
+#: The `RetrievalTrace` fields, in the reference record's order.
+RETRIEVAL_FIELDS = (
+    "stage",
+    "hop",
+    "count",
+    "candidate_document_ids",
+    "candidate_ids",
+    "terms",
+    "term_scores",
+    "expansion_queries",
+)
+#: The `JudgeTrace` fields, in the reference record's order.
+JUDGE_FIELDS = (
+    "hop",
+    "count",
+    "carried_seed_count",
+    "protected_bm25_count",
+    "evidence_ids",
+    "scores",
+    "batches",
+)
+
+
+def retrieval_item(field: str) -> str:
+    return f"judge.trace.retrieval.{field}"
+
+
+def judge_item(field: str) -> str:
+    return f"judge.trace.judge.{field}"
+
+
+#: One row per comparison; the summary counts these names.
+TABLE_ITEMS = (
+    MISSING,
+    UNEXPECTED,
+    FINGERPRINT,
+    PARAMETERS,
+    ERROR,
+    REFERENCE_ERROR,
+    ALGORITHM,
+    BASELINE_COUNT,
+    BASELINE_IDS,
+    BASELINE_DOCUMENTS,
+    CANDIDATE_COUNT,
+    CANDIDATE_IDS,
+    CANDIDATE_DOCUMENTS,
+    CANDIDATE_HOPS,
+    CANDIDATE_JEV,
+    CANDIDATE_FUSION,
+    CANDIDATE_PREVIOUS,
+    TRACE_COUNT,
+    TRACE_ORDER,
+    USAGE,
+    REFERENCE_COLLATION,
+) + tuple(retrieval_item(field) for field in RETRIEVAL_FIELDS) + tuple(
+    judge_item(field) for field in JUDGE_FIELDS
+)
+
+#: Items whose emptiness must not be the whole evidence.  `terms` and
+#: `expansion_queries` are empty on every hop-0 retrieval, so a run over
+#: `max_hops = 0` only exempts them (`Coverage.missing` takes the exemption).
+COVERAGE_ITEMS = (
+    BASELINE_IDS,
+    BASELINE_DOCUMENTS,
+    CANDIDATE_IDS,
+    CANDIDATE_DOCUMENTS,
+    CANDIDATE_HOPS,
+    CANDIDATE_JEV,
+    CANDIDATE_FUSION,
+    CANDIDATE_PREVIOUS,
+    retrieval_item("candidate_ids"),
+    retrieval_item("candidate_document_ids"),
+    retrieval_item("terms"),
+    retrieval_item("term_scores"),
+    retrieval_item("expansion_queries"),
+    judge_item("evidence_ids"),
+    judge_item("scores"),
+)
+
+#: An item whose emptiness is itself the contract.  `batches` is empty by the
+#: shared judge's contract, so it is not coverage-tracked at all.
+MAY_BE_EMPTY: frozenset[str] = frozenset()
+
+#: A field a record does not carry; compared as a value, never as `None`.
+MISSING_VALUE = object()
+
+
+class Coverage:
+    """How many comparisons per item had content (and how many were empty)."""
+
+    def __init__(self) -> None:
+        self.content: dict[str, int] = {}
+        self.empty: dict[str, int] = {}
+
+    def record(self, item: str, has_content: bool) -> None:
+        bucket = self.content if has_content else self.empty
+        bucket[item] = bucket.get(item, 0) + 1
+
+    def merge(self, other: "Coverage") -> None:
+        for bucket, source in ((self.content, other.content), (self.empty, other.empty)):
+            for item, count in source.items():
+                bucket[item] = bucket.get(item, 0) + count
+
+    def missing(self, exempt=frozenset()) -> dict[str, int]:
+        """Items that never compared content, with their empty-comparison count."""
+        return {
+            item: self.empty.get(item, 0)
+            for item in COVERAGE_ITEMS
+            if item not in self.content
+            and item not in MAY_BE_EMPTY
+            and item not in exempt
+        }
+
+    def as_dict(self) -> dict:
+        return {
+            "content": dict(sorted(self.content.items())),
+            "empty": dict(sorted(self.empty.items())),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Coverage":
+        coverage = cls()
+        coverage.content = dict(data.get("content", {}))
+        coverage.empty = dict(data.get("empty", {}))
+        return coverage
+
+
+def _display(value) -> str:
+    if value is MISSING_VALUE:
+        return "<missing>"
+    text = repr(value)
+    return text if len(text) <= 200 else f"{text[:200]}... ({len(text)} chars)"
+
+
+def _add(
+    divergences: list[dict],
+    item: str,
+    query: str,
+    expected,
+    actual,
+    context: str = "",
+    ulp: int | None = None,
+    reference_side: bool = False,
+    mechanism: str | None = None,
+    anchor: str | None = None,
+    **extra,
+) -> None:
+    divergence = {
+        "item": item,
+        "family": item,
+        "query": query,
+        "context": context,
+        "expected": _display(expected),
+        "actual": _display(actual),
+    }
+    if ulp is not None:
+        divergence["ulp"] = ulp
+    if reference_side:
+        divergence["reference_side"] = True
+    if mechanism is not None:
+        divergence["mechanism"] = mechanism
+    if anchor is not None:
+        divergence["anchor"] = anchor
+    divergence.update(extra)
+    divergences.append(divergence)
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _first_difference(expected, actual, path: str = ""):
+    """The first differing leaf, as `(path, expected, actual, ulp)`.
+
+    Dicts compare by key set then key order, lists by length then element.
+    Numbers compare by the `f64` bits of their value: the reference's trace can
+    carry a Python `int` where the port carries `f64` (its `max(0, 0.0)`
+    returns the int literal `0` for a zero `query_context_score`,
+    `sag2.py:641`), and both sides mean the same number.  A value that differs
+    by one ULP still differs by bits.  Any other type mismatch (a string where
+    a number belongs, a missing key) is a difference in its own right, not a
+    coercion.
+    """
+    if expected is MISSING_VALUE or actual is MISSING_VALUE:
+        return (path, expected, actual, None)
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key in expected:
+            if key not in actual:
+                return (f"{path}.{key}", expected[key], MISSING_VALUE, None)
+            difference = _first_difference(expected[key], actual[key], f"{path}.{key}")
+            if difference is not None:
+                return difference
+        for key in actual:
+            if key not in expected:
+                return (f"{path}.{key}", MISSING_VALUE, actual[key], None)
+        return None
+    if isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
+            return (f"{path}.length", len(expected), len(actual), None)
+        for position, (left, right) in enumerate(zip(expected, actual)):
+            difference = _first_difference(left, right, f"{path}[{position}]")
+            if difference is not None:
+                return difference
+        return None
+    if _is_number(expected) and _is_number(actual):
+        if float_bits(float(expected)) != float_bits(float(actual)):
+            return (
+                path,
+                expected,
+                actual,
+                ulp_distance(float(expected), float(actual)),
+            )
+        return None
+    if type(expected) is not type(actual):
+        return (path, expected, actual, None)
+    if expected != actual:
+        return (path, expected, actual, None)
+    return None
+
+
+def _compare(
+    divergences: list[dict],
+    coverage: Coverage,
+    item: str,
+    query: str,
+    expected,
+    actual,
+    context: str,
+) -> None:
+    if item in COVERAGE_ITEMS:
+        coverage.record(item, bool(expected) or bool(actual))
+    difference = _first_difference(expected, actual)
+    if difference is None:
+        return
+    path, left, right, ulp = difference
+    _add(divergences, item, query, left, right, context=f"{context}{path}", ulp=ulp)
+
+
+def _error_identity(error: dict | None) -> tuple[str, str] | None:
+    if not error:
+        return None
+    return (error.get("class", ""), error.get("detail", ""))
+
+
+def _error_text(error: dict | None) -> str:
+    if not error:
+        return "<no error>"
+    return f"{error.get('class', '')}: {error.get('detail', '')}"
+
+
+def compare_parameters(meta: dict, expected: dict) -> list[dict]:
+    """The dump's `#` header against the parameters the driver requested."""
+    divergences: list[dict] = []
+    for key, value in expected.items():
+        actual = meta.get(key)
+        if actual != str(value):
+            _add(divergences, PARAMETERS, "<parameters>", str(value), actual, context=key)
+    return divergences
+
+
+def fingerprint_divergences(expected: str, actual: str | None, side: str) -> list[dict]:
+    """The corpus-fingerprint premise: both indexes must certify one corpus."""
+    if actual == expected:
+        return []
+    return [
+        {
+            "item": FINGERPRINT,
+            "family": FINGERPRINT,
+            "query": "<corpus>",
+            "context": side,
+            "expected": expected,
+            "actual": actual if actual is not None else "<missing>",
+        }
+    ]
+
+
+def compare(
+    reference: dict, port: dict, reference_collator: str | None = None
+) -> tuple[list[dict], Coverage]:
+    """Every divergence between the two judge-loop surfaces, in a stable order.
+
+    `reference_collator` is the reference driver's collator label; only the
+    code-point stub permits a tie-order difference in an expansion term list to
+    be recorded as the reference-side substitution it is.
+    """
+    divergences: list[dict] = []
+    coverage = Coverage()
+    for qid, expected in reference.items():
+        if qid not in port:
+            _add(
+                divergences,
+                MISSING,
+                expected["query"],
+                "present",
+                "<missing>",
+                context=qid,
+            )
+            continue
+        _compare_record(
+            divergences, coverage, qid, expected, port[qid], reference_collator
+        )
+    for qid, actual in port.items():
+        if qid not in reference:
+            _add(
+                divergences,
+                UNEXPECTED,
+                actual["query"],
+                "<missing>",
+                "present",
+                context=qid,
+            )
+    return divergences, coverage
+
+
+def _compare_record(
+    divergences: list[dict],
+    coverage: Coverage,
+    qid: str,
+    expected: dict,
+    actual: dict,
+    reference_collator: str | None,
+) -> None:
+    query = expected["query"] or actual["query"]
+
+    if expected["error"] or actual["error"]:
+        if _error_identity(expected["error"]) != _error_identity(actual["error"]):
+            item = (
+                REFERENCE_ERROR
+                if expected["error"] is not None and actual["error"] is None
+                else ERROR
+            )
+            _add(
+                divergences,
+                item,
+                query,
+                _error_text(expected["error"]),
+                _error_text(actual["error"]),
+                context=qid,
+            )
+        return
+
+    _compare(
+        divergences,
+        coverage,
+        BASELINE_COUNT,
+        query,
+        len(expected["baseline"]),
+        len(actual["baseline"]),
+        f"{qid} baseline",
+    )
+    _compare(
+        divergences,
+        coverage,
+        BASELINE_IDS,
+        query,
+        [entry["id"] for entry in expected["baseline"]],
+        [entry["id"] for entry in actual["baseline"]],
+        f"{qid} baseline",
+    )
+    _compare(
+        divergences,
+        coverage,
+        BASELINE_DOCUMENTS,
+        query,
+        [entry["document_id"] for entry in expected["baseline"]],
+        [entry["document_id"] for entry in actual["baseline"]],
+        f"{qid} baseline",
+    )
+
+    _compare(
+        divergences,
+        coverage,
+        CANDIDATE_COUNT,
+        query,
+        len(expected["candidates"]),
+        len(actual["candidates"]),
+        f"{qid} candidates",
+    )
+    for item, field in (
+        (CANDIDATE_IDS, "id"),
+        (CANDIDATE_DOCUMENTS, "document_id"),
+        (CANDIDATE_HOPS, "hop"),
+        (CANDIDATE_JEV, "jev_score"),
+        (CANDIDATE_FUSION, "fusion_score"),
+        (CANDIDATE_PREVIOUS, "previous_jev_score"),
+    ):
+        _compare(
+            divergences,
+            coverage,
+            item,
+            query,
+            [candidate[field] for candidate in expected["candidates"]],
+            [candidate[field] for candidate in actual["candidates"]],
+            f"{qid} candidates.{field}",
+        )
+
+    _compare_trace(
+        divergences,
+        coverage,
+        query,
+        expected["trace"],
+        actual["trace"],
+        qid,
+        reference_collator,
+    )
+
+    for field in ("requests", "judgments", "input_tokens", "output_tokens", "batches"):
+        _compare(
+            divergences,
+            coverage,
+            USAGE,
+            query,
+            expected["usage"][field],
+            actual["usage"][field],
+            f"{qid} usage.{field}",
+        )
+    _compare(
+        divergences,
+        coverage,
+        ALGORITHM,
+        query,
+        expected["algorithm"],
+        actual["algorithm"],
+        qid,
+    )
+
+
+def _numbers_equal(left, right) -> bool:
+    if not (_is_number(left) and _is_number(right)):
+        return False
+    return float_bits(float(left)) == float_bits(float(right))
+
+
+def _collation(left, right):
+    """The reference-side collation substitution between two term lists.
+
+    Returns the evidence for the substitution, or `None` when the difference is
+    a value difference the port owns.  The premises are:
+
+    * the same length, and the same score at every position by `f64` bits
+      (so the ranking's score sequence is unchanged);
+    * every term present in both lists has identical exact fields and float
+      bits;
+    * every *differing* position sits at a tied score (that score occurs more
+      than once in the list).  A tied position is one the reference's code-point
+      collator may legitimately order differently, including which equal-scoring
+      term survives the `limit` cutoff; an untied substitution is the port's.
+    """
+    if not isinstance(left, list) or not isinstance(right, list):
+        return None
+    if len(left) != len(right) or len(left) < 2:
+        return None
+    if any(not isinstance(term, dict) or "term" not in term for term in left + right):
+        return None
+    if [term["term"] for term in left] == [term["term"] for term in right]:
+        return None
+    if any(
+        not _numbers_equal(expected["score"], actual["score"])
+        for expected, actual in zip(left, right)
+    ):
+        return None
+    left_by_term = {term["term"]: term for term in left}
+    right_by_term = {term["term"]: term for term in right}
+    shared = set(left_by_term) & set(right_by_term)
+    if not shared:
+        return None
+    for name in shared:
+        expected = left_by_term[name]
+        actual = right_by_term[name]
+        if any(expected.get(field) != actual.get(field) for field in TERM_EXACT):
+            return None
+        if any(
+            not _numbers_equal(expected[field], actual[field])
+            for field in TERM_FLOATS
+        ):
+            return None
+    counts: dict[float, int] = {}
+    for term in left:
+        score = float(term["score"])
+        counts[score] = counts.get(score, 0) + 1
+    for expected, actual in zip(left, right):
+        if expected["term"] == actual["term"]:
+            continue
+        if counts.get(float(expected["score"]), 0) < 2:
+            return None
+    return {
+        "reference": [term["term"] for term in left],
+        "port": [term["term"] for term in right],
+        "shared": sorted(shared),
+        "reference_only": sorted(set(left_by_term) - set(right_by_term)),
+        "port_only": sorted(set(right_by_term) - set(left_by_term)),
+        "tie_scores": [
+            repr(score) for score, count in sorted(counts.items()) if count > 1
+        ],
+    }
+
+
+def _compare_queries_by_term(
+    divergences: list[dict],
+    coverage: Coverage,
+    query: str,
+    expected,
+    actual,
+    context: str,
+    terms: list[str],
+) -> None:
+    """Compare expansion queries for `terms` when the term order is a tie.
+
+    `term_rank` and `ranking_expression` are derived from the term order, which
+    the `judge.reference_collation` row already reports; every record is
+    per-term, so what is compared here is independent of the permutation and of
+    a boundary tie's membership change.
+    """
+    item = retrieval_item("expansion_queries")
+    coverage.record(item, bool(expected) or bool(actual))
+    if not isinstance(expected, list) or not isinstance(actual, list):
+        _add(
+            divergences,
+            item,
+            query,
+            expected,
+            actual,
+            context=f"{context}.expansion_queries",
+        )
+        return
+    left_by_term = {entry.get("term"): entry for entry in expected}
+    right_by_term = {entry.get("term"): entry for entry in actual}
+    for term in terms:
+        if term not in left_by_term or term not in right_by_term:
+            _add(
+                divergences,
+                item,
+                query,
+                term in left_by_term,
+                term in right_by_term,
+                context=f"{context}.expansion_queries[{term!r}]",
+            )
+            continue
+        for field in ("kind", "match_expression", "retrieved_count", "selected"):
+            difference = _first_difference(
+                left_by_term[term].get(field, MISSING_VALUE),
+                right_by_term[term].get(field, MISSING_VALUE),
+            )
+            if difference is None:
+                continue
+            path, left, right, ulp = difference
+            _add(
+                divergences,
+                item,
+                query,
+                left,
+                right,
+                context=f"{context}.expansion_queries[{term!r}].{field}{path}",
+                ulp=ulp,
+            )
+
+
+def _compare_trace(
+    divergences: list[dict],
+    coverage: Coverage,
+    query: str,
+    expected: list[dict],
+    actual: list[dict],
+    qid: str,
+    reference_collator: str | None,
+) -> None:
+    _compare(
+        divergences,
+        coverage,
+        TRACE_COUNT,
+        query,
+        len(expected),
+        len(actual),
+        qid,
+    )
+    _compare(
+        divergences,
+        coverage,
+        TRACE_ORDER,
+        query,
+        [entry["kind"] for entry in expected],
+        [entry["kind"] for entry in actual],
+        qid,
+    )
+    for position in range(min(len(expected), len(actual))):
+        left, right = expected[position], actual[position]
+        context = f"{qid} trace[{position}]"
+        if left["kind"] != right["kind"]:
+            # `TRACE_ORDER` already named the position; scoring fields against
+            # the other record kind would only repeat it.
+            continue
+        collation = (
+            _collation(
+                left["record"].get("term_scores"),
+                right["record"].get("term_scores"),
+            )
+            if left["kind"] == "retrieval" and reference_collator == COLLATOR_STUB
+            else None
+        )
+        if collation is not None:
+            coverage.record(retrieval_item("terms"), True)
+            coverage.record(retrieval_item("term_scores"), True)
+            _add(
+                divergences,
+                REFERENCE_COLLATION,
+                query,
+                collation["reference"],
+                collation["port"],
+                context=f"{context}.term_scores",
+                reference_side=True,
+                mechanism=REFERENCE_COLLATION_MECHANISM,
+                tie_scores=collation["tie_scores"],
+                shared_terms=collation["shared"],
+                reference_only_terms=collation["reference_only"],
+                port_only_terms=collation["port_only"],
+                anchor="golden/manifest.json pyuca 9.0.0; Gate B sortkeys",
+            )
+        fields = RETRIEVAL_FIELDS if left["kind"] == "retrieval" else JUDGE_FIELDS
+        for field in fields:
+            if collation is not None and field in ("terms", "term_scores"):
+                # The permutation is the recorded reference-side substitution;
+                # `_collation` proved every shared term's values agree and that
+                # only tied positions moved.
+                continue
+            if collation is not None and field == "expansion_queries":
+                _compare_queries_by_term(
+                    divergences,
+                    coverage,
+                    query,
+                    left["record"].get(field),
+                    right["record"].get(field),
+                    context,
+                    collation["shared"],
+                )
+                continue
+            _compare(
+                divergences,
+                coverage,
+                (
+                    retrieval_item(field)
+                    if left["kind"] == "retrieval"
+                    else judge_item(field)
+                ),
+                query,
+                left["record"].get(field, MISSING_VALUE),
+                right["record"].get(field, MISSING_VALUE),
+                f"{context}.{field}",
+            )
+
+
+def counts_by_item(divergences: list[dict]) -> dict[str, int]:
+    """Divergences per item name, for the summary tables."""
+    counts: dict[str, int] = {}
+    for divergence in divergences:
+        item = divergence["item"]
+        counts[item] = counts.get(item, 0) + 1
+    return counts

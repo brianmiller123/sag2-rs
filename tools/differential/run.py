@@ -36,6 +36,19 @@ empty sequences.
 asserts that the reference dump records `accepted` for it.  Both flags default
 off: the build-only behaviour and exit codes are unchanged.
 
+With `--with-judge` the run also compares the **judge loop** — pool composition,
+`fusion_score`, `ranked()`, the hop-0 protection, the hop-2 split and the DPP
+head — by giving both sides the same deterministic judge
+(`judge_reference.ParityJudge` and `ParityJudge` in `search_dump.rs`):
+`jev_score = (sum(utf8(title + "\n" + content)) % 997) / 997.0`, so every
+observable the loop derives from a score is directly diffable.  `--max-hops`
+selects the matrix (default `0,1,2`); every hop count runs with the reference's
+own default `candidate_k`/`seed_k`/`expansion_term_limit` and with one
+non-default set (`7`/`3`/`5`).  The corpus fingerprint is asserted before each
+configuration's reference run.  A tied expansion-term permutation caused by the
+reference's absent `pyuca` is recorded as reference-side
+`judge.reference_collation`, as in the query stage.  `--with-judge` defaults off.
+
 Divergences are shrunk to a minimal corpus, written under `<out>/repro/<n>/`
 with the exact rerun command and a `case.json` describing the failure; the
 recorded expected/actual pair is re-measured on that shipped corpus, not copied
@@ -71,8 +84,11 @@ if os.environ.get("PYTHONHASHSEED") != "0":
     os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, "PYTHONHASHSEED": "0"})
 
 import compare  # noqa: E402  - local module
+import compare_judge  # noqa: E402
 import compare_query  # noqa: E402
 import corpora  # noqa: E402
+import judge_port  # noqa: E402
+import judge_reference  # noqa: E402
 import port  # noqa: E402
 import query_port  # noqa: E402
 import query_reference  # noqa: E402
@@ -98,6 +114,18 @@ QUERY_MAX_HOPS = 1
 # corpus reads this limit's table to assert the decision.  It must stay in
 # `QUERY_LIMITS` — `run_prune` checks that instead of keying on a literal.
 PRUNING_LIMIT = 100
+
+# The judge stage's matrix (`--with-judge`): every `max_hops` value, each run
+# with the reference's own default parameters and with one non-default set.
+# The non-default `candidate_k = 7` keeps the final result shorter than the DPP
+# cap of ten (so the head slice is the whole result), `seed_k = 3` narrows the
+# frontier and `expansion_term_limit = 5` the expansion list.  `None` means
+# "read the reference's own defaults" (`judge_reference.defaults`).
+DEFAULT_JUDGE_HOPS = (0, 1, 2)
+JUDGE_CONFIGS = (
+    ("default", None),
+    ("narrow", {"candidate_k": 7, "seed_k": 3, "expansion_term_limit": 5}),
+)
 
 # `main` returns this when the run compared something and found a difference —
 # a divergence or a failed build on either side.  `0` means every compared item
@@ -186,6 +214,9 @@ def evaluate(
     queries: list[str],
     query_set: list[str] | None = None,
     bench: Path | None = None,
+    judge_hops: tuple[int, ...] | None = None,
+    judge_configs: list[tuple[str, dict]] | None = None,
+    judge_queries: list[str] | None = None,
 ) -> dict:
     """Build `rows` on both sides in a fresh directory and compare them."""
     work = Path(tempfile.mkdtemp(dir=root, prefix="case-"))
@@ -262,6 +293,47 @@ def evaluate(
             "coverage": coverage.as_dict(),
         }
         result["divergences"] = result["divergences"] + result["query"]["divergences"]
+
+    if judge_hops is not None:
+        if bench is None:
+            raise HarnessError("--with-judge needs the sag2-bench path")
+        if judge_queries is None:
+            raise HarnessError("--with-judge needs a query set")
+        entries = [
+            entry
+            for max_hops in judge_hops
+            for entry in evaluate_judge(
+                sag2,
+                bench,
+                rows,
+                corpus_bytes,
+                reference_index,
+                port_index,
+                work,
+                judge_queries,
+                max_hops,
+                judge_configs or [("default", {})],
+            )
+        ]
+        coverage = compare_judge.Coverage()
+        for entry in entries:
+            coverage.merge(compare_judge.Coverage.from_dict(entry["coverage"]))
+        result["judge"] = {
+            "entries": {
+                f"{entry['max_hops']}@{entry['config']['name']}": entry
+                for entry in entries
+            },
+            "divergences": [
+                divergence for entry in entries for divergence in entry["divergences"]
+            ],
+            "reference_side": [
+                divergence
+                for entry in entries
+                for divergence in entry["reference_side"]
+            ],
+            "coverage": coverage.as_dict(),
+        }
+        result["divergences"] = result["divergences"] + result["judge"]["divergences"]
 
     def canonical(raw: str) -> str:
         return json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -342,6 +414,100 @@ def evaluate_query(
         "probe": probe,
         "coverage": coverage.as_dict(),
     }
+
+
+def evaluate_judge(
+    sag2,
+    bench: Path,
+    rows: list[dict],
+    corpus_bytes: bytes,
+    reference_index: Path,
+    port_index: Path,
+    work: Path,
+    query_set: list[str],
+    max_hops: int,
+    configs: list[tuple[str, dict]],
+) -> list[dict]:
+    """Dump both sides' judge loop at one `max_hops` and compare every item.
+
+    The corpus-fingerprint premise is asserted before the reference runs: the
+    port dump's `# corpus_fingerprint` (read from its index signature) must
+    equal the sha256 of the corpus bytes both builds used.  A mismatch is a
+    `judge.corpus_fingerprint` divergence and the reference side is not run,
+    because two different corpora cannot be compared.  The reference surface
+    carries the same fingerprint and is checked the same way.
+
+    The reference index is opened once here and reused for every configuration:
+    opening is a signature check, and the retrieval caches it warms are keyed by
+    the parameters that differ per configuration.
+    """
+    expected_fingerprint = sha256(corpus_bytes)
+    labelled = [(f"q{position}", query) for position, query in enumerate(query_set)]
+    queries_path = work / f"queries-judge-{max_hops}.tsv"
+    queries_path.write_text(
+        "".join(f"{qid}\t{query}\n" for qid, query in labelled), encoding="utf-8"
+    )
+    index = sag2.CorpusIndex(
+        reference_index, rows, reference.fingerprint(corpus_bytes)
+    )
+    entries: list[dict] = []
+    try:
+        for name, config in configs:
+            parameters = {"judge": "parity", "max_hops": max_hops, **config}
+            port_surface = judge_port.dump(
+                bench,
+                port_index,
+                queries_path,
+                max_hops,
+                config,
+                dict(labelled),
+            )
+            divergences = compare_judge.compare_parameters(
+                port_surface["meta"], parameters
+            )
+            premises = compare_judge.fingerprint_divergences(
+                expected_fingerprint,
+                port_surface["meta"].get("corpus_fingerprint"),
+                "port",
+            )
+            entry = {
+                "max_hops": max_hops,
+                "config": {"name": name, **config},
+                "parameters": port_surface["meta"],
+                "divergences": [],
+                "reference_side": [],
+                "coverage": compare_judge.Coverage().as_dict(),
+            }
+            if premises:
+                entry["divergences"] = divergences + premises
+                entries.append(entry)
+                continue
+            reference_surface = judge_reference.dump(
+                sag2, index, labelled, config, max_hops
+            )
+            reference_premises = compare_judge.fingerprint_divergences(
+                expected_fingerprint, reference_surface["corpus_fingerprint"], "reference"
+            )
+            if reference_premises:
+                entry["divergences"] = divergences + reference_premises
+                entries.append(entry)
+                continue
+            compared, coverage = compare_judge.compare(
+                reference_surface["queries"],
+                port_surface["queries"],
+                reference_surface["environment"]["collator"],
+            )
+            port_side, reference_side = compare_query.split_reference_side(
+                divergences + compared
+            )
+            entry["divergences"] = port_side
+            entry["reference_side"] = reference_side
+            entry["coverage"] = coverage.as_dict()
+            entry["environment"] = reference_surface["environment"]
+            entries.append(entry)
+    finally:
+        index.close()
+    return entries
 
 
 SAG2_TABLES = (
@@ -465,9 +631,23 @@ def run_seed(
     documents: int = corpora.DOCUMENTS_PER_SEED,
     query_set: list[str] | None = None,
     bench: Path | None = None,
+    judge_hops: tuple[int, ...] | None = None,
+    judge_configs: list[tuple[str, dict]] | None = None,
+    judge_queries: list[str] | None = None,
 ) -> dict:
     rows = corpora.corpus(seed, documents)
-    result = evaluate(sag2, cli, rows, root, corpora.QUERIES, query_set, bench)
+    result = evaluate(
+        sag2,
+        cli,
+        rows,
+        root,
+        corpora.QUERIES,
+        query_set,
+        bench,
+        judge_hops,
+        judge_configs,
+        judge_queries,
+    )
     for side in ("reference_error", "port_error"):
         if result[side]:
             raise HarnessError(
@@ -519,10 +699,50 @@ def assert_coverage(results: list[dict]) -> None:
             coverage.merge(
                 compare_query.Coverage.from_dict(result["query"]["coverage"])
             )
+    if not coverage.content and not coverage.empty:
+        # The query stage did not run.  A judge-only run has no query coverage
+        # to assert (its stage asserts its own); a build-only run has always
+        # refused the empty comparison and still does.
+        if any("judge" in result for result in results):
+            return
     missing = coverage.missing()
     if missing:
         raise HarnessError(
             "vacuity: these compared items never saw a non-empty comparison: "
+            + ", ".join(
+                f"{item} ({count} empty)" for item, count in sorted(missing.items())
+            )
+        )
+
+
+def assert_judge_coverage(results: list[dict], hops: tuple[int, ...]) -> None:
+    """Refuse a judge run where a content-bearing item only compared emptiness.
+
+    The expansion fields are empty on every hop-0 retrieval and hop 0 passes no
+    evidence, so a run restricted to `--max-hops 0` exempts them; any run with
+    a hop > 0 must see them populated.
+    """
+    coverage = compare_judge.Coverage()
+    for result in results:
+        if "judge" not in result:
+            continue
+        coverage.merge(compare_judge.Coverage.from_dict(result["judge"]["coverage"]))
+    if not coverage.content and not coverage.empty:
+        # The judge stage did not run: nothing can be vacuous.
+        return
+    exempt = set()
+    if not any(hop > 0 for hop in hops):
+        exempt = {
+            compare_judge.retrieval_item("terms"),
+            compare_judge.retrieval_item("term_scores"),
+            compare_judge.retrieval_item("expansion_queries"),
+            compare_judge.judge_item("evidence_ids"),
+        }
+    missing = coverage.missing(exempt)
+    if missing:
+        raise HarnessError(
+            "judge-stage vacuity: these compared items never saw a non-empty "
+            "comparison: "
             + ", ".join(
                 f"{item} ({count} empty)" for item, count in sorted(missing.items())
             )
@@ -731,6 +951,15 @@ def write_repro(directory: Path, case: dict) -> None:
     (directory / "README.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+def exit_status(total: int) -> int:
+    """The process status `main` returns for a divergence count.
+
+    `0` when every compared item agrees; `1` when anything diverged (a
+    divergence, a comparison error or a failed build on either side).
+    """
+    return EXIT_DIVERGENCE if total else 0
+
+
 def summary_markdown(results: list[dict], seeds: list[int]) -> str:
     items = list(TABLE_ITEMS)
     for query in corpora.QUERIES:
@@ -797,6 +1026,61 @@ def query_markdown(results: list[dict]) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
+def judge_markdown(results: list[dict]) -> str:
+    """The judge-loop table: one row per item, one column per corpus and hop.
+
+    One block per parameter configuration, so the default and non-default runs
+    keep separate totals.
+    """
+    columns_by_config: dict[str, list[tuple[str, list[dict]]]] = {}
+    for result in results:
+        if "judge" not in result:
+            continue
+        for entry in result["judge"]["entries"].values():
+            columns_by_config.setdefault(entry["config"]["name"], []).append(
+                (
+                    f"{result['seed']}@{entry['max_hops']}",
+                    entry["divergences"] + entry["reference_side"],
+                )
+            )
+    if not columns_by_config:
+        return ""
+    blocks = []
+    for name in sorted(columns_by_config):
+        columns = columns_by_config[name]
+        lines = [
+            f"### judge loop (`--judge parity`, config `{name}`)",
+            "",
+            "| compared item | "
+            + " | ".join(f"corpus {label}" for label, _ in columns)
+            + " | total |",
+            "|---|" + "---|" * (len(columns) + 1),
+        ]
+        for item in compare_judge.TABLE_ITEMS:
+            counts = [
+                compare_judge.counts_by_item(divergences) for _, divergences in columns
+            ]
+            cells = [str(count.get(item, 0)) for count in counts]
+            total = sum(int(cell) for cell in cells)
+            lines.append(f"| `{item}` | " + " | ".join(cells) + f" | {total} |")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
+
+
+def judge_configurations(sag2) -> list[tuple[str, dict]]:
+    """The declared matrix, with `None` resolved to the reference's defaults."""
+    candidate_k, seed_k, expansion_term_limit = judge_reference.defaults(sag2)
+    defaults = {
+        "candidate_k": candidate_k,
+        "seed_k": seed_k,
+        "expansion_term_limit": expansion_term_limit,
+    }
+    return [
+        (name, dict(defaults) if config is None else dict(config))
+        for name, config in JUDGE_CONFIGS
+    ]
+
+
 def strip_internal(result: dict) -> dict:
     """The persisted result: everything compared, minus the duplicate surfaces."""
     stripped = {
@@ -835,7 +1119,10 @@ def main(argv=None) -> int:
         "--bench",
         type=Path,
         default=DEFAULT_BENCH,
-        help="the `sag2-bench` binary the query stage drives (its `dump` command)",
+        help=(
+            "the `sag2-bench` binary the query and judge stages drive "
+            "(`dump`, `search-dump`)"
+        ),
     )
     parser.add_argument("--corpus", type=Path, help="evaluate one corpus JSONL instead of the seeds")
     parser.add_argument(
@@ -865,20 +1152,49 @@ def main(argv=None) -> int:
             "that the reference dump records an accepted pruning decision"
         ),
     )
+    parser.add_argument(
+        "--with-judge",
+        action="store_true",
+        help=(
+            "also compare the judge loop (pool, fusion and judge scores, the "
+            "DPP head, every trace field) under the shared deterministic judge; "
+            "off by default so the build differential's behaviour is unchanged"
+        ),
+    )
+    parser.add_argument(
+        "--max-hops",
+        default=",".join(str(hop) for hop in DEFAULT_JUDGE_HOPS),
+        help=(
+            "the judge stage's `max_hops` matrix, comma separated, values 0..=2 "
+            "(default 0,1,2); each runs with the default and a non-default "
+            "parameter set"
+        ),
+    )
     parser.add_argument("--keep", action="store_true", help="keep the per-case build directories")
     args = parser.parse_args(argv)
 
     if not args.cli.is_file():
         raise HarnessError(f"{args.cli} is missing; build it with `cargo build -p sag2-cli`")
-    if (args.with_queries or args.prune_corpus) and not args.bench.is_file():
+    if (args.with_queries or args.prune_corpus or args.with_judge) and not args.bench.is_file():
         raise HarnessError(
             f"{args.bench} is missing; build it with `cargo build -p sag2-bench`"
         )
     if not (args.reference / "sag2.py").is_file():
         raise HarnessError(f"{args.reference} does not hold the reference sag2.py")
+    judge_hops = tuple(int(value) for value in args.max_hops.split(",") if value.strip())
+    if not judge_hops:
+        raise HarnessError("--max-hops needs at least one value")
+    invalid_hops = [hop for hop in judge_hops if hop not in DEFAULT_JUDGE_HOPS]
+    if invalid_hops:
+        raise HarnessError(
+            f"--max-hops accepts 0, 1 or 2; got {invalid_hops}"
+        )
     sag2 = reference.import_reference(args.reference)
-    if args.with_queries or args.prune_corpus:
+    if args.with_queries or args.prune_corpus or args.with_judge:
         sag2 = query_reference.import_query_reference(args.reference)
+    judge_configs = judge_configurations(sag2) if args.with_judge else None
+    query_set = corpora.QUERY_SET if args.with_queries else None
+    judge_queries = corpora.QUERY_SET if args.with_judge else None
 
     args.out.mkdir(parents=True, exist_ok=True)
     build_root = Path(tempfile.mkdtemp(dir=args.out, prefix="builds-"))
@@ -898,14 +1214,19 @@ def main(argv=None) -> int:
             rows,
             build_root,
             corpora.QUERIES,
-            corpora.QUERY_SET if args.with_queries else None,
+            query_set,
             args.bench,
+            judge_hops if args.with_judge else None,
+            judge_configs,
+            judge_queries,
         )
         result["checks"] = {}
         for divergence in result["divergences"]:
             item = table_item(divergence["family"])
             result["checks"][item] = result["checks"].get(item, 0) + 1
         assert_coverage([result])
+        if args.with_judge:
+            assert_judge_coverage([result], judge_hops)
         (args.out / "corpus-result.json").write_text(
             json.dumps(strip_internal(result), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -927,8 +1248,11 @@ def main(argv=None) -> int:
             seed,
             build_root,
             args.documents,
-            corpora.QUERY_SET if args.with_queries else None,
+            query_set,
             args.bench,
+            judge_hops if args.with_judge else None,
+            judge_configs,
+            judge_queries,
         )
         results.append(result)
         (args.out / f"seed-{seed}.json").write_text(
@@ -953,10 +1277,10 @@ def main(argv=None) -> int:
                 if divergence["family"] in seen_families:
                     continue
                 seen_families.add(divergence["family"])
-                # Query-stage divergences are reported, not shrunk: the
-                # minimiser reduces a build corpus against `match_query` and has
-                # no query-set label to re-run them with.
-                if divergence["family"].startswith("query."):
+                # Query- and judge-stage divergences are reported, not shrunk:
+                # the minimiser reduces a build corpus against `match_query` and
+                # has no query-set label to re-run them with.
+                if divergence["family"].startswith(("query.", "judge.")):
                     continue
                 if divergence["family"].startswith("invalid."):
                     name = divergence["family"].removeprefix("invalid.")
@@ -990,6 +1314,8 @@ def main(argv=None) -> int:
     # at least once across the run (or be listed in
     # `compare_query.MAY_BE_EMPTY`).
     assert_coverage(results)
+    if args.with_judge:
+        assert_judge_coverage(results, judge_hops)
 
     summary = {
         "seeds": seeds,
@@ -1024,6 +1350,19 @@ def main(argv=None) -> int:
             for result in results
             if "query" in result
         },
+        "judge_checks": {
+            f"{result['seed']}@{key}": compare_judge.counts_by_item(
+                entry["divergences"] + entry["reference_side"]
+            )
+            for result in results
+            if "judge" in result
+            for key, entry in result["judge"]["entries"].items()
+        },
+        "judge_coverage": {
+            str(result["seed"]): result["judge"]["coverage"]
+            for result in results
+            if "judge" in result
+        },
         "divergences": {
             str(result["seed"]): result["divergences"] for result in results
         },
@@ -1049,12 +1388,17 @@ def main(argv=None) -> int:
     query_report = query_markdown(results)
     if query_report:
         report = f"{report}\n{query_report}"
+    judge_report = judge_markdown(results)
+    if judge_report:
+        report = f"{report}\n{judge_report}"
     (args.out / "summary.md").write_text(report, encoding="utf-8")
 
     total = sum(len(result["divergences"]) for result in results)
     print(summary_markdown(seed_results, seeds))
     if query_report:
         print(query_report)
+    if judge_report:
+        print(judge_report)
     label = "corpora" if args.prune_corpus else "seeds"
     print(f"divergences: {total} across {len(results)} {label}; repros: {len(cases)}")
     if not args.keep:
@@ -1064,13 +1408,12 @@ def main(argv=None) -> int:
             f"differential: {total} divergence(s) across {len(results)} {label}",
             file=sys.stderr,
         )
-        return EXIT_DIVERGENCE
-    return 0
+    return exit_status(total)
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (HarnessError, query_port.PortError) as error:
+    except (HarnessError, query_port.PortError, judge_port.PortError) as error:
         print(f"differential: {error}", file=sys.stderr)
         raise SystemExit(3) from error

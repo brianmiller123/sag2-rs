@@ -37,6 +37,13 @@ python3 tools/differential/run.py --with-queries --seeds 1,2,3,4,5 --prune-corpu
 python3 tools/differential/test_query_comparator.py   # comparator regressions, no build needed
 ```
 
+The judge-loop stage is a separate opt-in:
+
+```sh
+python3 tools/differential/run.py --with-judge --seeds 1,2,3,4,5 --max-hops 0,1,2 --out <dir>
+python3 tools/differential/test_judge_comparator.py   # comparator mutations, no build needed
+```
+
 `--with-queries` compares the actual retrieval results (`sag2-bench dump`
 against an in-process reference run with the real `native/sag_rank.c`
 extension, `query_reference.py`) at both ends of the documented limit range
@@ -130,6 +137,68 @@ Generation and comparison are pure functions of the seed and the reference
 source: two runs produce byte-identical `summary.json` and repro corpora.
 `PYTHONHASHSEED=0` is set by re-exec so the reference's `set`-derived
 `diversity_idf` stream stays stable.
+
+## Judge loop
+
+`--with-judge` compares the part Q-1 left out: what the search loop does with the
+judge's scores.  Both sides are given the same deterministic judge, so the pool,
+the scores and the ordering are directly diffable:
+
+```text
+jev_score = (sum of the UTF-8 bytes of title + "\n" + content, modulo 997) / 997.0
+jev_model = "parity-stub"
+```
+
+The Python half is `judge_reference.ParityJudge` — a duck-typed object with only
+`score`, so no `JevClient` is constructed and no network path exists.  The Rust
+half is `ParityJudge` in `crates/sag2-bench/src/search_dump.rs`.  The byte sum is
+an integer and `s % 997` is exactly representable in `f64`, so IEEE-754 division
+makes the two sides bit-identical.  The score is content-addressed, so it cannot
+hide an ordering difference.
+
+`sag2-bench search-dump --judge parity` emits, per query:
+
+| item | fields |
+|---|---|
+| `baseline` | rank, chunk id, document id |
+| `candidate` | rank, chunk id, document id, hop, `jev_score`, `fusion_score`, `previous_jev_score` |
+| `trace.retrieval` | position in the trace, the `RetrievalTrace` as compact JSON |
+| `trace.judge` | position in the trace, the `JudgeTrace` as compact JSON |
+| `usage` | requests, judgments, input/output tokens, batch count |
+| `algorithm` | `"SAG2"` |
+| `error` | error class, detail |
+
+The matrix is `--max-hops` (default `0,1,2`) × two parameter sets × the seeds.
+The first set is the reference's own `candidate_k`/`seed_k`/
+`expansion_term_limit` defaults, read from `search_sag2`'s signature; the second
+is `candidate_k 7` / `seed_k 3` / `expansion_term_limit 5`, which keeps the final
+head below the ten-candidate DPP cap and narrows the frontier and the expansion
+list.  The dump's `#` header is authoritative and `compare_judge` reports a
+mismatch with the requested parameters as `judge.parameters`.
+
+The corpus premise is checked before the reference runs: the port dump's
+`# corpus_fingerprint` is the first field of the index's `metadata.signature`,
+and it must equal the sha256 of the corpus both builds used.  A mismatch is a
+`judge.corpus_fingerprint` divergence and that configuration's reference run is
+skipped, because two different corpora cannot be compared.
+
+Compared items (`compare_judge.py`): `baseline` ids/documents, the final
+`candidates` (order, ids, document ids, hops, and every score by `f64` bits),
+every `RetrievalTrace` field, every `JudgeTrace` field, `usage`, `algorithm`, the
+parameter header, the corpus fingerprint and the error identity.  Counts are
+length diagnostics of sequences the comparator compares element by element.
+Numbers are compared by the bits of their value: the reference's trace can carry
+a Python `int` where the port has `f64` (its `max(0, 0.0)` returns the int `0`
+for a zero `query_context_score`, `sag2.py:641`), and both mean the same number;
+a value one ULP away still differs by bits.
+
+A port error is one `judge.error` divergence unless both sides failed with the
+same identity; a reference-only failure is `judge.reference_error` and fails the
+run.  A run where a content-bearing item only compared empty lists is refused,
+like the query stage.  As in the query stage, a tied expansion-term permutation
+that the reference's absent `pyuca` produces is recorded as reference-side
+`judge.reference_collation` (the port's DUCET order is the correct one; Gate B's
+`sortkeys` fixtures are the collation evidence), never as a port divergence.
 
 ## Coverage boundary
 
