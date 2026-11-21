@@ -174,10 +174,10 @@ pub fn build(
     // At this size the cache fills completely instead of half-filling and
     // still loses: 36 interleaved processes / 72 measured builds put `-65536`
     // 57.7 ms ± 19.3 (1 SE) faster than SQLite's default while costing
-    // +64.5 MiB peak RSS (116.2 → 182.2 MiB), and `-16384` was inside the
-    // noise band (−28.1 ms ± 19.3) for +14.6 MiB.  Under half a percent of a
-    // one-off build is not worth tens of MiB of peak at either size measured,
-    // so SQLite's default cache (~2 MiB) stays.
+    // +64.5 MiB peak RSS (116,176 → 182,194 KiB, i.e. 113.5 → 177.9 MiB),
+    // and `-16384` was inside the noise band (−28.1 ms ± 19.3) for +14.6 MiB.
+    // Under half a percent of a one-off build is not worth tens of MiB of
+    // peak at either size measured, so SQLite's default cache (~2 MiB) stays.
     db.execute_batch("PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY;")?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS metadata (signature TEXT NOT NULL)")?;
     let tx = db.transaction()?;

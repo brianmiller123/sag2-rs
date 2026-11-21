@@ -5,16 +5,25 @@ Notable, API-visible changes to the `sag2` workspace. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The workspace is
 pre-1.0, so a minor bump may break source compatibility.
 
-Every entry names the commit that made the change (`git show <sha>`) or the
-recorded measurement it reports. Wall-clock and RSS figures come from one
-machine; they are evidence of direction and scale, not a guarantee. The
-deterministic quantities (`documents`, `chunks`, `freq_keys`, `index_bytes`,
-artifact `sha256`) are the gateable ones.
+Every entry names the commit that introduced the behaviour it reports
+(`git show <sha>`) or the recorded measurement behind its figures. An entry
+that describes a change made in the same revision as this file — an attribute
+added to an already-broken type, say — names the commit that introduced the
+hazard the change responds to, because no earlier commit carries it. Wall-clock
+and RSS figures come from one machine; they are evidence of direction and
+scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
+`freq_keys`, `index_bytes`, artifact `sha256`) are the gateable ones.
 
 ## [Unreleased]
 
 ### Added
 
+- `CorpusIndex::warm()` — open the index's lazy query pool explicitly. Every
+  read-only open entry point calls it before returning, so an index opened for
+  reading is queryable; `CorpusIndex::open` does not, because a build never
+  queries. It stays public for a caller that builds an index and then serves it
+  from several threads, where the open failure can be surfaced on the caller's
+  own thread before the index is shared (`52d7f22`).
 - `QueryError::Pool(OpenError)` — the lazy reader pool can fail to open its
   readers; before this variant that failure was unreachable from a query. It is
   only reachable through an index a builder entry point returned: the read-only
@@ -60,7 +69,7 @@ artifact `sha256`) are the gateable ones.
   now builds on that toolchain) (`e304fb3`).
 - `QueryError` is now `#[non_exhaustive]`: adding a variant is no longer a
   breaking change, at the cost of one compile error at every downstream
-  exhaustive match.
+  exhaustive match. `Pool` (`52d7f22`) is the variant that forced it.
 - `OpenError` and `RebuildReason` are now `#[non_exhaustive]` for the same
   reason. Both already carried the hazard — `HotJournal` was added in
   `a8054f6`, so downstream exhaustive matches were already broken by that
@@ -101,8 +110,9 @@ artifact `sha256`) are the gateable ones.
   bought nothing (interleaved samples put dropping it 3.6 ms faster at the
   median, `9c69dc6`); at 8000 documents on a 69.6 MiB artifact, `-65536` was
   57.7 ± 19.3 ms (1 SE) faster than SQLite's default for +64.5 MiB peak RSS
-  (116.2 → 182.2 MiB), and `-16384` was inside the noise band (−28.1 ± 19.3 ms)
-  for +14.6 MiB, so the default cache (~2 MiB) stays (`f824134`).
+  (116,176 → 182,194 KiB, i.e. 113.5 → 177.9 MiB), and `-16384` was inside the
+  noise band (−28.1 ± 19.3 ms) for +14.6 MiB, so the default cache (~2 MiB)
+  stays (`f824134`).
 - Chunk content is sized to its exact UTF-8 length before it is filled. The
   previous `String::extend` path pre-reserved the *character* count and doubled
   capacity on multibyte text, and one slack buffer per document stayed resident
