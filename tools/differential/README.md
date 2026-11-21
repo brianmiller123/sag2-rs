@@ -340,8 +340,9 @@ Two class selectors in the corpus exist only to keep the build surfaces honest:
 U+A7DC and U+105C0 (assigned after Unicode 13) are letters for the `regex`
 module's `\p{L}` but not for CPython 3.10's `str.isalnum()`, which is what
 `diversity_tokens` follows (`[^\W_]`).  They must therefore never become terms,
-so a regression to the regex class adds keys to `statistics.frequencies` and
-`diversity_idf`.  A row with a present `"path": null` pins the Markdown branch
+so a regression to the regex class adds keys to `diversity_idf` (the FTS5 `body`
+vocabulary in `statistics.frequencies` is unaffected — it does not see query-side
+diversity tokens).  A row with a present `"path": null` pins the Markdown branch
 that null shares with `""`/absent.  `ci_check.py` scans the corpus for both and
 refuses a golden that lost them.
 
@@ -406,8 +407,16 @@ prunes files the manifest does not list.
 
 Procedure:
 
-1. Run the export twice; `diff -r` the two output directories and the committed
-   `golden/` — all three must be byte-identical.
+1. Run the export twice into two scratch targets (the default `--golden` writes
+   the committed tree, so never rely on it for this check); `diff -r` the two
+   scratch copies and the committed `golden/` — all three must be
+   byte-identical:
+   ```sh
+   python3 tools/differential/export_golden.py --golden /tmp/golden-a
+   python3 tools/differential/export_golden.py --golden /tmp/golden-b
+   diff -r /tmp/golden-a /tmp/golden-b
+   diff -r /tmp/golden-a tools/differential/golden
+   ```
 2. Review the diff.  The dumps are one line each, so compare them through
    `jq -S .` (or `python3 -m json.tool`):
    ```sh
