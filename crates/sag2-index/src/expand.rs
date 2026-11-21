@@ -234,6 +234,23 @@ fn is_letter_or_number(character: char) -> bool {
 /// `(?<![\p{L}\p{N}])(?:alias1|alias2|…)(?![\p{L}\p{N}])`, `IGNORECASE`, with
 /// the alternatives sorted by `(-len(value), value)`.  Python's alternation is
 /// ordered, so the sort is what makes the longest alias win.
+///
+/// `IGNORECASE` alone is the `regex` module's default (V0) mode, i.e. *simple*
+/// case folding: one pattern character matches one input character, and
+/// `FULLCASE` is not set, so `ß`, `ẞ` and `ﬁ` never satisfy `ss`/`fi`
+/// (`reviews/b2m-audit-unverified/m1.md`, measured through the reference's own
+/// `repair_names`).  One character at a time is therefore the right fold unit.
+///
+/// The two sides can still disagree, in one direction only, where `regex`'s
+/// folding table equates a key character with an input character that
+/// `str.casefold` does not — the Turkic `İ`/`i` and `I`/`ı` pairs, plus new case
+/// pairs from a Unicode version newer than the CPython 3.12.11 tables this port
+/// pins.  Such a match cannot substitute: `sag2.py:411` looks the run up as
+/// `aliases[source.casefold()]`, and the run's casefold differs from the matched
+/// key at exactly that character, so the reference raises `KeyError` while this
+/// port reports no match and leaves the text unchanged.  Emulating it would mean
+/// embedding a second, version-dependent folding table — and its only outcome is
+/// that error — so the divergence is recorded rather than implemented.
 pub(crate) struct NamePattern {
     /// Each alias as its per-character `str.casefold()` sequence.
     aliases: Vec<Vec<String>>,
@@ -946,5 +963,111 @@ mod tests {
             &query_tokens,
             &query_set
         ));
+    }
+
+    /// The reference's own answers for the aliases that expose case folding.
+    ///
+    /// `(text, alias key, match length)`; each expected value is what the
+    /// reference `CorpusIndex.repair_names` (`sag2.py:403-421`) decided, driven
+    /// under CPython 3.10.18 and `regex` 2026.9.3 with the pattern of
+    /// `sag2.py:314-326` (`IGNORECASE` only, default V0).  Its two `has_match`
+    /// probes were stubbed — the question here is where and how long the pattern
+    /// matches, not what a corpus contains — and the harness is in
+    /// `reviews/b2m-audit-unverified/m1.md`.  A leading or trailing letter or
+    /// number blocks the match, which is why every case is asked at offset 0 of
+    /// its whole run.
+    #[test]
+    fn the_name_pattern_folds_exactly_like_the_reference_pattern() {
+        use super::NamePattern;
+
+        let pairs: &[(&str, &str, Option<usize>)] = &[
+            // Accents are not folded by `IGNORECASE`: the alias map exists for that.
+            ("münchen", "munchen", None),
+            ("MÜNCHEN", "munchen", None),
+            // Multi-character folds: `FULLCASE` is off in V0, so one source
+            // character never satisfies two key characters.
+            ("straße", "strasse", None),
+            ("STRAẞE", "strasse", None),
+            ("ﬁle", "file", None),
+            // The Turkic dotted capital: `regex`'s table equates it with `i`,
+            // `str.casefold` expands it to `i` + U+0307; the reference then
+            // raises `KeyError` out of `aliases[source.casefold()]`, so the
+            // documented behaviour is "no match", not a substitution.
+            ("İstanbul", "istanbul", None),
+            // Single-character folding, case included, is the positive control.
+            ("MÜNCHEN", "münchen", Some(7)),
+            // The mirrored direction of the `ß` pair.  The key cannot come from
+            // the reference's alias construction ("Straße".casefold() would have
+            // made it `strasse`), and both sides reject it: the fourth text
+            // character is `s`, the fourth key unit is `casefold("ß") = "ss"`.
+            ("strasse", "straße", None),
+        ];
+        for (text, key, expected) in pairs {
+            let mut aliases: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            aliases.insert((*key).to_owned(), (*text).to_owned());
+            let pattern = NamePattern::compile(&aliases).expect("one alias");
+            let characters: Vec<char> = text.chars().collect();
+            assert_eq!(
+                pattern.match_at(&characters, 0),
+                *expected,
+                "text {text:?} against key {key:?}"
+            );
+        }
+    }
+
+    /// `(?<![\p{L}\p{N}])` / `(?![\p{L}\p{N}])`: a run inside a word is not a name.
+    #[test]
+    fn the_name_pattern_keeps_the_reference_word_boundaries() {
+        use super::NamePattern;
+
+        let mut aliases: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        aliases.insert("münchen".to_owned(), "München".to_owned());
+        let pattern = NamePattern::compile(&aliases).expect("one alias");
+
+        let at = |text: &str| {
+            let characters: Vec<char> = text.chars().collect();
+            (0..characters.len()).find_map(|start| pattern.match_at(&characters, start))
+        };
+        assert_eq!(at("MÜNCHEN"), Some(7));
+        // A letter or number on either side makes it a different word.
+        assert_eq!(at("xMÜNCHEN"), None);
+        assert_eq!(at("MÜNCHENx"), None);
+        assert_eq!(at("3MÜNCHEN"), None);
+        // Punctuation is a boundary, as in the reference's lookarounds.
+        assert_eq!(at("MÜNCHEN-Hafen"), Some(7));
+        assert_eq!(at("aus München,"), Some(7));
+    }
+
+    /// An exact spelling always matches, including keys that are not their own
+    /// casefold.
+    ///
+    /// Keys are `fold_latin_accents(NFKC(title).casefold())` (`build.rs:757-770`).
+    /// Recomposing a decomposed sequence can produce a character whose
+    /// `casefold` is again a sequence (`ΐ`, `ΰ`, …), and the reference then
+    /// raises `KeyError` out of `aliases[source.casefold()]` (`sag2.py:411`) even
+    /// for the exact spelling; `replacement` misses the same lookup and reports
+    /// `ExpansionError::UnknownAlias`.
+    #[test]
+    fn an_exact_spelling_always_matches_its_alias() {
+        use super::NamePattern;
+
+        for key in ["München", "strasse", "istanbul", "ΐ"] {
+            let mut aliases: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            aliases.insert(key.to_owned(), key.to_owned());
+            let pattern = NamePattern::compile(&aliases).expect("one alias");
+            let characters: Vec<char> = key.chars().collect();
+            assert_eq!(
+                pattern.match_at(&characters, 0),
+                Some(characters.len()),
+                "key {key:?}"
+            );
+        }
+
+        // `ΐ` is the key that is not its own casefold: the alias lookup uses the
+        // expanded form, which no compiled key holds.
+        assert_eq!(sag2_core::casefold("ΐ"), "ι\u{308}\u{301}");
     }
 }

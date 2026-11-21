@@ -118,6 +118,59 @@ fn build_then_search_round_trips() {
 }
 
 #[test]
+fn an_empty_query_reports_no_hits_on_both_paths() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let index = directory.path().join("de.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        index.to_str().expect("index path"),
+        "--profile",
+        "multilingual-v1-de",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    let index = index.to_str().expect("index path").to_owned();
+
+    // A query whose tokenisation is empty — no characters, only punctuation —
+    // is the empty FTS expression.  FTS5 rejects that expression
+    // (`fts5: syntax error near ""`), so the retrieval path must not hand it to
+    // SQLite: the reference breaks out of `search_sag2` before retrieving
+    // (`sag2.py:955`), and a legal query with no candidates is not a usage error.
+    for query in ["", "?!"] {
+        let plain = run(&["search", "--index", &index, "--query", query]);
+        assert_eq!(
+            plain.status.code(),
+            Some(0),
+            "query {query:?}: {}",
+            stderr(&plain)
+        );
+        let plain_stdout = stdout(&plain);
+        assert!(
+            plain_stdout.contains("expression: \n") && plain_stdout.contains("hits:       0"),
+            "query {query:?}:\n{plain_stdout}"
+        );
+
+        let judged = run(&[
+            "search", "--index", &index, "--query", query, "--judge", "oracle",
+        ]);
+        assert_eq!(
+            judged.status.code(),
+            Some(0),
+            "query {query:?}: {}",
+            stderr(&judged)
+        );
+        let judged_stdout = stdout(&judged);
+        assert!(
+            judged_stdout.contains("candidates: 0"),
+            "query {query:?}:\n{judged_stdout}"
+        );
+    }
+}
+
+#[test]
 fn refused_open_exits_three_with_the_typed_error() {
     let directory = tempfile::tempdir().expect("temp dir");
     let corpus = write_corpus(directory.path());

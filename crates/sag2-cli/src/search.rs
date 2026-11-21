@@ -142,9 +142,18 @@ fn retrieve(
     expression: &str,
     limit: usize,
 ) -> Result<ExitCode, String> {
-    let hits = opened
-        .retrieve(expression, &Default::default(), limit, None)
-        .map_err(|error| format!("retrieval failed: {error}"))?;
+    // `sag2.py:955` breaks out of `search_sag2` before retrieving when
+    // `match_query` produced nothing, so an empty query has no candidates; FTS5
+    // rejects the empty expression itself (`fts5: syntax error near ""`), so
+    // handing it to `retrieve` would report a syntax error for a legal query.
+    // The `--judge` path already returns early inside `sag2::search`.
+    let hits = if expression.is_empty() {
+        Vec::new()
+    } else {
+        opened
+            .retrieve(expression, &Default::default(), limit, None)
+            .map_err(|error| format!("retrieval failed: {error}"))?
+    };
     println!("judge:      none (BM25 retrieval only)");
     println!("hits:       {}", hits.len());
     for (rank, hit) in hits.iter().enumerate() {

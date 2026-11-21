@@ -283,7 +283,10 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `OpenOutcome.rebuilt = Some(RebuildReason::HotJournal)`, while
   `RebuildPolicy::Strict` and the read-only entry points refuse with
   `OpenError::HotJournal { journal }` rather than a bare
-  `SQLITE_READONLY_ROLLBACK` (`a8054f6`).
+  `SQLITE_READONLY_ROLLBACK` (`a8054f6`). That one-byte test also closes the
+  reachability question audit 2026-11-21 left open as U4: a header torn to any
+  length from 1 to 7 bytes with a non-zero first byte is hot, because the
+  classification no longer needs eight bytes to exist.
 - The build no longer pins `PRAGMA cache_size=-65536` (64 MiB). Both
   measurements kept it out: at 2000 documents it cost +9.69 MiB peak RSS and
   bought nothing (interleaved samples put dropping it 3.6 ms faster at the
@@ -304,6 +307,52 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   generation guard already makes a cold-hop stampede safe (`543d9f2`).
   Responses are unchanged — the guard closes a cache-poisoning window, not a
   ranking difference.
+- `sag2-cli search --query ""` — or any query whose tokenisation is empty, such
+  as `"?!"` — reports `hits: 0` and exits 0 on both paths. The non-judge path
+  handed the empty expression to FTS5, which rejects it (`fts5: syntax error
+  near ""`, measured on the vendored SQLite 3.50.2), so the same query exited 3
+  without `--judge` and 0 with `--judge oracle`, whose `sag2::search` returns
+  early on an empty expression. The reference breaks out of `search_sag2`
+  before retrieving when `match_query` produced nothing (`sag2.py:955`), so "no
+  candidates" is its answer and the guard belongs at the CLI's retrieval call
+  (`ee9f49a` added the unchecked path, audit 2026-11-21 U2).
+
+### Reference divergences
+
+Behaviour that is deliberately not the reference's, measured rather than
+assumed; the experiments and their verbatim outputs are in
+`reviews/b2m-audit-unverified/m1.md`.
+
+- **A `source_dir` build does not verify a recorded file hash.** `sag2.py:271-276`
+  re-reads every source file and raises "Source changed since indexing" when its
+  sha256 no longer matches the `source_files` row. The port's `Document` carries
+  no sha256 (`build.rs:236-246`), so the check is inexpressible, and the hash it
+  writes to `source_files` always describes the bytes it just read. Nothing can
+  serve a stale `source_dir` build either: this reader refuses that layout
+  outright (`open.rs:1149-1151`), and a rebuild re-chunks from the bytes on
+  disk. Divergence U3 of audit 2026-11-21, recorded rather than implemented.
+- **`NamePattern` folds one character at a time, which is what the reference
+  does — except where its table is newer.** The reference compiles the pattern
+  with `IGNORECASE` alone (`sag2.py:314-326`), which is the `regex` module's
+  default V0 mode: *simple* case folding, one pattern character to one input
+  character. `FULLCASE` is not set, so `ß`, `ẞ` and `ﬁ` do not satisfy `ss`/`fi`
+  — measured through `CorpusIndex.repair_names` itself with `regex` 2026.9.3, in
+  which adding `FULLCASE` makes those pairs match; the reference does not add
+  it. Scanning all 0x110000 code points with the port's own `casefold` table,
+  the two rules differ on 114 (key character, input character) pairs, every one
+  a one-to-one character pair, and every one in the direction "reference
+  matches, port does not" — none in the other direction. Four belong to the
+  Turkic `İ`/`i` and `I`/`ı` family; the other 110 are case pairs `regex`
+  relates while `str.casefold`, as pinned by the port's Unicode 15.0 tables,
+  does not (both characters exist there as letters with no fold, so the pairs
+  are post-15.0 case pairs). No substitution can ride on such a match:
+  `sag2.py:411` looks the run up as `aliases[source.casefold()]`, so the
+  reference either finds an alias equal to the run's own casefold — which is
+  itself an alternative both sides match, so the port reaches the same target
+  through it — or it raises `KeyError`, which this port cannot raise without
+  first matching. Emulating it would mean embedding a second, version-dependent
+  folding table whose only added outcome is that error (`29b0738`, audit
+  2026-11-21 U1).
 
 ### Compatibility decisions
 
