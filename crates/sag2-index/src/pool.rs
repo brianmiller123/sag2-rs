@@ -22,6 +22,8 @@
 use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -112,6 +114,16 @@ impl QueryCache {
 
     /// The cached list, relinked to the young end of the recency list.
     fn get(&mut self, key: &RankKey) -> Option<Arc<Vec<(i64, f64)>>> {
+        #[cfg(test)]
+        if self.capacity == 0 {
+            // A zero-capacity cache never publishes, so the miss below cannot
+            // hide an entry; audit that shape like any other exit.
+            assert!(
+                self.entries.is_empty() && self.slots.is_empty() && self.free.is_empty(),
+                "cache.get: a zero-capacity cache holds an entry"
+            );
+            self.audit("cache.get(empty)");
+        }
         let entry = self.entries.get(key)?;
         let value = Arc::clone(&entry.value);
         let node = entry.node;
@@ -123,6 +135,16 @@ impl QueryCache {
 
     fn put(&mut self, key: RankKey, value: Arc<Vec<(i64, f64)>>) {
         if self.capacity == 0 {
+            #[cfg(test)]
+            {
+                // The early return is the only path at capacity zero: nothing
+                // was published, and the arena must still be empty.
+                assert!(
+                    self.entries.is_empty() && self.slots.is_empty() && self.free.is_empty(),
+                    "cache.put: a zero-capacity cache holds an entry"
+                );
+                self.audit("cache.put(empty)");
+            }
             return;
         }
         if let Some(node) = self.entries.get(&key).map(|entry| entry.node) {
@@ -332,7 +354,7 @@ enum Seam {
 #[cfg(test)]
 type RankedHook = Box<dyn FnOnce(&SharedQuery) + Send>;
 
-/// The generation label of the [`Reader::ranked`] call in progress on this
+/// The generation label of each [`Reader::ranked`] call in progress on this
 /// thread (`#[cfg(test)]`).
 ///
 /// `ranked` samples the generation once and carries it to both inserts, so the
@@ -341,38 +363,64 @@ type RankedHook = Box<dyn FnOnce(&SharedQuery) + Send>;
 /// with it, which makes "one sample, one label" an assertion rather than a
 /// convention.  A thread that is not inside `ranked` has no label recorded, so
 /// the direct `SharedQuery` tests can publish without one.
+///
+/// Samples are kept per pool in a stack: a nested `ranked` on another pool (or
+/// the same one) pushes its own entry and pops exactly that entry, so the
+/// enclosing call stays guarded, and a publish into one pool is compared only
+/// with that pool's sample — never with a sample another pool's nested call
+/// left on the thread.
 #[cfg(test)]
 mod label {
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
+    // The `(pool, generation)` samples of the `ranked` calls in progress on
+    // this thread, innermost last.
     thread_local! {
-        static SAMPLED: Cell<Option<u64>> = const { Cell::new(None) };
+        static SAMPLED: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Records the label for one `ranked` call and forgets it on drop, so an
-    /// early `?` return does not leave a stale sample behind.
-    pub(super) struct Sampled(());
+    /// The identity a sample is keyed by: the pool's address.
+    fn pool_key(pool: &super::SharedQuery) -> usize {
+        std::ptr::from_ref(pool) as usize
+    }
+
+    /// Records the label for one `ranked` call on `pool` and removes it on
+    /// drop, so an early `?` return, a panic unwind or a nested call leaves
+    /// every enclosing sample intact.
+    pub(super) struct Sampled {
+        pool: usize,
+    }
 
     impl Sampled {
-        pub(super) fn new(generation: u64) -> Self {
-            SAMPLED.with(|slot| slot.set(Some(generation)));
-            Sampled(())
+        pub(super) fn new(pool: &super::SharedQuery, generation: u64) -> Self {
+            let pool = pool_key(pool);
+            SAMPLED.with(|samples| samples.borrow_mut().push((pool, generation)));
+            Sampled { pool }
         }
     }
 
     impl Drop for Sampled {
         fn drop(&mut self) {
-            SAMPLED.with(|slot| slot.set(None));
+            SAMPLED.with(|samples| {
+                let mut samples = samples.borrow_mut();
+                if let Some(index) = samples.iter().rposition(|(pool, _)| *pool == self.pool) {
+                    samples.remove(index);
+                }
+            });
         }
     }
 
-    /// Assert a publish carries this thread's sampled label, when it has one.
-    pub(super) fn audit(site: &str, generation: u64) {
-        SAMPLED.with(|slot| {
-            if let Some(sampled) = slot.get() {
+    /// Assert a publish into `pool` carries that pool's sampled label, when it
+    /// has one.
+    pub(super) fn audit(pool: &super::SharedQuery, site: &str, generation: u64) {
+        let pool = pool_key(pool);
+        SAMPLED.with(|samples| {
+            let samples = samples.borrow();
+            if let Some((_, sampled)) = samples.iter().rev().find(|(key, _)| *key == pool) {
                 assert_eq!(
-                    sampled, generation,
-                    "{site} published a value labeled {generation}, but its call sampled {sampled}"
+                    *sampled, generation,
+                    "{site} published a value labeled {generation}, but its call on this pool \
+                     sampled {sampled}"
                 );
             }
         });
@@ -390,18 +438,22 @@ mod label {
 ///
 /// # Concurrency validation
 ///
-/// A `#[cfg(test)]` auditor runs after every publish and every invalidation:
-/// it asserts that a published value's label equals both the state's
-/// generation and the generation its call sampled, that `stats`,
+/// A `#[cfg(test)]` auditor runs after every publish, every dropped publish
+/// and every invalidation — in the zero-capacity configuration too, where the
+/// publish sites first assert they retained nothing, so no supported capacity
+/// goes unchecked.  It asserts that a published value's label equals both the
+/// state's generation and the generation its call sampled, that `stats`,
 /// `stats_order` and the ranking LRU never exceed `capacity`, that
 /// `stats_order` is duplicate-free and holds exactly the `stats` keys, and
 /// that the cache's live entries plus free slabs partition an arena no larger
 /// than `capacity` (no leaked or doubly freed slot).  Two deterministic
-/// interleavings — [`Seam::BeforeStatsInsert`] and
-/// [`Seam::BeforeRankingInsert`] — drop an `invalidate` between the generation
-/// sample and each insert and assert the superseded blob/ranking is dropped
-/// and the next call recomputes a bit-identical value.  A four-reader /
-/// one-writer stress test compares every round to a reference pool.
+/// interleavings — `Seam::BeforeStatsInsert` and `Seam::BeforeRankingInsert` —
+/// drop an `invalidate` between the generation sample and each insert and
+/// assert the superseded blob/ranking is dropped and the next call recomputes
+/// a bit-identical value.  A four-reader / one-writer stress test compares
+/// every round to a reference pool, asserts that at least one invalidation
+/// landed inside a reader call, and asserts that at least one publish was
+/// dropped because its generation had already been replaced.
 ///
 /// This is protocol coverage, **not** race detection: ThreadSanitizer and loom
 /// were unavailable (no nightly toolchain manifest, the machine is offline with
@@ -415,6 +467,15 @@ struct SharedQuery {
     /// [`Reader::ranked`] call (`#[cfg(test)]`).
     #[cfg(test)]
     seam: Mutex<Option<(Seam, RankedHook)>>,
+    /// How many computed values a publish site dropped because a reader had
+    /// already replaced the generation they were labeled with (`#[cfg(test)]`).
+    ///
+    /// A test can count invalidations without observing a rejected value; this
+    /// counter is the evidence that a value computed under the old state
+    /// actually reached a publish site and was discarded, not merely that a
+    /// new generation was observed between two calls.
+    #[cfg(test)]
+    dropped: AtomicU64,
 }
 
 struct SharedInner {
@@ -441,6 +502,8 @@ impl SharedQuery {
             }),
             #[cfg(test)]
             seam: Mutex::new(None),
+            #[cfg(test)]
+            dropped: AtomicU64::new(0),
         }
     }
 
@@ -452,6 +515,13 @@ impl SharedQuery {
 
     fn generation(&self) -> u64 {
         self.lock().generation
+    }
+
+    /// The number of publishes dropped because their generation was already
+    /// superseded (`#[cfg(test)]`).
+    #[cfg(test)]
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Forget every value computed from an older database state.
@@ -528,12 +598,28 @@ impl SharedQuery {
                     inner.generation, generation,
                     "insert_ranking published a ranking under generation {generation}"
                 );
-                label::audit("insert_ranking", generation);
+                label::audit(self, "insert_ranking", generation);
             }
             inner.cache.put(key, value);
+        } else {
+            // A reader saw the write that replaced the state this ranking was
+            // computed from: drop it rather than publish it as current.
+            #[cfg(test)]
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(test)]
-        inner.audit("insert_ranking");
+        {
+            // A supported configuration can forbid caching altogether; both
+            // publish paths then still assert they retained nothing.
+            assert!(
+                inner.capacity > 0
+                    || (inner.cache.entries.is_empty()
+                        && inner.cache.slots.is_empty()
+                        && inner.cache.free.is_empty()),
+                "insert_ranking: a zero-capacity state retained a ranking"
+            );
+            inner.audit("insert_ranking");
+        }
     }
 
     /// The `sag_stats` blob for `expression`, computed on `db` on a miss.
@@ -569,6 +655,22 @@ impl SharedQuery {
     fn insert_stats(&self, expression: Arc<str>, blob: Arc<Vec<u8>>, generation: u64) {
         let mut inner = self.lock();
         if inner.generation != generation || inner.capacity == 0 {
+            #[cfg(test)]
+            {
+                if inner.generation != generation {
+                    // The blob was computed from a state another reader has
+                    // already replaced: drop it rather than publish it as
+                    // current.
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                if inner.capacity == 0 {
+                    assert!(
+                        inner.stats.is_empty() && inner.stats_order.is_empty(),
+                        "insert_stats: a zero-capacity state retained a blob"
+                    );
+                }
+                inner.audit("insert_stats(dropped)");
+            }
             return;
         }
         #[cfg(test)]
@@ -579,7 +681,7 @@ impl SharedQuery {
                 inner.generation, generation,
                 "insert_stats published a blob under generation {generation}"
             );
-            label::audit("insert_stats", generation);
+            label::audit(self, "insert_stats", generation);
         }
         if inner.stats.insert(Arc::clone(&expression), blob).is_none() {
             inner.stats_order.push_back(expression);
@@ -605,8 +707,9 @@ impl SharedQuery {
 impl SharedInner {
     /// Assert the shared state's protocol invariants (`#[cfg(test)]`).
     ///
-    /// Called after every publish and every invalidation, so a test that drives
-    /// the state through the real code paths cannot set one invariant aside:
+    /// Called after every publish, every dropped publish and every
+    /// invalidation, so a test that drives the state through the real code
+    /// paths cannot set one invariant aside:
     ///
     /// * (c) both maps and the ranking arena stay within `capacity`, and
     ///   `stats_order` is a duplicate-free FIFO holding exactly the keys
@@ -730,7 +833,7 @@ impl Reader {
         }
         let generation = shared.generation();
         #[cfg(test)]
-        let _sampled = label::Sampled::new(generation);
+        let _sampled = label::Sampled::new(shared, generation);
         let stats = shared.stats(&request.expression, &self.db, generation)?;
         #[cfg(test)]
         shared.run_seam(Seam::BeforeRankingInsert);
@@ -1019,7 +1122,7 @@ mod tests {
 
     use rusqlite::Connection;
 
-    use super::{QueryCache, QueryOptions, QueryPool, Seam, SharedQuery};
+    use super::{label, QueryCache, QueryOptions, QueryPool, Seam, SharedQuery};
     use crate::open::OpenError;
     use crate::retrieve::{QueryError, RankKey, RankRequest, RankedRow};
     use crate::{CorpusIndex, Document, IndexOptions, Profile, RebuildPolicy};
@@ -1515,12 +1618,116 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_capacity_pool_answers_correctly_and_publishes_nothing() {
+        // `cache_entries = 0` is a supported configuration (capacity zero) and
+        // takes the insert paths' early return.  The audited early returns
+        // assert nothing was published there; this drives a whole pool through
+        // that configuration and checks the answers are still right.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (path, _index) = cold_index(&directory);
+        let pool = QueryPool::new(
+            &path,
+            QueryOptions {
+                workers: 2,
+                cache_entries: 0,
+            },
+        );
+        let request = RankRequest::new("\"anchor\"", &BTreeSet::new(), 10);
+        let key = request.key(None);
+        let expected = fresh_pool(&path)
+            .retrieve_rows(&request, None)
+            .expect("the reference retrieval runs");
+        assert!(!expected.is_empty(), "the fixture expression matches");
+
+        for round in 0..3 {
+            let rows = pool
+                .retrieve_rows(&request, None)
+                .expect("a zero-capacity pool still answers");
+            compare_rows(&rows, &expected, &format!("zero-capacity round {round}"))
+                .unwrap_or_else(|difference| panic!("{difference}"));
+            assert_eq!(pool.stats_len(), 0, "round {round}: no blob is retained");
+            assert!(
+                pool.shared.ranking(&key).is_none(),
+                "round {round}: no ranking is retained"
+            );
+        }
+        assert_eq!(pool.shared.generation(), 0, "no invalidation was observed");
+        pool.shared.lock().audit("zero-capacity");
+    }
+
+    #[test]
+    #[should_panic(expected = "published a value labeled 3")]
+    fn a_nested_sample_does_not_disable_the_outer_label_guard() {
+        // The sample stack must restore the outer entry when the inner guard
+        // drops.  A plain overwrite leaves no sample behind, so the mismatched
+        // publish below would go unchecked and this test would not panic.
+        let outer = SharedQuery::new(4);
+        let inner = SharedQuery::new(4);
+        let _outer = label::Sampled::new(&outer, 1);
+        {
+            let _inner = label::Sampled::new(&inner, 2);
+            label::audit(&inner, "nested sample", 2);
+        }
+        label::audit(&outer, "outer sample", 3);
+    }
+
+    #[test]
+    fn a_sample_from_another_pool_does_not_trip_the_guard() {
+        // A hook that publishes into the outer pool while a nested call on a
+        // second pool is in progress must be judged against the outer pool's
+        // own sample, not against the nested one.
+        let outer = SharedQuery::new(4);
+        let inner = SharedQuery::new(4);
+        let _outer = label::Sampled::new(&outer, 1);
+        {
+            let _inner = label::Sampled::new(&inner, 2);
+            label::audit(&outer, "outer publish during nesting", 1);
+        }
+        label::audit(&outer, "outer publish", 1);
+    }
+
+    #[test]
     fn concurrent_ranked_calls_match_a_reference_pool_under_invalidation() {
         const READERS: usize = 4;
-        const ROUNDS: usize = 150;
+        /// Stress floor: every reader always completes this many rounds, so the
+        /// run keeps comparing against the reference pool under load.
+        const MIN_ROUNDS: usize = 150;
+        /// Hard cap: the floor is extended until a mid-call invalidation and a
+        /// rejected publish have both been observed, but never past this many
+        /// rounds.  Reaching it without both makes the assertions below fail
+        /// instead of passing vacuously.
+        const MAX_ROUNDS: usize = 600;
         /// The hard bound: a reader that does not report inside it is stuck on
         /// a lock, which is a protocol failure rather than a slow machine.
         const BUDGET: Duration = Duration::from_secs(5);
+
+        /// Stops and joins the invalidating writer on every exit path, so a
+        /// failed collection cannot leave it hot-spinning for the rest of the
+        /// test binary.
+        struct WriterGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<u64>>,
+        }
+
+        impl WriterGuard {
+            fn shutdown(mut self) -> u64 {
+                self.stop.store(true, Ordering::Relaxed);
+                self.handle
+                    .take()
+                    .expect("the writer is joined once")
+                    .join()
+                    .expect("the invalidating writer")
+            }
+        }
+
+        impl Drop for WriterGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
 
         let directory = tempfile::tempdir().expect("temp dir");
         let (path, _index) = cold_index(&directory);
@@ -1551,31 +1758,46 @@ mod tests {
         pool.warm().expect("warm the pool");
 
         let stop = Arc::new(AtomicBool::new(false));
+        let overlapped_total = Arc::new(AtomicUsize::new(0));
         let (sender, receiver) = mpsc::channel();
-        let writer = {
-            let pool = Arc::clone(&pool);
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut invalidations = 0u64;
-                while !stop.load(Ordering::Relaxed) {
-                    pool.shared.invalidate();
-                    invalidations += 1;
-                    std::thread::yield_now();
-                }
-                invalidations
-            })
+        let writer = WriterGuard {
+            stop: Arc::clone(&stop),
+            handle: Some({
+                let pool = Arc::clone(&pool);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut invalidations = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        pool.shared.invalidate();
+                        invalidations += 1;
+                        std::thread::yield_now();
+                    }
+                    invalidations
+                })
+            }),
         };
         let readers = (0..READERS)
             .map(|_| {
                 let pool = Arc::clone(&pool);
                 let expected = Arc::clone(&expected);
+                let overlapped_total = Arc::clone(&overlapped_total);
                 let sender = sender.clone();
                 std::thread::spawn(move || {
                     let mut checked = 0usize;
+                    let mut overlapped = 0usize;
                     let mut mismatches = Vec::new();
-                    for _ in 0..ROUNDS {
+                    for round in 0..MAX_ROUNDS {
                         for (request, want) in expected.iter() {
-                            match pool.retrieve_rows(request, None) {
+                            // Sample the generation around the call, not around
+                            // the loop: a change here means an invalidation
+                            // landed inside this reader's own work.
+                            let before = pool.shared.generation();
+                            let result = pool.retrieve_rows(request, None);
+                            if pool.shared.generation() != before {
+                                overlapped += 1;
+                                overlapped_total.fetch_add(1, Ordering::Relaxed);
+                            }
+                            match result {
                                 Ok(rows) => {
                                     if let Err(difference) =
                                         compare_rows(&rows, want, &request.expression)
@@ -1589,8 +1811,19 @@ mod tests {
                             }
                             checked += 1;
                         }
+                        // A fast machine can finish a round without catching an
+                        // invalidation mid-call.  Keep the pool under load until
+                        // an overlap and a rejected publish have both been
+                        // observed, so green cannot mean single-threaded
+                        // caching only; `MAX_ROUNDS` bounds the extension.
+                        if round + 1 >= MIN_ROUNDS
+                            && overlapped_total.load(Ordering::Relaxed) > 0
+                            && pool.shared.dropped() > 0
+                        {
+                            break;
+                        }
                     }
-                    let _ = sender.send((checked, mismatches));
+                    let _ = sender.send((checked, overlapped, mismatches));
                 })
             })
             .collect::<Vec<_>>();
@@ -1601,31 +1834,52 @@ mod tests {
         // reader drops its sender, which surfaces as `Disconnected` at once.
         let deadline = Instant::now() + BUDGET;
         let mut checked = 0usize;
+        let mut overlapped = 0usize;
         let mut mismatches = Vec::new();
         for _ in 0..READERS {
             let left = deadline.saturating_duration_since(Instant::now());
             match receiver.recv_timeout(left) {
-                Ok((count, problems)) => {
+                Ok((count, overlaps, problems)) => {
                     checked += count;
+                    overlapped += overlaps;
                     mismatches.extend(problems);
                 }
                 Err(error) => panic!("a reader did not finish within {BUDGET:?}: {error}"),
             }
         }
-        stop.store(true, Ordering::Relaxed);
-        let invalidations = writer.join().expect("the invalidating writer");
+        let invalidations = writer.shutdown();
         for reader in readers {
             reader.join().expect("a reader thread");
         }
 
+        let dropped = pool.shared.dropped();
+        assert!(
+            checked >= READERS * MIN_ROUNDS * expected.len(),
+            "every reader must complete at least {MIN_ROUNDS} rounds: {checked} readings"
+        );
         assert_eq!(
-            checked,
-            READERS * ROUNDS * expected.len(),
-            "every reader round must complete"
+            checked % expected.len(),
+            0,
+            "a reader stopped in the middle of a round"
         );
         assert!(
             invalidations > 0,
             "the writer must invalidate at least once"
+        );
+        // The non-degeneracy assertions: an invalidation must land inside a
+        // reader's call, and a value computed under the replaced state must
+        // actually reach a publish site and be dropped.  Without both, a green
+        // run proves only that caching and the reference pool agree when no
+        // reader is computing across a generation change.
+        assert!(
+            overlapped > 0,
+            "no invalidation landed inside a reader call in {MAX_ROUNDS} rounds \
+             ({checked} readings, {invalidations} invalidations)"
+        );
+        assert!(
+            dropped > 0,
+            "no publish was dropped under a superseded generation in {MAX_ROUNDS} \
+             rounds ({checked} readings, {invalidations} invalidations)"
         );
         assert!(
             mismatches.is_empty(),
@@ -1633,6 +1887,10 @@ mod tests {
             mismatches.len(),
             checked,
             mismatches.first().map(String::as_str).unwrap_or("none")
+        );
+        println!(
+            "stress: {checked} readings, {overlapped} overlapped invalidations, \
+             {dropped} dropped publishes, {invalidations} invalidations"
         );
         // The auditor also ran inside every publish and invalidation; this
         // final pass documents the state the readers left behind.
