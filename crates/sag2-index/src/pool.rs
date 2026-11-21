@@ -18,6 +18,8 @@
 //! returning; a query against a cold, broken pool reports the failure as
 //! [`QueryError::Pool`] instead.
 
+#[cfg(test)]
+use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -114,6 +116,8 @@ impl QueryCache {
         let value = Arc::clone(&entry.value);
         let node = entry.node;
         self.touch(node);
+        #[cfg(test)]
+        self.audit("cache.get");
         Some(value)
     }
 
@@ -124,11 +128,15 @@ impl QueryCache {
         if let Some(node) = self.entries.get(&key).map(|entry| entry.node) {
             self.entries.get_mut(&key).expect("checked above").value = value;
             self.touch(node);
+            #[cfg(test)]
+            self.audit("cache.put");
             return;
         }
         let node = self.allocate(key.clone());
         self.entries.insert(key, Entry { value, node });
         self.push_front(node);
+        #[cfg(test)]
+        self.audit("cache.put");
     }
 
     fn clear(&mut self) {
@@ -137,6 +145,8 @@ impl QueryCache {
         self.free.clear();
         self.head = None;
         self.tail = None;
+        #[cfg(test)]
+        self.audit("cache.clear");
     }
 
     /// A free arena index for `key`, evicting the LRU tail when the arena is
@@ -219,13 +229,155 @@ impl QueryCache {
             self.tail = Some(node);
         }
     }
+
+    /// Assert the slab-linked recency list is intact (`#[cfg(test)]`).
+    ///
+    /// The arena is a partition: every slot is either a live entry reachable
+    /// from `head` through `next` or a recycled index in `free`, never both and
+    /// never neither.  `entries.len() + free.len() == slots.len()` therefore
+    /// rules out both a leaked slot and a double free, and walking the list
+    /// with the cycle bound rules out a corrupt link pair.  The arena never
+    /// exceeds `capacity`, because an insertion at capacity recycles the
+    /// evicted tail's slot instead of growing it.
+    #[cfg(test)]
+    fn audit(&self, site: &str) {
+        assert!(
+            self.slots.len() <= self.capacity,
+            "{site}: the arena holds {} slots for capacity {}",
+            self.slots.len(),
+            self.capacity
+        );
+        assert!(
+            self.entries.len() <= self.capacity,
+            "{site}: {} entries for capacity {}",
+            self.entries.len(),
+            self.capacity
+        );
+        assert!(
+            self.free.len() <= self.slots.len(),
+            "{site}: {} free slots in an arena of {}",
+            self.free.len(),
+            self.slots.len()
+        );
+        assert_eq!(
+            self.entries.len() + self.free.len(),
+            self.slots.len(),
+            "{site}: live entries plus free slots do not partition the arena"
+        );
+        let mut free = HashSet::with_capacity(self.free.len());
+        for &slot in &self.free {
+            assert!(
+                (slot as usize) < self.slots.len(),
+                "{site}: free slot {slot} is outside the arena"
+            );
+            assert!(free.insert(slot), "{site}: slot {slot} was freed twice");
+        }
+        let mut live = 0usize;
+        let mut previous = None;
+        let mut cursor = self.head;
+        while let Some(node) = cursor {
+            assert!(
+                (node as usize) < self.slots.len(),
+                "{site}: a recency link points at {node}, outside the arena"
+            );
+            assert!(!free.contains(&node), "{site}: free slot {node} is linked");
+            let slot = &self.slots[node as usize];
+            assert_eq!(
+                slot.prev, previous,
+                "{site}: slot {node}'s prev link is broken"
+            );
+            match self.entries.get(&slot.key) {
+                Some(entry) => assert_eq!(
+                    entry.node, node,
+                    "{site}: slot {node} is linked but the entry points elsewhere"
+                ),
+                None => panic!("{site}: slot {node} is linked but its key has no entry"),
+            }
+            live += 1;
+            assert!(live <= self.slots.len(), "{site}: the recency list cycles");
+            previous = Some(node);
+            cursor = slot.next;
+        }
+        assert_eq!(previous, self.tail, "{site}: the tail link is broken");
+        assert_eq!(
+            live,
+            self.entries.len(),
+            "{site}: the recency list holds {live} of {} entries",
+            self.entries.len()
+        );
+        assert_eq!(
+            self.head.is_none(),
+            self.tail.is_none(),
+            "{site}: head and tail disagree on emptiness"
+        );
+    }
 }
 
-/// A hook [`Reader::ranked`] runs between the statistics lookup and the
-/// ranking insert (`#[cfg(test)]`), so a test can drive the interleaving that
-/// decides which generation labels the two inserts.
+/// The two points a test can inject an interleaving at (`#[cfg(test)]`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seam {
+    /// Inside [`SharedQuery::stats`], after `SAG_STATS_SQL` produced the blob
+    /// and before [`SharedQuery::insert_stats`] publishes it — the point where
+    /// a writer's invalidation can land between the generation sample and the
+    /// statistics insert.
+    BeforeStatsInsert,
+    /// Inside [`Reader::ranked`], after the statistics insert and before
+    /// [`SharedQuery::insert_ranking`] publishes the ranking.
+    BeforeRankingInsert,
+}
+
+/// A hook one [`Seam`] runs (`#[cfg(test)]`), so a test can drive the
+/// interleaving that decides which generation labels the two inserts.
 #[cfg(test)]
 type RankedHook = Box<dyn FnOnce(&SharedQuery) + Send>;
+
+/// The generation label of the [`Reader::ranked`] call in progress on this
+/// thread (`#[cfg(test)]`).
+///
+/// `ranked` samples the generation once and carries it to both inserts, so the
+/// insert guards are only sound while the label is still that one sample.  The
+/// guard records it and the two publish sites compare the label they were given
+/// with it, which makes "one sample, one label" an assertion rather than a
+/// convention.  A thread that is not inside `ranked` has no label recorded, so
+/// the direct `SharedQuery` tests can publish without one.
+#[cfg(test)]
+mod label {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SAMPLED: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// Records the label for one `ranked` call and forgets it on drop, so an
+    /// early `?` return does not leave a stale sample behind.
+    pub(super) struct Sampled(());
+
+    impl Sampled {
+        pub(super) fn new(generation: u64) -> Self {
+            SAMPLED.with(|slot| slot.set(Some(generation)));
+            Sampled(())
+        }
+    }
+
+    impl Drop for Sampled {
+        fn drop(&mut self) {
+            SAMPLED.with(|slot| slot.set(None));
+        }
+    }
+
+    /// Assert a publish carries this thread's sampled label, when it has one.
+    pub(super) fn audit(site: &str, generation: u64) {
+        SAMPLED.with(|slot| {
+            if let Some(sampled) = slot.get() {
+                assert_eq!(
+                    sampled, generation,
+                    "{site} published a value labeled {generation}, but its call sampled {sampled}"
+                );
+            }
+        });
+    }
+}
 
 /// The state one open index shares across its readers.
 ///
@@ -235,12 +387,34 @@ type RankedHook = Box<dyn FnOnce(&SharedQuery) + Send>;
 /// `generation` counter is the database-state half of the key — a reader bumps
 /// it when it observes a write — and an insert computed before a bump is
 /// dropped instead of published under the new generation.
+///
+/// # Concurrency validation
+///
+/// A `#[cfg(test)]` auditor runs after every publish and every invalidation:
+/// it asserts that a published value's label equals both the state's
+/// generation and the generation its call sampled, that `stats`,
+/// `stats_order` and the ranking LRU never exceed `capacity`, that
+/// `stats_order` is duplicate-free and holds exactly the `stats` keys, and
+/// that the cache's live entries plus free slabs partition an arena no larger
+/// than `capacity` (no leaked or doubly freed slot).  Two deterministic
+/// interleavings — [`Seam::BeforeStatsInsert`] and
+/// [`Seam::BeforeRankingInsert`] — drop an `invalidate` between the generation
+/// sample and each insert and assert the superseded blob/ranking is dropped
+/// and the next call recomputes a bit-identical value.  A four-reader /
+/// one-writer stress test compares every round to a reference pool.
+///
+/// This is protocol coverage, **not** race detection: ThreadSanitizer and loom
+/// were unavailable (no nightly toolchain manifest, the machine is offline with
+/// no `rust-src`, and the state is `std::sync`, which loom cannot model), so
+/// the tests assert the invariants and the observable results rather than
+/// memory-model legality.
 struct SharedQuery {
     inner: Mutex<SharedInner>,
-    /// Queued by [`intercept_ranked`](SharedQuery::intercept_ranked) and
-    /// consumed by the next [`Reader::ranked`] call (`#[cfg(test)]`).
+    /// The seam armed by [`intercept_ranked`](SharedQuery::intercept_ranked)
+    /// and the hook it runs, consumed by the first matching
+    /// [`Reader::ranked`] call (`#[cfg(test)]`).
     #[cfg(test)]
-    mid_ranked: Mutex<Option<RankedHook>>,
+    seam: Mutex<Option<(Seam, RankedHook)>>,
 }
 
 struct SharedInner {
@@ -266,7 +440,7 @@ impl SharedQuery {
                 cache: QueryCache::new(capacity),
             }),
             #[cfg(test)]
-            mid_ranked: Mutex::new(None),
+            seam: Mutex::new(None),
         }
     }
 
@@ -287,27 +461,51 @@ impl SharedQuery {
         inner.stats.clear();
         inner.stats_order.clear();
         inner.cache.clear();
+        #[cfg(test)]
+        {
+            // (b) After a bump nothing labeled with an older generation is
+            // left for a later lookup to read as current: both maps and the
+            // arena are empty and the auditor finds no orphans.
+            assert!(
+                inner.stats.is_empty() && inner.stats_order.is_empty(),
+                "invalidate left a statistics entry behind"
+            );
+            assert!(
+                inner.cache.entries.is_empty()
+                    && inner.cache.slots.is_empty()
+                    && inner.cache.free.is_empty()
+                    && inner.cache.head.is_none()
+                    && inner.cache.tail.is_none(),
+                "invalidate left a ranking entry behind"
+            );
+            inner.audit("invalidate");
+        }
     }
 
-    /// Queue `hook` to run inside the next [`Reader::ranked`] call, between the
-    /// statistics lookup and the ranking insert (`#[cfg(test)]`).
+    /// Arm `hook` for the next [`Reader::ranked`] call at `seam`, replacing
+    /// any hook that has not run yet (`#[cfg(test)]`).
     #[cfg(test)]
-    fn intercept_ranked(&self, hook: impl FnOnce(&SharedQuery) + Send + 'static) {
+    fn intercept_ranked(&self, seam: Seam, hook: impl FnOnce(&SharedQuery) + Send + 'static) {
         *self
-            .mid_ranked
+            .seam
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((seam, Box::new(hook)));
     }
 
-    /// Run the hook queued by [`intercept_ranked`](Self::intercept_ranked)
+    /// Run the armed hook when it belongs to `seam`, then disarm it
     /// (`#[cfg(test)]`).
     #[cfg(test)]
-    fn run_ranked_hook(&self) {
-        let hook = self
-            .mid_ranked
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+    fn run_seam(&self, seam: Seam) {
+        let hook = {
+            let mut armed = self
+                .seam
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match armed.as_ref() {
+                Some((point, _)) if *point == seam => armed.take().map(|(_, hook)| hook),
+                _ => None,
+            }
+        };
         if let Some(hook) = hook {
             hook(self);
         }
@@ -322,8 +520,20 @@ impl SharedQuery {
     fn insert_ranking(&self, key: RankKey, value: Arc<Vec<(i64, f64)>>, generation: u64) {
         let mut inner = self.lock();
         if inner.generation == generation {
+            #[cfg(test)]
+            {
+                // (a) The label is the state the value was computed from and
+                // the generation this call sampled — never a fresh read.
+                assert_eq!(
+                    inner.generation, generation,
+                    "insert_ranking published a ranking under generation {generation}"
+                );
+                label::audit("insert_ranking", generation);
+            }
             inner.cache.put(key, value);
         }
+        #[cfg(test)]
+        inner.audit("insert_ranking");
     }
 
     /// The `sag_stats` blob for `expression`, computed on `db` on a miss.
@@ -350,6 +560,8 @@ impl SharedQuery {
             .query_row(SAG_STATS_SQL, [expression], |row| row.get(0))
             .optional()?;
         let blob = Arc::new(blob.flatten().unwrap_or_default());
+        #[cfg(test)]
+        self.run_seam(Seam::BeforeStatsInsert);
         self.insert_stats(Arc::from(expression), Arc::clone(&blob), generation);
         Ok(blob)
     }
@@ -358,6 +570,16 @@ impl SharedQuery {
         let mut inner = self.lock();
         if inner.generation != generation || inner.capacity == 0 {
             return;
+        }
+        #[cfg(test)]
+        {
+            // (a) The blob's label is the state it was computed from and the
+            // generation this call sampled, not a fresh read after the SQL.
+            assert_eq!(
+                inner.generation, generation,
+                "insert_stats published a blob under generation {generation}"
+            );
+            label::audit("insert_stats", generation);
         }
         if inner.stats.insert(Arc::clone(&expression), blob).is_none() {
             inner.stats_order.push_back(expression);
@@ -368,12 +590,65 @@ impl SharedQuery {
             };
             inner.stats.remove(&oldest);
         }
+        #[cfg(test)]
+        inner.audit("insert_stats");
     }
 
     /// The number of cached statistics blobs (`#[cfg(test)]`).
     #[cfg(test)]
     fn stats_len(&self) -> usize {
         self.lock().stats.len()
+    }
+}
+
+#[cfg(test)]
+impl SharedInner {
+    /// Assert the shared state's protocol invariants (`#[cfg(test)]`).
+    ///
+    /// Called after every publish and every invalidation, so a test that drives
+    /// the state through the real code paths cannot set one invariant aside:
+    ///
+    /// * (c) both maps and the ranking arena stay within `capacity`, and
+    ///   `stats_order` is a duplicate-free FIFO holding exactly the keys
+    ///   `stats` holds;
+    /// * (d) the cache's live entries plus its free slabs partition the arena,
+    ///   which never exceeds `capacity` — a slot is never leaked, linked twice
+    ///   or freed twice;
+    /// * (b) is upheld by [`SharedQuery::invalidate`], which empties all three
+    ///   and calls this, and (a) at the two publish sites, which compare the
+    ///   published label with the state and with the call's sample.
+    fn audit(&self, site: &str) {
+        assert!(
+            self.stats.len() <= self.capacity,
+            "{site}: stats holds {} blobs for capacity {}",
+            self.stats.len(),
+            self.capacity
+        );
+        assert!(
+            self.stats_order.len() <= self.capacity,
+            "{site}: stats_order holds {} keys for capacity {}",
+            self.stats_order.len(),
+            self.capacity
+        );
+        assert_eq!(
+            self.stats_order.len(),
+            self.stats.len(),
+            "{site}: stats_order and stats disagree on the entry count"
+        );
+        let mut seen = HashSet::with_capacity(self.stats_order.len());
+        for expression in &self.stats_order {
+            assert!(
+                seen.insert(expression.as_ref()),
+                "{site}: stats_order repeats {:?}",
+                expression
+            );
+            assert!(
+                self.stats.contains_key(expression),
+                "{site}: stats_order holds {:?} with no blob",
+                expression
+            );
+        }
+        self.cache.audit(site);
     }
 }
 
@@ -441,7 +716,8 @@ impl Reader {
     /// insert, so a value computed against a database state another reader has
     /// since invalidated is dropped rather than published under the new one.
     /// That one sample labels **both** inserts; `intercept_ranked` is the
-    /// test-only seam that pins it.
+    /// test-only seam that pins it, and the `#[cfg(test)]` label guard asserts
+    /// each publish still carries this sample.
     fn ranked(
         &mut self,
         shared: &SharedQuery,
@@ -453,9 +729,11 @@ impl Reader {
             return Ok(cached);
         }
         let generation = shared.generation();
+        #[cfg(test)]
+        let _sampled = label::Sampled::new(generation);
         let stats = shared.stats(&request.expression, &self.db, generation)?;
         #[cfg(test)]
-        shared.run_ranked_hook();
+        shared.run_seam(Seam::BeforeRankingInsert);
         let ranked = Arc::new(self.rank(request, term, &stats)?);
         shared.insert_ranking(key.clone(), Arc::clone(&ranked), generation);
         Ok(ranked)
@@ -734,14 +1012,16 @@ impl QueryPool {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
 
     use rusqlite::Connection;
 
-    use super::{QueryCache, QueryOptions, QueryPool};
+    use super::{QueryCache, QueryOptions, QueryPool, Seam, SharedQuery};
     use crate::open::OpenError;
-    use crate::retrieve::{QueryError, RankKey, RankRequest};
+    use crate::retrieve::{QueryError, RankKey, RankRequest, RankedRow};
     use crate::{CorpusIndex, Document, IndexOptions, Profile, RebuildPolicy};
 
     /// Build a one-document index in `directory`, returning its path and the
@@ -876,7 +1156,8 @@ mod tests {
         let request = RankRequest::new("\"anchor\"", &BTreeSet::new(), 10);
         let key = request.key(None);
 
-        pool.shared.intercept_ranked(|shared| shared.invalidate());
+        pool.shared
+            .intercept_ranked(Seam::BeforeRankingInsert, |shared| shared.invalidate());
         let ranked = reader
             .ranked(&pool.shared, &key, &request, None)
             .expect("the ranking query runs");
@@ -1000,5 +1281,361 @@ mod tests {
         let mut store_nothing = QueryCache::new(0);
         store_nothing.put(second, value(2.0));
         assert!(store_nothing.entries.is_empty() && store_nothing.slots.is_empty());
+    }
+
+    /// A second pool over `path`, opened fresh: its values were never subject
+    /// to an invalidation, so a recomputation can be compared with it.
+    fn fresh_pool(path: &Path) -> QueryPool {
+        let pool = QueryPool::new(
+            path,
+            QueryOptions {
+                workers: 1,
+                cache_entries: 4,
+            },
+        );
+        pool.warm().expect("warm the reference pool");
+        pool
+    }
+
+    /// The ranked list a fresh reader computes for `request`.
+    fn fresh_ranking(
+        pool: &QueryPool,
+        request: &RankRequest,
+        term: Option<&str>,
+    ) -> Vec<(i64, f64)> {
+        let readers = pool.readers().expect("warm the reference pool");
+        let mut reader = readers[0]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reader
+            .refresh_epoch(&pool.shared)
+            .expect("the reference reader's first epoch");
+        let key = request.key(term);
+        reader
+            .ranked(&pool.shared, &key, request, term)
+            .expect("the reference ranking runs")
+            .as_ref()
+            .clone()
+    }
+
+    /// Compare two ranked lists down to the score bits.
+    fn compare_ranking(
+        actual: &[(i64, f64)],
+        expected: &[(i64, f64)],
+        context: &str,
+    ) -> Result<(), String> {
+        if actual.len() != expected.len() {
+            return Err(format!(
+                "{context}: {} rows, expected {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        for (position, (got, want)) in actual.iter().zip(expected).enumerate() {
+            if got.0 != want.0 {
+                return Err(format!(
+                    "{context}: row {position} is id {}, expected {}",
+                    got.0, want.0
+                ));
+            }
+            if got.1.to_bits() != want.1.to_bits() {
+                return Err(format!(
+                    "{context}: row {position} score bits {:#018x}, expected {:#018x}",
+                    got.1.to_bits(),
+                    want.1.to_bits()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare two ranked row lists down to the score bits.
+    fn compare_rows(
+        actual: &[RankedRow],
+        expected: &[RankedRow],
+        context: &str,
+    ) -> Result<(), String> {
+        if actual.len() != expected.len() {
+            return Err(format!(
+                "{context}: {} rows, expected {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        for (position, (got, want)) in actual.iter().zip(expected).enumerate() {
+            if got.id != want.id || got.document_id != want.document_id {
+                return Err(format!(
+                    "{context}: row {position} is ({}, {}), expected ({}, {})",
+                    got.id, got.document_id, want.id, want.document_id
+                ));
+            }
+            if got.score.to_bits() != want.score.to_bits() {
+                return Err(format!(
+                    "{context}: row {position} score bits {:#018x}, expected {:#018x}",
+                    got.score.to_bits(),
+                    want.score.to_bits()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_statistics_fifo_evicts_the_oldest_key_and_stays_bounded() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (_, index) = cold_index(&directory);
+        let readers = index.pool.readers().expect("warm the pool");
+        let reader = readers[0]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A standalone two-entry state, so the bound is reached without
+        // building a pool of that size.  `insert_stats` audits after every
+        // publish, and the assertions below pin the FIFO's shape on the final
+        // state.
+        let shared = SharedQuery::new(2);
+        for expression in ["\"anchor\"", "\"document\"", "\"words\""] {
+            let generation = shared.generation();
+            shared
+                .stats(expression, &reader.db, generation)
+                .expect("the stats SQL runs");
+        }
+        assert_eq!(shared.stats_len(), 2, "the map never exceeds its capacity");
+        let inner = shared.lock();
+        assert!(
+            !inner.stats.contains_key("\"anchor\""),
+            "the oldest expression is the one evicted"
+        );
+        assert!(
+            inner
+                .stats_order
+                .iter()
+                .all(|expression| inner.stats.contains_key(expression)),
+            "stats_order holds exactly the keys stats holds, without repeats"
+        );
+        inner.audit("fifo");
+    }
+
+    #[test]
+    fn both_ranked_seams_drop_values_labeled_with_a_superseded_generation() {
+        // The interleaving matrix.  `ranked` samples the generation once and
+        // labels both inserts with it; the hook's `invalidate` stands in for a
+        // writer whose commit the reader observed.  `published_before` is the
+        // statistics map's size the hook observes, which tells the two rows
+        // apart: before `insert_stats` the blob is not published yet, before
+        // `insert_ranking` it is (and `invalidate` then clears it).
+        for (seam, published_before) in [
+            (Seam::BeforeStatsInsert, 0usize),
+            (Seam::BeforeRankingInsert, 1usize),
+        ] {
+            let directory = tempfile::tempdir().expect("temp dir");
+            let (path, index) = cold_index(&directory);
+            let pool = &index.pool;
+            let request = RankRequest::new("\"anchor\"", &BTreeSet::new(), 10);
+            let key = request.key(None);
+            let reference = fresh_ranking(&fresh_pool(&path), &request, None);
+            assert!(!reference.is_empty(), "{seam:?}: the fixture must match");
+
+            let observed = Arc::new(AtomicUsize::new(usize::MAX));
+            let seen = Arc::clone(&observed);
+            pool.shared.intercept_ranked(seam, move |shared| {
+                seen.store(shared.stats_len(), Ordering::SeqCst);
+                shared.invalidate();
+            });
+
+            let ranked = {
+                let readers = pool.readers().expect("warm the pool");
+                let mut reader = readers[0]
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                reader
+                    .refresh_epoch(&pool.shared)
+                    .expect("the reader's first epoch");
+                reader
+                    .ranked(&pool.shared, &key, &request, None)
+                    .expect("the ranking query runs")
+            };
+
+            // The answer is still correct; only the publish is dropped.
+            compare_ranking(
+                &ranked,
+                &reference,
+                &format!("{seam:?}: computation through the stale label"),
+            )
+            .unwrap_or_else(|difference| panic!("{difference}"));
+            assert_eq!(
+                observed.load(Ordering::SeqCst),
+                published_before,
+                "{seam:?}: the hook runs at its own insert point"
+            );
+            assert_eq!(
+                pool.shared.generation(),
+                1,
+                "{seam:?}: the hook invalidated once"
+            );
+            assert_eq!(
+                pool.shared.stats_len(),
+                0,
+                "{seam:?}: a blob labeled with the superseded generation is not current"
+            );
+            assert!(
+                pool.shared.ranking(&key).is_none(),
+                "{seam:?}: the ranking computed from it is not published either"
+            );
+
+            // The next call misses both maps, recomputes, and publishes a value
+            // bit-identical to a fresh pool's.
+            let rows = pool
+                .retrieve_rows(&request, None)
+                .expect("the next retrieval recomputes");
+            let reference_rows = fresh_pool(&path)
+                .retrieve_rows(&request, None)
+                .expect("the fresh pool's retrieval");
+            compare_rows(
+                &rows,
+                &reference_rows,
+                &format!("{seam:?}: recomputed rows"),
+            )
+            .unwrap_or_else(|difference| panic!("{difference}"));
+            compare_ranking(
+                &fresh_ranking(pool, &request, None),
+                &fresh_ranking(&fresh_pool(&path), &request, None),
+                &format!("{seam:?}: recomputed ranking"),
+            )
+            .unwrap_or_else(|difference| panic!("{difference}"));
+            assert_eq!(
+                pool.shared.stats_len(),
+                1,
+                "{seam:?}: the recomputation publishes its blob"
+            );
+            assert!(
+                pool.shared.ranking(&key).is_some(),
+                "{seam:?}: the recomputation publishes its ranking"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_ranked_calls_match_a_reference_pool_under_invalidation() {
+        const READERS: usize = 4;
+        const ROUNDS: usize = 150;
+        /// The hard bound: a reader that does not report inside it is stuck on
+        /// a lock, which is a protocol failure rather than a slow machine.
+        const BUDGET: Duration = Duration::from_secs(5);
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (path, _index) = cold_index(&directory);
+
+        // The reference: one fresh pool, queried with no invalidation at all.
+        let reference = fresh_pool(&path);
+        let mut expected = Vec::new();
+        for expression in ["\"anchor\"", "\"document\"", "\"words\"", "\"the\""] {
+            let request = RankRequest::new(expression, &BTreeSet::new(), 10);
+            let rows = reference
+                .retrieve_rows(&request, None)
+                .expect("the reference retrieval runs");
+            expected.push((request, rows));
+        }
+        assert!(
+            expected.iter().any(|(_, rows)| !rows.is_empty()),
+            "at least one fixture query must match, or the comparison proves nothing"
+        );
+        let expected = Arc::new(expected);
+
+        let pool = Arc::new(QueryPool::new(
+            &path,
+            QueryOptions {
+                workers: READERS,
+                cache_entries: 2,
+            },
+        ));
+        pool.warm().expect("warm the pool");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        let writer = {
+            let pool = Arc::clone(&pool);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut invalidations = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    pool.shared.invalidate();
+                    invalidations += 1;
+                    std::thread::yield_now();
+                }
+                invalidations
+            })
+        };
+        let readers = (0..READERS)
+            .map(|_| {
+                let pool = Arc::clone(&pool);
+                let expected = Arc::clone(&expected);
+                let sender = sender.clone();
+                std::thread::spawn(move || {
+                    let mut checked = 0usize;
+                    let mut mismatches = Vec::new();
+                    for _ in 0..ROUNDS {
+                        for (request, want) in expected.iter() {
+                            match pool.retrieve_rows(request, None) {
+                                Ok(rows) => {
+                                    if let Err(difference) =
+                                        compare_rows(&rows, want, &request.expression)
+                                    {
+                                        mismatches.push(difference);
+                                    }
+                                }
+                                Err(error) => {
+                                    mismatches.push(format!("{}: {error}", request.expression));
+                                }
+                            }
+                            checked += 1;
+                        }
+                    }
+                    let _ = sender.send((checked, mismatches));
+                })
+            })
+            .collect::<Vec<_>>();
+        drop(sender);
+
+        // A deadlock shows up as a missing result rather than a hung suite:
+        // the deadline is the hard bound this test promises.  A panicking
+        // reader drops its sender, which surfaces as `Disconnected` at once.
+        let deadline = Instant::now() + BUDGET;
+        let mut checked = 0usize;
+        let mut mismatches = Vec::new();
+        for _ in 0..READERS {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match receiver.recv_timeout(left) {
+                Ok((count, problems)) => {
+                    checked += count;
+                    mismatches.extend(problems);
+                }
+                Err(error) => panic!("a reader did not finish within {BUDGET:?}: {error}"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let invalidations = writer.join().expect("the invalidating writer");
+        for reader in readers {
+            reader.join().expect("a reader thread");
+        }
+
+        assert_eq!(
+            checked,
+            READERS * ROUNDS * expected.len(),
+            "every reader round must complete"
+        );
+        assert!(
+            invalidations > 0,
+            "the writer must invalidate at least once"
+        );
+        assert!(
+            mismatches.is_empty(),
+            "{} of {} readings differ from the reference pool; first: {}",
+            mismatches.len(),
+            checked,
+            mismatches.first().map(String::as_str).unwrap_or("none")
+        );
+        // The auditor also ran inside every publish and invalidation; this
+        // final pass documents the state the readers left behind.
+        pool.shared.lock().audit("stress");
     }
 }
