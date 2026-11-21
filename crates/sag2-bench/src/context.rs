@@ -20,11 +20,13 @@
 //! workspace's lock file and vendor tree, so availability is not the reason it
 //! is not adopted.  It is rejected for its blast radius: Cargo features unify
 //! per crate graph, so enabling `preserve_order` on a `sag2-bench` dependency
-//! changes the concrete type of every `serde_json::Map` in `sag2-cli`,
-//! `sag2-index` and `sag2` as well — the index metadata and `verify` report
-//! serialisations (`crates/sag2-cli/src/verify.rs`, `crates/sag2-index`) that
-//! are currently `BTreeMap`-ordered and byte-stable would switch to insertion
-//! order.  Re-baselining those bytes is not a bench-only change, and this
+//! changes the concrete type of every `serde_json::Map` in `sag2-cli` and
+//! `sag2` as well — the `verify` report serialisation
+//! (`crates/sag2-cli/src/verify.rs`), currently `BTreeMap`-ordered and
+//! byte-stable, would switch to insertion order.  (`sag2-index` compiles
+//! against the changed `Map` type too, but only reads it: its statistics and
+//! metadata bytes come from explicit `BTreeMap` order.)  Re-baselining those
+//! bytes is not a bench-only change, and this
 //! reader would still have to own the typed-key validation, the pre-index
 //! failure ordering, the `i64` bound and the depth bound.  The semantics this
 //! module needs are pinned by `objects_keep_insertion_order_and_duplicate_positions`

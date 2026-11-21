@@ -653,8 +653,12 @@ def _text_difference(expected: str, actual: str) -> tuple[int, str, str]:
     """The first differing byte offset and both windows around it.
 
     The offset is a **UTF-8 byte offset** into the state string, matching the
-    `payload["state"]` bytes the wire carries (and the sha256 over them); the
-    windows are built from character indices because slicing bytes would cut a
+    `payload["state"]` bytes the wire carries (and the sha256 over them).  It
+    is computed by advancing over the common character prefix, so it is the
+    byte position where the first differing *character* starts: when two
+    characters share leading UTF-8 bytes (`😀`/`🚀`) the reported offset points
+    at that character, not at the first differing byte inside it.  The windows
+    are built from character indices because slicing bytes would cut a
     multi-byte character.
     """
     limit = min(len(expected), len(actual))
