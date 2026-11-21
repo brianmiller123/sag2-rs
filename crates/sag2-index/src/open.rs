@@ -174,8 +174,9 @@ pub enum RebuildPolicy {
 /// speedup is 1.00× / 1.84× / 3.15× / 4.55× at 1 / 2 / 4 / 8 workers.  Eight is
 /// the largest count measured; beyond it the serial insert, `CREATE INDEX`,
 /// `optimize` and statistics phases dominate, and every extra worker still
-/// costs about 1.7 MiB of peak RSS — so the clamp stops at the edge of the
-/// measured range instead of guessing.  An explicit count still overrides.
+/// costs about 1.0 MiB of peak RSS overall (0.7 MiB at the 4→8 margin) — so
+/// the clamp stops at the edge of the measured range instead of guessing.  An
+/// explicit count still overrides.
 pub fn default_index_workers() -> usize {
     std::thread::available_parallelism()
         .map(|parallelism| parallelism.get())

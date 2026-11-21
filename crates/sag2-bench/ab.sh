@@ -294,12 +294,26 @@ EOF
 		--qrels "$fixtures/qrels.tsv" --k 1,2,5,10 --format tsv
 
 	# --- normalise: metric<TAB>value, warmups dropped ----------------------
-	local f
+	#
+	# A build TSV also names the inputs that produced its numbers: the effective
+	# `index_workers` and `--repeat`.  They follow the measurements into the
+	# flat so `compare_table` can print them beside the build rows.  Without
+	# them a pair that straddles a change to the default worker count shows a
+	# large `wall_ms`/`rss_peak_kib` delta with nothing saying why.  A build
+	# group holds exactly one invocation, so each count is a single value.
+	local f name
 	for f in "$raw"/build-*.tsv; do
-		awk -F'\t' '
-			NF == 3 && $1 != "metric" && $2 != "warmup" &&
-			$2 !~ /^summary_/ && $3 != "-" { print $1 "\t" $3 }
-		' "$f" >"$flat/$(basename "${f%.tsv}").flat"
+		name=$(basename "${f%.tsv}")
+		{
+			awk -F'\t' '
+				NF == 3 && $1 != "metric" && $2 != "warmup" &&
+				$2 !~ /^summary_/ && $3 != "-" { print $1 "\t" $3 }
+			' "$f"
+			awk -F': ' '
+				/^# index_workers: / { print "index_workers\t" $2 }
+				/^# repeat: / { print "repeat\t" $2 }
+			' "$f"
+		} >"$flat/$name.flat"
 	done
 	for f in "$raw"/query-*.tsv; do
 		awk -F'\t' '
@@ -381,6 +395,12 @@ verify_raw "$HEAD_OUT" head
 #
 # A metric that either side never produced is printed as a MISSING row and the
 # table exits 6: a metric that silently disappears reads as "no difference".
+#
+# A build flat also carries the invocation's `index_workers` and `repeat`
+# (normalised in `run_matrix`).  They are printed above the table as inputs,
+# not as rows with a delta: a pair whose sides resolve a different default
+# worker count shows a multi-fold `wall_ms` delta, and the counts beside it are
+# what make that delta interpretable.
 compare_table() {
 	local title=$1 base_flat=$2 head_flat=$3 metrics=$4
 	printf '\n### %s\n\n' "$title"
@@ -407,7 +427,33 @@ compare_table() {
 			MED = (n % 2) ? vals[(n + 1) / 2] + 0 : (vals[n / 2] + vals[n / 2 + 1]) / 2
 			SP = (MED > 0) ? (HI - LO) / MED * 100 : 0
 		}
+		function list(s,   vals, n, i, j, dup, out) {
+			# The accumulation above leaves the first value preceded by a
+			# space.  A build group normally holds one invocation; should a
+			# second one be flattened in, report the distinct counts as a
+			# comma list rather than an ambiguous "8 4".
+			sub(/^ +/, "", s)
+			n = split(s, vals, " ")
+			out = ""
+			for (i = 1; i <= n; i++) {
+				dup = 0
+				for (j = 1; j < i; j++) if (vals[j] == vals[i]) dup = 1
+				if (!dup) out = (out == "") ? vals[i] : out ", " vals[i]
+			}
+			return out
+		}
 		END {
+			# The effective worker count is an input, not a measurement: it is
+			# printed above the table rather than as a row with a meaningless
+			# delta.  A pair that straddles a default change reads its build
+			# delta against these two counts.
+			if (("index_workers" in b) || ("index_workers" in h)) {
+				printf "`index_workers`: base **%s**, head **%s**; `--repeat` %s / %s — each row below is the median of the measured builds (the warmup is excluded).\n\n", \
+					(("index_workers" in b) ? list(b["index_workers"]) : "?"), \
+					(("index_workers" in h) ? list(h["index_workers"]) : "?"), \
+					(("repeat" in b) ? list(b["repeat"]) : "?"), \
+					(("repeat" in h) ? list(h["repeat"]) : "?")
+			}
 			print "| metric | base | head | delta | delta% | noise |"
 			print "|---|---:|---:|---:|---:|---|"
 			n = split(metrics, m, " ")
@@ -463,6 +509,8 @@ report_header() {
 		"$(nproc) cpus" "$(awk -F: '/^model name/ { gsub(/^ +/, "", $2); print $2; exit }' /proc/cpuinfo)"
 	printf -- '- toolchain: %s / %s\n' "$(rustc --version)" "$(cargo --version)"
 	printf -- '- build samples: `--repeat 3` = one warmup build + 2 measured builds per invocation\n'
+	printf -- '- `index_workers` above a build table is the count that side resolved: the matrix\n'
+	printf -- '  pins no worker count, so it follows the default of that revision\n'
 	printf -- '- query samples: %s invocations x `--repeat 3` = one warmup pass + 3 measured passes each\n' \
 		"$AB_QUERY_RUNS"
 	printf '\n'

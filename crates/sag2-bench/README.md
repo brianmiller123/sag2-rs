@@ -245,6 +245,13 @@ report survives later runs.
 The report has one table per workload with `base | head | delta | delta% |
 noise`:
 
+- Every build table also names the `index_workers` count its side resolved.
+  The command matrix pins no worker count, so it follows each revision's
+  default; without that line a pair straddling a change to the default shows a
+  multi-fold `wall_ms` delta with nothing beside it saying why. The count is an
+  input, not a measurement, so it is printed above the table rather than as a
+  row with a meaningless delta.
+
 - `base`/`head` are the median of the samples of that revision. A build
   invocation is `--repeat 3` = one warmup build + **two** measured builds, so a
   build median is the midpoint of two samples (a range, not a spread); a query
