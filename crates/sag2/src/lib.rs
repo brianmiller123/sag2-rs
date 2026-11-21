@@ -97,9 +97,9 @@ pub use sag2_index::{
     default_index_workers, inspect, open_readonly, open_recorded, AnalysisError, BuildError,
     ChunkError, CorpusIndex, DictionaryAnalysis, Document, DocumentIdx, ExpansionError,
     ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Hit, IndexOptions, Language,
-    OpenAction, OpenError, OpenOutcome, Profile, QueryError, QueryMode, QueryOptions,
-    RebuildPolicy, RebuildReason, Seed, Selected, SqliteError, Statistics, StatisticsError,
-    ANALYSIS_DICT_KEY, ANALYSIS_DICT_NONE, ANALYSIS_KEY, MIN_CHUNK_CHARS,
+    OpenAction, OpenError, OpenOutcome, Profile, PruningDecision, QueryError, QueryMode,
+    QueryOptions, RebuildPolicy, RebuildReason, Retrieval, Seed, Selected, SqliteError, Statistics,
+    StatisticsError, ANALYSIS_DICT_KEY, ANALYSIS_DICT_NONE, ANALYSIS_KEY, MIN_CHUNK_CHARS,
 };
 /// The facade's ordered JSON object, used where Python has a dict.
 pub use sag2_json::Object;

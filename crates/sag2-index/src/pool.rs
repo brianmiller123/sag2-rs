@@ -37,7 +37,8 @@ use crate::open::{IndexIdentity, OpenError};
 use crate::py312;
 use crate::retrieve::{
     decode_idfs, materialize, pruned_sql, quoted_phrases, rank_rows, run_query, top_idf_indices,
-    Hit, QueryError, RankKey, RankRequest, RankedRow, BASE_SQL, SAG_STATS_SQL,
+    Hit, PruningDecision, QueryError, RankKey, RankRequest, RankedRow, Retrieval, BASE_SQL,
+    SAG_STATS_SQL,
 };
 
 /// `sag2.py:35` `QUERY_WORKERS`.
@@ -75,7 +76,20 @@ impl Default for QueryOptions {
     }
 }
 
-/// A bounded LRU over `(i64, f64)` ranking lists with O(1) recency updates.
+/// A cached ranking list and how the hop-0 pruning branch produced it.
+///
+/// The decision is part of the cached value because it is a deterministic
+/// property of the cache key: recomputing a hit would report the same branch.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Ranked {
+    /// `(chunk id, score)` in result order.
+    pub(crate) rows: Vec<(i64, f64)>,
+    /// The branch's decision (`sag2.py:500-520`); never
+    /// [`PruningDecision::NotAttempted`] for a per-term retrieval.
+    pub(crate) pruning: PruningDecision,
+}
+
+/// A bounded LRU over [`Ranked`] ranking lists with O(1) recency updates.
 ///
 /// `entries` maps a key to its value and arena node; `slots` is the intrusive
 /// doubly-linked recency list (MRU at `head`, LRU at `tail`); `free` recycles
@@ -93,7 +107,7 @@ struct QueryCache {
 }
 
 struct Entry {
-    value: Arc<Vec<(i64, f64)>>,
+    value: Arc<Ranked>,
     node: u32,
 }
 
@@ -116,7 +130,7 @@ impl QueryCache {
     }
 
     /// The cached list, relinked to the young end of the recency list.
-    fn get(&mut self, key: &RankKey) -> Option<Arc<Vec<(i64, f64)>>> {
+    fn get(&mut self, key: &RankKey) -> Option<Arc<Ranked>> {
         #[cfg(test)]
         if self.capacity == 0 {
             // A zero-capacity cache never publishes, so the miss below cannot
@@ -136,7 +150,7 @@ impl QueryCache {
         Some(value)
     }
 
-    fn put(&mut self, key: RankKey, value: Arc<Vec<(i64, f64)>>) {
+    fn put(&mut self, key: RankKey, value: Arc<Ranked>) {
         if self.capacity == 0 {
             #[cfg(test)]
             {
@@ -603,13 +617,13 @@ impl SharedQuery {
         }
     }
 
-    fn ranking(&self, key: &RankKey) -> Option<Arc<Vec<(i64, f64)>>> {
+    fn ranking(&self, key: &RankKey) -> Option<Arc<Ranked>> {
         self.lock().cache.get(key)
     }
 
     /// Store `value` unless a reader invalidated the pool since it was
     /// computed.  A dropped insert costs nothing: the caller has the value.
-    fn insert_ranking(&self, key: RankKey, value: Arc<Vec<(i64, f64)>>, generation: u64) {
+    fn insert_ranking(&self, key: RankKey, value: Arc<Ranked>, generation: u64) {
         let mut inner = self.lock();
         if inner.generation == generation {
             #[cfg(test)]
@@ -820,7 +834,7 @@ impl Reader {
         key: &RankKey,
         request: &RankRequest,
         term: Option<&str>,
-    ) -> Result<Arc<Vec<(i64, f64)>>, QueryError> {
+    ) -> Result<Arc<Ranked>, QueryError> {
         if let Some(cached) = shared.ranking(key) {
             return Ok(cached);
         }
@@ -916,7 +930,7 @@ impl Reader {
         request: &RankRequest,
         term: Option<&str>,
         stats: &[u8],
-    ) -> Result<Vec<(i64, f64)>, QueryError> {
+    ) -> Result<Ranked, QueryError> {
         let expression: &str = &request.expression;
         let excluded_json = request.excluded_json.as_str();
         let limit = request.limit;
@@ -925,10 +939,12 @@ impl Reader {
             None => expression.to_owned(),
         };
 
+        let mut pruning = PruningDecision::NotAttempted;
         if term.is_none() && limit >= 100 {
             let phrases = quoted_phrases(expression);
             let idfs = decode_idfs(stats)?;
             if phrases.len() >= 8 && idfs.len() == phrases.len() {
+                pruning = PruningDecision::Rejected;
                 let selected = top_idf_indices(&idfs);
                 let subset = selected
                     .iter()
@@ -955,19 +971,25 @@ impl Reader {
                 if possible.len() == limit
                     && possible.last().is_some_and(|(_, score)| -*score > bound)
                 {
-                    return Ok(possible);
+                    return Ok(Ranked {
+                        rows: possible,
+                        pruning: PruningDecision::Accepted,
+                    });
                 }
             }
         }
-        Ok(run_query(
-            &self.db,
-            BASE_SQL,
-            stats,
-            &query,
-            excluded_json,
-            limit,
-            None,
-        )?)
+        Ok(Ranked {
+            rows: run_query(
+                &self.db,
+                BASE_SQL,
+                stats,
+                &query,
+                excluded_json,
+                limit,
+                None,
+            )?,
+            pruning,
+        })
     }
 }
 
@@ -1001,7 +1023,24 @@ impl Session<'_> {
     ) -> Result<Vec<Hit>, QueryError> {
         let key = request.key(term);
         let ranked = self.reader.ranked(self.shared, &key, request, term)?;
-        materialize(&self.reader.db, &ranked)
+        materialize(&self.reader.db, &ranked.rows)
+    }
+
+    /// [`retrieve`](Self::retrieve) plus the hop-0 pruning decision.
+    ///
+    /// Only an unrestricted retrieval reaches the branch (`sag2.py:500-520`),
+    /// so this helper takes no `term`: a caller that needs a per-term list uses
+    /// [`retrieve_rows`](Self::retrieve_rows).
+    pub(crate) fn retrieve_with_decision(
+        &mut self,
+        request: &RankRequest,
+    ) -> Result<Retrieval, QueryError> {
+        let key = request.key(None);
+        let ranked = self.reader.ranked(self.shared, &key, request, None)?;
+        Ok(Retrieval {
+            hits: materialize(&self.reader.db, &ranked.rows)?,
+            pruning: ranked.pruning,
+        })
     }
 
     /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1).
@@ -1012,7 +1051,7 @@ impl Session<'_> {
     ) -> Result<Vec<RankedRow>, QueryError> {
         let key = request.key(term);
         let ranked = self.reader.ranked(self.shared, &key, request, term)?;
-        rank_rows(&self.reader.db, &ranked)
+        rank_rows(&self.reader.db, &ranked.rows)
     }
 
     /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
@@ -1210,6 +1249,14 @@ impl QueryPool {
         self.session()?.retrieve(request, term)
     }
 
+    /// [`Session::retrieve_with_decision`] on a fresh session.
+    pub(crate) fn retrieve_with_decision(
+        &self,
+        request: &RankRequest,
+    ) -> Result<Retrieval, QueryError> {
+        self.session()?.retrieve_with_decision(request)
+    }
+
     /// [`Session::retrieve_rows`] on a fresh session (`#[cfg(test)]`).
     ///
     /// The expansion path holds one session across its burst; these tests drive
@@ -1246,10 +1293,12 @@ mod tests {
 
     use rusqlite::Connection;
 
-    use super::{label, QueryCache, QueryOptions, QueryPool, Seam, SharedQuery};
+    use super::{label, QueryCache, QueryOptions, QueryPool, Ranked, Seam, SharedQuery};
     use crate::open::OpenError;
     use crate::retrieve::{QueryError, RankKey, RankRequest, RankedRow};
-    use crate::{CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, RebuildPolicy};
+    use crate::{
+        CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, PruningDecision, RebuildPolicy,
+    };
 
     /// The identity `open_readonly_with` would have built for `path`.
     ///
@@ -1417,7 +1466,7 @@ mod tests {
         let ranked = reader
             .ranked(&pool.shared, &key, &request, None)
             .expect("the ranking query runs");
-        assert!(!ranked.is_empty(), "the fixture expression matches");
+        assert!(!ranked.rows.is_empty(), "the fixture expression matches");
         assert_eq!(
             pool.shared.generation(),
             1,
@@ -1437,7 +1486,7 @@ mod tests {
         let ranked = reader
             .ranked(&pool.shared, &key, &request, None)
             .expect("the ranking query runs");
-        assert!(!ranked.is_empty());
+        assert!(!ranked.rows.is_empty());
         assert_eq!(pool.shared.stats_len(), 1);
         assert!(pool.shared.ranking(&key).is_some());
     }
@@ -1508,7 +1557,12 @@ mod tests {
     #[test]
     fn cache_at_capacity_touches_evicts_and_recycles() {
         let mut cache = QueryCache::new(2);
-        let value = |score: f64| Arc::new(vec![(1, score)]);
+        let value = |score: f64| {
+            Arc::new(Ranked {
+                rows: vec![(1, score)],
+                pruning: PruningDecision::NotAttempted,
+            })
+        };
         let first = key("\"a\"");
         let second = key("\"b\"");
         let third = key("\"c\"");
@@ -1575,6 +1629,7 @@ mod tests {
             .ranked(&pool.shared, &key, request, term)
             .expect("the reference ranking runs")
             .as_ref()
+            .rows
             .clone()
     }
 
@@ -1717,7 +1772,7 @@ mod tests {
 
             // The answer is still correct; only the publish is dropped.
             compare_ranking(
-                &ranked,
+                &ranked.rows,
                 &reference,
                 &format!("{seam:?}: computation through the stale label"),
             )
@@ -2054,5 +2109,107 @@ mod tests {
         // The auditor also ran inside every publish and invalidation; this
         // final pass documents the state the readers left behind.
         pool.shared.lock().audit("stress");
+    }
+
+    /// The pruning branch is observable only through
+    /// `retrieve_with_decision`; both of its reachable outcomes are pinned
+    /// here against a corpus whose shape decides them.
+    #[test]
+    fn pruning_decision_reports_the_branch_it_took() {
+        const QUERY: &str = "内存 安全 借用 编译 运行 并发 线程 事务";
+        // Every row holds all eight query terms once, so every IDF is the
+        // 1e-6 floor and the restricted ranking returns all 120 rows.
+        let accepted_directory = tempfile::tempdir().expect("temp dir");
+        let titles: Vec<String> = (0..120).map(|position| format!("c{position}")).collect();
+        let accepted_corpus: Vec<Document> = titles
+            .iter()
+            .map(|title| Document {
+                title,
+                text: QUERY,
+                path: None,
+                idx: DocumentIdx::Absent,
+            })
+            .collect();
+        let accepted_path = accepted_directory.path().join("prune.sqlite");
+        let (accepted, _) = CorpusIndex::open(
+            &accepted_path,
+            &accepted_corpus,
+            "prune-accepted",
+            IndexOptions {
+                profile: Profile::Sag2ZhV1,
+                rebuild: RebuildPolicy::Always,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the accepting fixture");
+        let expression = accepted.match_query(QUERY).expect("match_query");
+        let retrieval = accepted
+            .retrieve_with_decision(&expression, &BTreeSet::new(), 100)
+            .expect("the pruning retrieval runs");
+        assert_eq!(retrieval.hits.len(), 100);
+        assert_eq!(
+            retrieval.pruning,
+            PruningDecision::Accepted,
+            "every row matches every phrase, so the restricted ranking is accepted"
+        );
+        assert_eq!(
+            accepted
+                .retrieve_with_decision(&expression, &BTreeSet::new(), 10)
+                .expect("a below-threshold retrieval")
+                .pruning,
+            PruningDecision::NotAttempted,
+            "the branch needs limit >= 100"
+        );
+
+        // Five rare terms join the eight common ones in the top-IDF subset, but
+        // every row still matches the eight common phrases: the restricted
+        // ranking reaches the limit and its weakest score falls below the
+        // acceptance bound.
+        let rejected_directory = tempfile::tempdir().expect("temp dir");
+        let rare = ["甲", "乙", "丙", "丁", "戊"];
+        let rejected_titles: Vec<String> =
+            (0..120).map(|position| format!("r{position}")).collect();
+        let rejected_texts: Vec<String> = (0..120)
+            .map(|position| {
+                let base = QUERY.to_owned();
+                match position {
+                    0..=4 => format!("{base} {}", rare[position]),
+                    _ => base,
+                }
+            })
+            .collect();
+        let rejected_corpus: Vec<Document> = rejected_titles
+            .iter()
+            .zip(&rejected_texts)
+            .map(|(title, text)| Document {
+                title,
+                text,
+                path: None,
+                idx: DocumentIdx::Absent,
+            })
+            .collect();
+        let rejected_path = rejected_directory.path().join("prune.sqlite");
+        let (rejected, _) = CorpusIndex::open(
+            &rejected_path,
+            &rejected_corpus,
+            "prune-rejected",
+            IndexOptions {
+                profile: Profile::Sag2ZhV1,
+                rebuild: RebuildPolicy::Always,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the rejecting fixture");
+        let rejected_query = format!("{QUERY} {}", rare.join(" "));
+        let rejected_expression = rejected.match_query(&rejected_query).expect("match_query");
+        let retrieval = rejected
+            .retrieve_with_decision(&rejected_expression, &BTreeSet::new(), 100)
+            .expect("the pruning retrieval runs");
+        assert_eq!(retrieval.hits.len(), 100);
+        assert_eq!(
+            retrieval.pruning,
+            PruningDecision::Rejected,
+            "the restricted ranking's weakest score is below the acceptance bound"
+        );
     }
 }

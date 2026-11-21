@@ -30,10 +30,15 @@
 //! `SearchResult.trace`; `recall` scores qrels with `R@k`/`MRR@k`.  Both drive
 //! the full search loop with `RankJudge`, a deterministic zero-token
 //! measurement stub rather than a relevance model.
+//!
+//! `dump` prints the machine-readable query-result surface the differential
+//! harness compares: ids, order, `f64` bits, the pruning decision and the
+//! expansion records.  It runs no judge; see `dump.rs` for the row layout.
 
 #![deny(missing_docs)]
 
 mod corpus;
+mod dump;
 mod metrics;
 mod query;
 mod recall;
@@ -53,6 +58,7 @@ const USAGE: &str = "sag2-bench <command> [options]\n\n\
 commands:\n  \
 build  (--input <jsonl|dir> | --synthetic docs=N,words=M[,seed=S]) --output <dir> [options]\n  \
 query  --index <path> --queries <tsv> [options]\n  \
+dump   --index <path> --queries <tsv> [--limit N] [--max-hops 0|1]\n  \
 recall --index <path> --qrels <tsv> [options]\n\n\
 Run `sag2-bench <command> --help` for a command's options.";
 
@@ -103,6 +109,7 @@ fn dispatch() -> Result<(), Failure> {
     match command.as_str() {
         "build" => build(&args[1..]),
         "query" => query::run(&args[1..]),
+        "dump" => dump::run(&args[1..]),
         "recall" => recall::run(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");

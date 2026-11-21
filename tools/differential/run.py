@@ -13,6 +13,19 @@ and compares every semantic row the plan names:
 * `CorpusIndex.match_query` bytes for the fixed query set (including `"`,
   `NEAR`, `*`, CJK, combining marks and mixed case).
 
+With `--with-queries` it also compares the *query results* against the reference
+run in-process with the real `native/sag_rank.c` extension:
+
+* hop-0 ranked chunk ids, document ids and `sag_bm25` scores (bit equality);
+* the hop-0 pruning decision and its ranked ids (`limit >= 100` only);
+* `frequency(term)` per query term;
+* `expansion_terms` records (ids/counts/strings exactly, every float by bits);
+* `retrieve_expansion`'s per-term restricted lists and the interleaved hits.
+
+`--prune-corpus` adds a corpus built to make the pruning branch accept, and
+asserts that the reference dump records `accepted` for it.  Both flags default
+off: the build-only behaviour and exit codes are unchanged.
+
 Divergences are shrunk to a minimal corpus, written under `<out>/repro/<n>/`
 with the exact rerun command and a `case.json` describing the failure; the
 recorded expected/actual pair is re-measured on that shipped corpus, not copied
@@ -48,15 +61,27 @@ if os.environ.get("PYTHONHASHSEED") != "0":
     os.execve(sys.executable, [sys.executable, *sys.argv], {**os.environ, "PYTHONHASHSEED": "0"})
 
 import compare  # noqa: E402  - local module
+import compare_query  # noqa: E402
 import corpora  # noqa: E402
 import port  # noqa: E402
+import query_port  # noqa: E402
+import query_reference  # noqa: E402
 import reference  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_REFERENCE = REPO_ROOT.parent / "SAG-Benchmark" / "sag2" / "scripts"
 DEFAULT_CLI = REPO_ROOT / "target" / "debug" / "sag2-cli"
+# The query stage drives `sag2-bench dump`; the build stage keeps using the
+# product CLI.
+DEFAULT_BENCH = REPO_ROOT / "target" / "debug" / "sag2-bench"
 DEFAULT_OUT = REPO_ROOT / "target" / "differential"
 DEFAULT_SEEDS = (1, 2, 3, 4, 5)
+
+# The query-result stage (`--with-queries`) runs one hop-0 retrieval and one
+# expansion retrieval per query, with `candidate_k = --limit`.  `100` is the
+# search default and the smallest limit that reaches the pruning branch.
+QUERY_LIMIT = 100
+QUERY_MAX_HOPS = 1
 
 # `main` returns this when the run compared something and found a difference —
 # a divergence or a failed build on either side.  `0` means every compared item
@@ -143,6 +168,8 @@ def evaluate(
     rows: list[dict],
     root: Path,
     queries: list[str],
+    query_set: list[str] | None = None,
+    bench: Path | None = None,
 ) -> dict:
     """Build `rows` on both sides in a fresh directory and compare them."""
     work = Path(tempfile.mkdtemp(dir=root, prefix="case-"))
@@ -180,6 +207,21 @@ def evaluate(
     }
     result["divergences"] = compare.compare(reference_surface, port_surface)
 
+    if query_set is not None:
+        if bench is None:
+            raise HarnessError("--with-queries needs the sag2-bench path")
+        result["query"] = evaluate_query(
+            sag2,
+            bench,
+            rows,
+            corpus_bytes,
+            reference_index,
+            port_index,
+            work,
+            query_set,
+        )
+        result["divergences"] = result["divergences"] + result["query"]["divergences"]
+
     def canonical(raw: str) -> str:
         return json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -196,6 +238,47 @@ def evaluate(
     result["chunks"] = len(port_surface["chunks"])
     result["environment"] = environment(sag2, cli, reference_index, port_index)
     return result
+
+
+def evaluate_query(
+    sag2,
+    bench: Path,
+    rows: list[dict],
+    corpus_bytes: bytes,
+    reference_index: Path,
+    port_index: Path,
+    work: Path,
+    query_set: list[str],
+) -> dict:
+    """Dump both sides' query results and compare them item by item.
+
+    The query set is written as `qid<TAB>query` with stable `q<position>` ids,
+    so both drivers label rows identically without depending on query text.
+    """
+    labelled = [(f"q{position}", query) for position, query in enumerate(query_set)]
+    queries_path = work / "queries.tsv"
+    queries_path.write_text(
+        "".join(f"{qid}\t{query}\n" for qid, query in labelled), encoding="utf-8"
+    )
+    reference_surface = query_reference.dump(
+        sag2, rows, corpus_bytes, reference_index, labelled, QUERY_LIMIT, QUERY_MAX_HOPS
+    )
+    port_surface = query_port.dump(
+        bench,
+        port_index,
+        queries_path,
+        QUERY_LIMIT,
+        QUERY_MAX_HOPS,
+        dict(labelled),
+    )
+    compared = compare_query.compare(reference_surface["queries"], port_surface)
+    divergences, reference_side = compare_query.split_reference_side(compared)
+    return {
+        "environment": reference_surface["environment"],
+        "records": reference_surface["queries"],
+        "divergences": divergences,
+        "reference_side": reference_side,
+    }
 
 
 SAG2_TABLES = (
@@ -312,10 +395,16 @@ def invalid_divergences(probes: list[dict]) -> list[dict]:
 
 
 def run_seed(
-    sag2, cli: Path, seed: int, root: Path, documents: int = corpora.DOCUMENTS_PER_SEED
+    sag2,
+    cli: Path,
+    seed: int,
+    root: Path,
+    documents: int = corpora.DOCUMENTS_PER_SEED,
+    query_set: list[str] | None = None,
+    bench: Path | None = None,
 ) -> dict:
     rows = corpora.corpus(seed, documents)
-    result = evaluate(sag2, cli, rows, root, corpora.QUERIES)
+    result = evaluate(sag2, cli, rows, root, corpora.QUERIES, query_set, bench)
     for side in ("reference_error", "port_error"):
         if result[side]:
             raise HarnessError(
@@ -331,6 +420,39 @@ def run_seed(
     result["invalid_divergences"] = invalid_divergences(probes)
     result["divergences"] = result["divergences"] + result["invalid_divergences"]
     result["seed"] = seed
+    result["rows"] = rows
+    result["checks"] = {}
+    for divergence in result["divergences"]:
+        item = table_item(divergence["family"])
+        result["checks"][item] = result["checks"].get(item, 0) + 1
+    return result
+
+
+def run_prune(sag2, cli: Path, bench: Path, root: Path) -> dict:
+    """The pruning corpus: one query whose result must come from the branch.
+
+    `match_query` is not re-compared (the corpus exists for the query stage),
+    and the run is only meaningful if the reference dump records an *accepted*
+    pruning decision — that is the corpus's own assertion.
+    """
+    rows, query_set = corpora.prune_corpus()
+    result = evaluate(sag2, cli, rows, root, [], query_set, bench)
+    for side in ("reference_error", "port_error"):
+        if result[side]:
+            raise HarnessError(
+                f"prune corpus: the {side.removesuffix('_error')} build failed: "
+                f"{result[side]}"
+            )
+    decisions = {
+        qid: record["pruning"]["decision"] if record["pruning"] else None
+        for qid, record in result["query"]["records"].items()
+    }
+    if "accepted" not in decisions.values():
+        raise HarnessError(
+            "prune corpus: the pruning branch never accepted "
+            f"(decisions: {decisions}); the corpus does not exercise the branch"
+        )
+    result["seed"] = "prune"
     result["rows"] = rows
     result["checks"] = {}
     for divergence in result["divergences"]:
@@ -532,11 +654,48 @@ def summary_markdown(results: list[dict], seeds: list[int]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def query_markdown(results: list[dict]) -> str:
+    """The query-result table: one row per comparison item, one column per corpus."""
+    columns = [
+        (
+            result["seed"],
+            result["query"]["divergences"] + result["query"].get("reference_side", []),
+        )
+        for result in results
+        if "query" in result
+    ]
+    if not columns:
+        return ""
+    lines = [
+        "| compared item | "
+        + " | ".join(f"corpus {label}" for label, _ in columns)
+        + " | total |",
+        "|---|" + "---|" * (len(columns) + 1),
+    ]
+    for item in compare_query.TABLE_ITEMS:
+        cells = [
+            str(compare_query.counts_by_item(divergences).get(item, 0))
+            for _, divergences in columns
+        ]
+        total = sum(int(cell) for cell in cells)
+        lines.append(f"| `{item}` | " + " | ".join(cells) + f" | {total} |")
+    return "\n".join(lines) + "\n"
+
+
 def strip_internal(result: dict) -> dict:
     """The persisted result: everything compared, minus the duplicate surfaces."""
-    return {
+    stripped = {
         key: value for key, value in result.items() if key not in ("rows", "work")
     }
+    if "query" in stripped:
+        # The reference records are the comparison input, not evidence to keep:
+        # the divergences and the environment are what a reader needs.
+        stripped["query"] = {
+            "environment": stripped["query"]["environment"],
+            "divergences": stripped["query"]["divergences"],
+            "reference_side": stripped["query"].get("reference_side", []),
+        }
+    return stripped
 
 
 def main(argv=None) -> int:
@@ -545,6 +704,12 @@ def main(argv=None) -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCE)
     parser.add_argument("--cli", type=Path, default=DEFAULT_CLI)
+    parser.add_argument(
+        "--bench",
+        type=Path,
+        default=DEFAULT_BENCH,
+        help="the `sag2-bench` binary the query stage drives (its `dump` command)",
+    )
     parser.add_argument("--corpus", type=Path, help="evaluate one corpus JSONL instead of the seeds")
     parser.add_argument(
         "--documents",
@@ -556,14 +721,37 @@ def main(argv=None) -> int:
         ),
     )
     parser.add_argument("--no-minimize", action="store_true")
+    parser.add_argument(
+        "--with-queries",
+        action="store_true",
+        help=(
+            "also compare the query results (hop-0 ids/order/score bits, the "
+            "pruning decision, expansion records and per-term lists); off by "
+            "default so the build differential's behaviour is unchanged"
+        ),
+    )
+    parser.add_argument(
+        "--prune-corpus",
+        action="store_true",
+        help=(
+            "evaluate the pruning corpus in addition to the seeds; it asserts "
+            "that the reference dump records an accepted pruning decision"
+        ),
+    )
     parser.add_argument("--keep", action="store_true", help="keep the per-case build directories")
     args = parser.parse_args(argv)
 
     if not args.cli.is_file():
         raise HarnessError(f"{args.cli} is missing; build it with `cargo build -p sag2-cli`")
+    if (args.with_queries or args.prune_corpus) and not args.bench.is_file():
+        raise HarnessError(
+            f"{args.bench} is missing; build it with `cargo build -p sag2-bench`"
+        )
     if not (args.reference / "sag2.py").is_file():
         raise HarnessError(f"{args.reference} does not hold the reference sag2.py")
     sag2 = reference.import_reference(args.reference)
+    if args.with_queries or args.prune_corpus:
+        sag2 = query_reference.import_query_reference(args.reference)
 
     args.out.mkdir(parents=True, exist_ok=True)
     build_root = Path(tempfile.mkdtemp(dir=args.out, prefix="builds-"))
@@ -577,7 +765,15 @@ def main(argv=None) -> int:
             for line in args.corpus.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        result = evaluate(sag2, args.cli, rows, build_root, corpora.QUERIES)
+        result = evaluate(
+            sag2,
+            args.cli,
+            rows,
+            build_root,
+            corpora.QUERIES,
+            corpora.QUERY_SET if args.with_queries else None,
+            args.bench,
+        )
         result["checks"] = {}
         for divergence in result["divergences"]:
             item = table_item(divergence["family"])
@@ -597,21 +793,43 @@ def main(argv=None) -> int:
     seeds = [int(value) for value in args.seeds.split(",") if value.strip()]
     results = []
     for seed in seeds:
-        result = run_seed(sag2, args.cli, seed, build_root, args.documents)
+        result = run_seed(
+            sag2,
+            args.cli,
+            seed,
+            build_root,
+            args.documents,
+            corpora.QUERY_SET if args.with_queries else None,
+            args.bench,
+        )
         results.append(result)
         (args.out / f"seed-{seed}.json").write_text(
             json.dumps(strip_internal(result), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    seed_results = list(results)
+
+    if args.prune_corpus:
+        prune = run_prune(sag2, args.cli, args.bench, build_root)
+        results.append(prune)
+        (args.out / "prune.json").write_text(
+            json.dumps(strip_internal(prune), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
 
     cases = []
     if not args.no_minimize:
         seen_families = set()
-        for result in results:
+        for result in seed_results:
             for divergence in result["divergences"]:
                 if divergence["family"] in seen_families:
                     continue
                 seen_families.add(divergence["family"])
+                # Query-stage divergences are reported, not shrunk: the
+                # minimiser reduces a build corpus against `match_query` and has
+                # no query-set label to re-run them with.
+                if divergence["family"].startswith("query."):
+                    continue
                 if divergence["family"].startswith("invalid."):
                     name = divergence["family"].removeprefix("invalid.")
                     case = {
@@ -644,12 +862,28 @@ def main(argv=None) -> int:
         "environment": next(
             (result["environment"] for result in results if "environment" in result), {}
         ),
+        "query_environment": next(
+            (
+                result["query"]["environment"]
+                for result in results
+                if "query" in result
+            ),
+            {},
+        ),
         "checks": {str(result["seed"]): result["checks"] for result in results},
+        "query_checks": {
+            str(result["seed"]): compare_query.counts_by_item(
+                result["query"]["divergences"] + result["query"].get("reference_side", [])
+            )
+            for result in results
+            if "query" in result
+        },
         "divergences": {
             str(result["seed"]): result["divergences"] for result in results
         },
         "statistics_data_text_equal": {
-            str(result["seed"]): result["statistics_data_text_equal"] for result in results
+            str(result["seed"]): result["statistics_data_text_equal"]
+            for result in seed_results
         },
         "repros": [
             {
@@ -665,16 +899,23 @@ def main(argv=None) -> int:
     (args.out / "summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
-    (args.out / "summary.md").write_text(summary_markdown(results, seeds), encoding="utf-8")
+    report = summary_markdown(seed_results, seeds)
+    query_report = query_markdown(results)
+    if query_report:
+        report = f"{report}\n{query_report}"
+    (args.out / "summary.md").write_text(report, encoding="utf-8")
 
     total = sum(len(result["divergences"]) for result in results)
-    print(summary_markdown(results, seeds))
-    print(f"divergences: {total} across {len(results)} seeds; repros: {len(cases)}")
+    print(summary_markdown(seed_results, seeds))
+    if query_report:
+        print(query_report)
+    label = "corpora" if args.prune_corpus else "seeds"
+    print(f"divergences: {total} across {len(results)} {label}; repros: {len(cases)}")
     if not args.keep:
         shutil.rmtree(build_root, ignore_errors=True)
     if total:
         print(
-            f"differential: {total} divergence(s) across {len(results)} seeds",
+            f"differential: {total} divergence(s) across {len(results)} {label}",
             file=sys.stderr,
         )
         return EXIT_DIVERGENCE

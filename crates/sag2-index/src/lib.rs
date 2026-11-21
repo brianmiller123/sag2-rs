@@ -42,7 +42,7 @@ pub use open::{
 };
 pub use pool::{register_rank, QueryOptions, QUERY_CACHE_ENTRIES, QUERY_WORKERS};
 pub use py312::sum as py312_sum;
-pub use retrieve::{Hit, QueryError, BASE_SQL, SAG_STATS_SQL};
+pub use retrieve::{Hit, PruningDecision, QueryError, Retrieval, BASE_SQL, SAG_STATS_SQL};
 pub use sag2_core::{
     AnalysisError, ChunkError, DictionaryAnalysis, Language, Profile, QueryMode,
     DEFAULT_CHUNK_CHARS, MIN_CHUNK_CHARS,
@@ -273,6 +273,16 @@ impl CorpusIndex {
         Ok(tokens)
     }
 
+    /// `tokenize(text)` with this index's own pipeline (`sag2.py:88`).
+    ///
+    /// The query-side token stream is an observable of the reference contract:
+    /// `match_query` builds its expression from it and `expansion_terms` uses
+    /// it for its "already in the query" filter.  The vector is copied out of
+    /// the memo, so a caller cannot mutate the cached tokens.
+    pub fn query_terms(&self, text: &str) -> Result<Vec<String>, AnalysisError> {
+        Ok(self.tokenize(text)?.as_ref().clone())
+    }
+
     /// Corpus statistics loaded from `index_statistics` at open.
     ///
     /// These are the handle's open-time facts, not a live view: a rebuild of
@@ -334,6 +344,24 @@ impl CorpusIndex {
     ) -> Result<Vec<Hit>, QueryError> {
         let request = RankRequest::new(expression, excluded, limit);
         self.pool.retrieve(&request, term)
+    }
+
+    /// [`retrieve`](Self::retrieve) plus the hop-0 pruning branch's decision
+    /// (`sag2.py:500-520`).
+    ///
+    /// The branch only runs for an unrestricted retrieval (`term = None`) with
+    /// `limit >= 100`, at least eight quoted phrases and one IDF per phrase;
+    /// a per-term retrieval never reaches it, which is why this entry point
+    /// takes no `term`.  The rows are exactly what `retrieve` returns for the
+    /// same expression, excluded set, limit and `term = None`.
+    pub fn retrieve_with_decision(
+        &self,
+        expression: &str,
+        excluded: &BTreeSet<i64>,
+        limit: usize,
+    ) -> Result<Retrieval, QueryError> {
+        let request = RankRequest::new(expression, excluded, limit);
+        self.pool.retrieve_with_decision(&request)
     }
 }
 

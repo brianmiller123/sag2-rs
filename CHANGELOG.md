@@ -18,6 +18,31 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Added
 
+- `CorpusIndex::retrieve_with_decision`, `Retrieval` and `PruningDecision` —
+  the hop-0 retrieval plus the outcome of the pruning branch
+  (`sag2.py:500-520`): `NotAttempted` when a precondition fails, `Rejected`
+  when the restricted ranking fails the acceptance test, `Accepted` when it is
+  used. The decision is cached with the ranking it produced. This is the
+  observable the query-result differential needs to tell "both pruned" from
+  "both fell back" (`#Q-1`).
+- `CorpusIndex::query_terms` — the query-side token stream with the index's own
+  pipeline, copied out of the memo. `match_query` and `expansion_terms` already
+  use it; a machine-readable dump had no way to name the terms it probes
+  (`#Q-1`).
+- `ExpansionTerm::idf` — the inverse document frequency the unweighted score
+  multiplies, stored instead of recomputed by a consumer (`#Q-1`).
+- `sag2-bench dump` — a TSV dump of the query-result surface (hop-0 ranked ids,
+  document ids and score bits; the pruning decision and ids; `frequency(term)`;
+  `expansion_terms` counts and float fields; each per-term restricted ranking;
+  the `retrieve_expansion` interleave) with `--max-hops 0|1`. No product CLI
+  output changes; `sag2-cli search` is untouched (`#Q-1`).
+- `tools/differential/run.py --with-queries` / `--prune-corpus` — a
+  query-result differential: the port's `sag2-bench dump` against the reference
+  driven in-process with the real `native/sag_rank.c` extension. Ids, order,
+  counts and strings are exact; every float is compared by `f64` bits with ULP
+  distance on mismatch. `--prune-corpus` adds a corpus that makes the pruning
+  branch accept and asserts that decision. Both flags default off (`#Q-1`).
+
 - `CorpusIndex::warm()` — open the index's lazy query pool explicitly.
   `open_readonly` and `open_recorded` call it before returning, so an index
   opened for reading through either is queryable. `CorpusIndex::open` (the

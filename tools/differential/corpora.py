@@ -91,8 +91,45 @@ QUERIES = [
     "MÜNCHEN 内存",
 ]
 
-_INVALID_VALID = {"title": "valid row", "text": "a valid body"}
+# The queries the query-result differential replays on every seed corpus.  They
+# are anchored in the shared anchor rows (`_anchors`), so every seed answers
+# them from the same documents and a divergence is not seed-specific noise.
+# Both sides evaluate `match_query`, so a query that tokenises to nothing is
+# compared as a two-sided refusal rather than skipped.
+QUERY_SET = [
+    "内存 安全 所有权 借用",
+    "Rust ownership borrow checker",
+    "München Zürich",
+    "Straße ﬁle",
+    "Overlap doc sentence",
+    "Markdown 文档 标题",
+    "Café Ångström İstanbul",
+    "differential corpus chunk ranking",
+]
 
+# The pruning corpus (`sag2.py:500-520`).  The branch needs `limit >= 100`, at
+# least eight quoted phrases and one IDF per phrase.  Every document holds the
+# eight two-character words three times, so every IDF sits on the 1e-6 floor
+# and the restricted ranking reaches the limit with a weakest score above
+# `2.2 * sum(unselected IDFs)`: the branch runs and accepts.
+PRUNE_QUERY = "内存 安全 借用 编译 运行 并发 线程 事务"
+PRUNE_UNIT = "内存安全借用编译运行并发线程事务。"
+PRUNE_DOCUMENTS = 160
+
+
+def prune_corpus() -> tuple[list[dict], list[str]]:
+    """A corpus whose single query makes the pruning branch accept."""
+    rows = [
+        {
+            "title": f"Prune {position} 文档",
+            "text": PRUNE_UNIT * 3 + f"第{position}号附加句子。",
+        }
+        for position in range(PRUNE_DOCUMENTS)
+    ]
+    return rows, [PRUNE_QUERY]
+
+
+_INVALID_VALID = {"title": "valid row", "text": "a valid body"}
 _INVALID = {
     # `sag2.py:286-290` / `build.rs` EmptyDocument.
     "empty-title": {"title": "", "text": "body"},

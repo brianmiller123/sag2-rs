@@ -29,6 +29,29 @@ python3 tools/differential/run.py --seeds 1 --no-minimize
 python3 tools/differential/run.py --corpus <corpus.jsonl> --out <dir>
 ```
 
+The query-result stage is opt-in:
+
+```sh
+cargo build -p sag2-bench
+python3 tools/differential/run.py --with-queries --seeds 1,2,3,4,5 --prune-corpus --out <dir>
+```
+
+`--with-queries` compares the actual retrieval results (`sag2-bench dump`
+against an in-process reference run with the real `native/sag_rank.c`
+extension, `query_reference.py`): hop-0 chunk/document ids and `sag_bm25` scores,
+the pruning decision, `frequency(term)`, every `expansion_terms` field, the
+per-term restricted rankings and the `retrieve_expansion` interleave.  Ids,
+order, counts and strings are exact; every float is compared by `f64` bits and
+a mismatch reports its ULP distance (`compare_query.py`).  `--prune-corpus`
+adds a corpus built so the pruning branch accepts, and asserts that decision.
+`--bench` defaults to `target/debug/sag2-bench`.
+
+A reference-side `KeyError` from `repair_names` (the reference's `regex` V0
+folding matches an alias whose `str.casefold()` is not a key) is recorded as
+`query.reference_refusal` and does **not** fail the run; the port deliberately
+does not emulate that folding table, so the expansion surface is unverified for
+that query only.
+
 `--reference` and `--cli` default to `../SAG-Benchmark/sag2/scripts` and
 `target/debug/sag2-cli` relative to this repository.  The output directory
 receives `seed-<n>.json`, `summary.json`, `summary.md`, and (when a divergence
@@ -100,10 +123,15 @@ reference raised too.
 
 ## Reference environment
 
-`pyuca` and `tiktoken` are stubbed in `sys.modules` and
-`load_rank_extension` is a no-op: nothing compared here uses them, and the C
-ranking extension would otherwise be compiled on first use.  Bytecode is kept
-out of the read-only reference checkout.
+For the build stage `pyuca` and `tiktoken` are stubbed in `sys.modules` and
+`load_rank_extension` is a no-op: nothing it compares uses them, and the C
+ranking extension would otherwise be compiled on first use.  The query stage
+(`query_reference.py`) replaces that stub with the real
+`sag2_rank.load_rank_extension`, records the extension path, its sha256, the
+`native/sag_rank.c` sha256 and the compile command, and — on an interpreter
+older than 3.12 — shadows `sag2.sum` with CPython 3.12's compensated float
+summation so the pruning bound is the reference implementation's documented
+semantics.  Bytecode is kept out of the read-only reference checkout.
 
 The interpreter and its Unicode/`regex` versions are recorded per run in
 `environment` (see `summary.json`); the plan's pin differs from a plain

@@ -2857,6 +2857,7 @@ fn check_retrieve_record(
             unweighted_score: 0.0,
             seed_weight: 0.0,
             seed_jev_score: 0.0,
+            idf: 0.0,
             term_frequency: 0,
             document_frequency: 0,
             query_context_score: 0.0,

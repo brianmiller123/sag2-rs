@@ -86,6 +86,13 @@ pub struct ExpansionTerm {
     pub seed_weight: f64,
     /// The seed's judge score.
     pub seed_jev_score: f64,
+    /// The term's inverse document frequency (`sag2.py:643`).
+    ///
+    /// `math.log(1 + (total - frequency + 0.5) / (frequency + 0.5))`, the
+    /// factor the unweighted score multiplies.  It is stored rather than
+    /// recomputed so a differential dump can compare the value the scoring
+    /// actually used.
+    pub idf: f64,
     /// `self.frequency(term)`.
     pub term_frequency: i64,
     /// The number of documents the term matches.
@@ -712,6 +719,7 @@ impl CorpusIndex {
                     unweighted_score: unweighted,
                     seed_weight: weight,
                     seed_jev_score: seed.jev_score,
+                    idf,
                     term_frequency: *term_frequency,
                     document_frequency,
                     query_context_score: context,

@@ -61,6 +61,51 @@ pub struct Hit {
     pub score: f64,
 }
 
+/// The hop-0 pruning branch's outcome (`sag2.py:500-520`).
+///
+/// The branch is only reachable for an unrestricted retrieval (`term = None`)
+/// with `limit >= 100`, at least eight quoted phrases and one IDF per phrase.
+/// A per-term retrieval therefore always reports [`NotAttempted`], as does an
+/// unrestricted one whose limit or expression shape fails a precondition.
+///
+/// [`NotAttempted`]: PruningDecision::NotAttempted
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruningDecision {
+    /// A precondition of the branch did not hold, so it never ran.
+    NotAttempted,
+    /// The branch ran and its acceptance test failed; the full ranking was used.
+    Rejected,
+    /// The branch ran and was accepted; the returned rows are its restricted
+    /// ranking.
+    Accepted,
+}
+
+impl PruningDecision {
+    /// The wire name (`sag2.py:500-520`): `not_attempted`, `rejected` or
+    /// `accepted`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PruningDecision::NotAttempted => "not_attempted",
+            PruningDecision::Rejected => "rejected",
+            PruningDecision::Accepted => "accepted",
+        }
+    }
+}
+
+/// One retrieval and the hop-0 pruning branch's decision.
+///
+/// [`CorpusIndex::retrieve`](crate::CorpusIndex::retrieve) returns only the
+/// hits; this carries the branch's decision as well, which is the quantity a
+/// differential harness needs to tell "both pruned" from "both fell back".
+#[derive(Debug, Clone, PartialEq)]
+pub struct Retrieval {
+    /// The retrieved rows, exactly as
+    /// [`CorpusIndex::retrieve`](crate::CorpusIndex::retrieve) returns them.
+    pub hits: Vec<Hit>,
+    /// How the pruning branch decided for this retrieval.
+    pub pruning: PruningDecision,
+}
+
 /// Everything one retrieval pass sends to the ranking query, built once.
 ///
 /// `retrieve_expansion` ranks one expression per hop with up to twenty terms,

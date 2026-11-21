@@ -51,6 +51,9 @@ def import_reference(scripts: Path):
 
         class Collator:
             UCA_VERSION = "9.0.0"
+            # The query driver reports whether the real pyuca was available;
+            # this marker is what distinguishes the stub from it.
+            SAG2_STUB = True
 
             def sort_key(self, text):
                 return tuple(ord(character) for character in text)
