@@ -9,9 +9,15 @@ those surfaces.
 
 Flow:
 
-1. Validate `golden/manifest.json`: every listed file must exist, match its
-   recorded byte count and sha256, and `corpus_fingerprint` must be the sha256
-   of `corpus.jsonl`.  A missing, extra or corrupt item is exit 3.
+1. Validate `golden/manifest.json` and every file it lists: the manifest's
+   `format`, its `selectors` block against the expected run set **in code**
+   (a missing, extra or altered limit, hop, judge configuration, result qid,
+   rejection probe or coverage selector is exit 3), the `selectors_sha256`
+   digest, each listed file's byte count and sha256, `corpus_fingerprint`,
+   `corpus_documents`/`corpus_bytes` recomputed from `corpus.jsonl`, the
+   provenance in `environment`, and the directory's file set (a file the
+   manifest does not list is exit 3).  A missing, extra or corrupt item is
+   exit 3.
 2. Build the corpus into a temporary index with
    `sag2-cli build --index-workers 4` (the manifest's pinned count).
 3. Compare the build surface (`chunks`, `statistics`, `metadata.signature`,
@@ -19,20 +25,28 @@ Flow:
 4. Compare `sag2-bench dump` at each recorded limit with
    `compare_query.compare`, including the `#` header's parameters and the
    pruning decision (`limit >= 100`).
-5. Compare `sag2-bench search-dump` at each recorded `max_hops` with
-   `compare_judge.compare`, after asserting the corpus fingerprint premise.
-6. Assert the documented rejection of empty/whitespace title/text rows (the
-   one shape that cannot live in a corpus that must build).
+5. Compare `sag2-bench search-dump` for every recorded judge configuration at
+   every recorded `max_hops` with `compare_judge.compare`, after asserting the
+   corpus fingerprint premise.  The `defaults` configuration is run without the
+   three parameter flags, so the port's own default constants are what the
+   header has to report.
+6. Assert the documented rejection of empty/whitespace title/text rows (the one
+   shape that cannot live in a corpus that must build): exactly exit 3, the
+   documented message, and no index content written.
 7. Refuse a vacuous comparison: every content-bearing item must have compared
    content at least once, per the comparators' own coverage tables.
+8. Refuse a golden whose wide judge record stopped binding the search loop's
+   caps (protected five, `take(20)`, `rank_dpp(final[:10])`).
 
 Exit status: `0` every compared item agrees; `1` at least one divergence (a
-named item is printed); `3` the checker cannot proceed (missing/corrupt golden,
-missing binary, a dump it cannot parse, a vacuous golden).
+named item is printed once); `3` the checker cannot proceed (missing/corrupt
+golden, missing binary, a dump it cannot parse, a vacuous golden, a golden that
+no longer binds the caps).
 
 Usage:
 
     python3 tools/differential/ci_check.py --golden tools/differential/golden
+    python3 tools/differential/ci_check.py --work /tmp/golden-run  # keep dumps
 """
 
 from __future__ import annotations
@@ -72,7 +86,72 @@ REQUIRED_FILES = (
     "reference/judge.json",
 )
 MANIFEST = "manifest.json"
-FORMAT = 1
+REPORT = "report.txt"
+FORMAT = 2
+
+# The expected run set, in code.  `export_golden.py` carries the same
+# parametrisation independently; the checker refuses a manifest that differs in
+# either direction, so a corrupted manifest cannot delete a committed stage.
+EXPECTED_INDEX_WORKERS = 4
+EXPECTED_QUERY_LIMITS = (100, 1)
+EXPECTED_QUERY_MAX_HOPS = 1
+EXPECTED_RESULT_QIDS = ("q0", "q1", "q2", "q6", "q8", "q9", "q10")
+EXPECTED_JUDGE_MAX_HOPS = (0, 1, 2)
+EXPECTED_JUDGE_CONFIGS = (
+    {
+        "name": "pinned",
+        "config": {"candidate_k": 7, "seed_k": 3, "expansion_term_limit": 5},
+        "qids": EXPECTED_RESULT_QIDS,
+        "explicit_flags": True,
+    },
+    {
+        "name": "defaults",
+        "config": {"candidate_k": 100, "seed_k": 10, "expansion_term_limit": 20},
+        "qids": ("q0", "q12"),
+        "explicit_flags": False,
+    },
+)
+EXPECTED_REJECTION_MESSAGE = "needs non-empty title and text"
+EXPECTED_REJECTION_NAMES = (
+    "empty-title",
+    "whitespace-title",
+    "empty-text",
+    "whitespace-text",
+)
+EXPECTED_ISALNUM_CODEPOINTS = ("U+A7DC", "U+105C0")
+EXPECTED_REQUIRES_NULL_PATH = True
+EXPECTED_PYTHON = "3.10.18"
+EXPECTED_UNICODE = "13.0.0"
+EXPECTED_ENVIRONMENT_KEYS = (
+    "python",
+    "unicode",
+    "regex",
+    "sqlite",
+    "jieba",
+    "pyuca",
+    "sum",
+    "query_workers",
+    "sag_rank_sha256",
+    "sag_rank_source_sha256",
+)
+EXPECTED_REFERENCE_KEYS = ("sag2_py_sha256", "sag2_rank_py_sha256", "chunking_py_sha256")
+QUERY_ENVIRONMENT_KEYS = ("seed_k", "expansion_term_limit", "collator")
+JUDGE_ENVIRONMENT_KEYS = (
+    "judge",
+    "collator",
+    "candidate_k",
+    "seed_k",
+    "expansion_term_limit",
+    "max_hops",
+)
+
+# The caps the `defaults` judge record has to keep binding: `protected` takes
+# hop 0's first five, `rank_dpp(final[:10])` truncates above ten (the hop-0
+# count covers both), and hop 2's `take(20)` truncates above twenty.
+BINDING_CONFIG = "defaults"
+BINDING_QID = "q12"
+MIN_HOP0_HITS = 11
+HOP2_INCOMING_CAP = 20
 
 
 class GoldenError(RuntimeError):
@@ -87,13 +166,90 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def display(value) -> str:
+    text = repr(value)
+    return text if len(text) <= 200 else f"{text[:200]}... ({len(text)} chars)"
+
+
 def read_json(path: Path, what: str):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = path.read_bytes()
     except FileNotFoundError as error:
         raise GoldenError(f"the golden is missing {what}: {path}") from error
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except OSError as error:
         raise GoldenError(f"the golden's {what} is unreadable: {path}: {error}") from error
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise GoldenError(f"the golden's {what} is unreadable: {path}: {error}") from error
+
+
+def parse_payload(name: str, data: bytes):
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise GoldenError(f"the golden's {name} is unreadable: {error}") from error
+
+
+def expected_selectors() -> dict:
+    """The run set CI executes, mirrored from `export_golden.selectors()`."""
+    return {
+        "index_workers": EXPECTED_INDEX_WORKERS,
+        "query_limits": list(EXPECTED_QUERY_LIMITS),
+        "query_max_hops": EXPECTED_QUERY_MAX_HOPS,
+        "result_qids": list(EXPECTED_RESULT_QIDS),
+        "judge_max_hops": list(EXPECTED_JUDGE_MAX_HOPS),
+        "judge_configs": [
+            {
+                "name": record["name"],
+                "config": dict(record["config"]),
+                "qids": list(record["qids"]),
+                "explicit_flags": record["explicit_flags"],
+            }
+            for record in EXPECTED_JUDGE_CONFIGS
+        ],
+        "rejections": {
+            "message": EXPECTED_REJECTION_MESSAGE,
+            "names": list(EXPECTED_REJECTION_NAMES),
+        },
+        "coverage": {
+            "isalnum_codepoints": list(EXPECTED_ISALNUM_CODEPOINTS),
+            "requires_null_path": EXPECTED_REQUIRES_NULL_PATH,
+        },
+    }
+
+
+def selectors_digest(value: dict) -> str:
+    canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("utf-8"))
+
+
+def selector_differences(actual, expected: dict) -> list[str]:
+    """Every way `actual` differs from the expected run set, both directions."""
+    if not isinstance(actual, dict):
+        return [f"selectors is {type(actual).__name__}, not a JSON object"]
+    problems: list[str] = []
+    for key, value in expected.items():
+        if key not in actual:
+            problems.append(f"selectors.{key} is missing")
+        elif actual[key] != value:
+            problems.append(f"selectors.{key} is {display(actual[key])}, expected {display(value)}")
+    for key in actual:
+        if key not in expected:
+            problems.append(f"selectors.{key} is not part of the expected run set")
+    return problems
+
+
+def require_hex(value, what: str) -> None:
+    if not isinstance(value, str) or len(value) != 64 or any(
+        character not in "0123456789abcdef" for character in value
+    ):
+        raise GoldenError(f"the golden's {what} is not a sha256: {value!r}")
+
+
+def require_text(value, what: str) -> None:
+    if not isinstance(value, str) or not value:
+        raise GoldenError(f"the golden's {what} is not a non-empty string: {value!r}")
 
 
 def load_manifest(root: Path) -> dict:
@@ -105,9 +261,33 @@ def load_manifest(root: Path) -> dict:
             f"the golden's manifest format is {manifest.get('format')!r}, "
             f"this checker reads {FORMAT}"
         )
-    for key in ("corpus_fingerprint", "parameters", "environment", "files", "rejections"):
+    for key in (
+        "corpus_fingerprint",
+        "corpus_documents",
+        "corpus_bytes",
+        "selectors",
+        "selectors_sha256",
+        "environment",
+        "classes",
+        "files",
+        "rejections",
+    ):
         if key not in manifest:
             raise GoldenError(f"the golden's manifest is missing {key!r}")
+
+    selectors = manifest["selectors"]
+    if not isinstance(selectors, dict):
+        raise GoldenError(
+            f"the golden's manifest selectors are {type(selectors).__name__}, not a JSON object"
+        )
+    if manifest["selectors_sha256"] != selectors_digest(selectors):
+        raise GoldenError(
+            "the golden's manifest selectors_sha256 does not match its selectors block: "
+            f"{manifest['selectors_sha256']} != {selectors_digest(selectors)}"
+        )
+    problems = selector_differences(selectors, expected_selectors())
+    if problems:
+        raise GoldenError("the golden's manifest selectors disagree with the expected run set: " + "; ".join(problems))
     return manifest
 
 
@@ -118,10 +298,15 @@ def validate_files(root: Path, manifest: dict) -> dict[str, bytes]:
     payloads: dict[str, bytes] = {}
     for entry in entries:
         if not isinstance(entry, dict) or not {"path", "bytes", "sha256"} <= set(entry):
-            raise GoldenError(f"a manifest file entry is malformed: {entry!r}")
+            raise GoldenError(f"a manifest file entry is malformed: {display(entry)}")
         name = entry["path"]
         if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts:
             raise GoldenError(f"a manifest file path escapes the golden: {name!r}")
+        if not isinstance(entry["bytes"], int) or isinstance(entry["bytes"], bool):
+            raise GoldenError(f"the manifest byte count for {name} is not an integer: {entry['bytes']!r}")
+        require_hex(entry["sha256"], f"sha256 for {name}")
+        if name in payloads:
+            raise GoldenError(f"the manifest lists {name} twice")
         path = root / name
         try:
             data = path.read_bytes()
@@ -141,16 +326,34 @@ def validate_files(root: Path, manifest: dict) -> dict[str, bytes]:
                 f"{entry['sha256']}"
             )
         payloads[name] = data
+
     missing = [name for name in REQUIRED_FILES if name not in payloads]
     if missing:
         raise GoldenError(f"the golden's manifest does not cover {missing}")
+    extra = sorted(set(payloads) - set(REQUIRED_FILES))
+    if extra:
+        raise GoldenError(f"the golden's manifest lists files that are not part of the golden: {extra}")
+
+    listed = set(payloads) | {MANIFEST}
+    on_disk = {
+        path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()
+    }
+    stale = sorted(on_disk - listed)
+    if stale:
+        raise GoldenError(
+            f"the golden holds {len(stale)} file(s) the manifest does not list: {stale}"
+        )
     return payloads
 
 
 def parse_queries(data: bytes) -> list[tuple[str, str]]:
     rows: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for number, line in enumerate(data.decode("utf-8").splitlines(), start=1):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise GoldenError(f"queries.tsv is not UTF-8: {error}") from error
+    for number, line in enumerate(text.splitlines(), start=1):
         if not line:
             continue
         fields = line.split("\t")
@@ -168,9 +371,234 @@ def parse_queries(data: bytes) -> list[tuple[str, str]]:
     return rows
 
 
+def parse_corpus(data: bytes) -> list[dict]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise GoldenError(f"corpus.jsonl is not UTF-8: {error}") from error
+    rows: list[dict] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise GoldenError(f"corpus.jsonl line {number} is unreadable: {error}") from error
+        if not isinstance(row, dict):
+            raise GoldenError(f"corpus.jsonl line {number} is not a JSON object")
+        rows.append(row)
+    if not rows:
+        raise GoldenError("corpus.jsonl holds no rows")
+    return rows
+
+
+def check_coverage(rows: list[dict], coverage: dict) -> None:
+    """The corpus must keep the classes the build surfaces encode."""
+    if not isinstance(coverage, dict):
+        raise GoldenError(f"the manifest's coverage selectors are {display(coverage)}")
+    codepoints = coverage.get("isalnum_codepoints")
+    if not isinstance(codepoints, list) or not codepoints:
+        raise GoldenError("the manifest records no isalnum coverage codepoints")
+    text = "\n".join(
+        str(row.get("title", "")) + "\n" + str(row.get("text", "")) for row in rows
+    )
+    for name in codepoints:
+        if not isinstance(name, str) or not name.startswith("U+"):
+            raise GoldenError(f"the coverage codepoint {display(name)} is not `U+XXXX`")
+        try:
+            character = chr(int(name[2:], 16))
+        except ValueError as error:
+            raise GoldenError(f"the coverage codepoint {name!r} is not hexadecimal") from error
+        if character not in text:
+            raise GoldenError(
+                f"the corpus no longer contains {name}; the build surfaces cannot "
+                "encode the isalnum class it pins"
+            )
+    if coverage.get("requires_null_path"):
+        if not any("path" in row and row["path"] is None for row in rows):
+            raise GoldenError("the corpus no longer holds a row with a present `path: null`")
+
+
+def check_environment(manifest: dict) -> None:
+    environment = manifest["environment"]
+    if not isinstance(environment, dict):
+        raise GoldenError(
+            f"the golden's environment is {type(environment).__name__}, not a JSON object"
+        )
+    missing = [key for key in EXPECTED_ENVIRONMENT_KEYS if key not in environment]
+    if missing:
+        raise GoldenError(f"the golden's environment is missing {missing}")
+    extra = sorted(set(environment) - set(EXPECTED_ENVIRONMENT_KEYS) - {"reference"})
+    if extra:
+        raise GoldenError(f"the golden's environment carries unknown keys: {extra}")
+    if environment["python"] != EXPECTED_PYTHON:
+        raise GoldenError(
+            f"the golden's environment.python is {environment['python']!r}, this "
+            f"checker pins {EXPECTED_PYTHON!r}"
+        )
+    if environment["unicode"] != EXPECTED_UNICODE:
+        raise GoldenError(
+            f"the golden's environment.unicode is {environment['unicode']!r}, this "
+            f"checker pins {EXPECTED_UNICODE!r}"
+        )
+    for key in ("regex", "sqlite", "jieba", "pyuca", "sum"):
+        require_text(environment[key], f"environment.{key}")
+    if environment["query_workers"] != 1:
+        raise GoldenError(
+            f"the golden's environment.query_workers is {environment['query_workers']!r}, "
+            "expected 1"
+        )
+    require_hex(environment["sag_rank_sha256"], "environment.sag_rank_sha256")
+    require_hex(environment["sag_rank_source_sha256"], "environment.sag_rank_source_sha256")
+    reference = environment.get("reference")
+    if not isinstance(reference, dict):
+        raise GoldenError("the golden's environment.reference is not a JSON object")
+    missing = [key for key in EXPECTED_REFERENCE_KEYS if key not in reference]
+    if missing:
+        raise GoldenError(f"the golden's environment.reference is missing {missing}")
+    extra = sorted(set(reference) - set(EXPECTED_REFERENCE_KEYS))
+    if extra:
+        raise GoldenError(f"the golden's environment.reference carries unknown keys: {extra}")
+    for key in EXPECTED_REFERENCE_KEYS:
+        require_hex(reference[key], f"environment.reference.{key}")
+
+
+def check_classes(manifest: dict) -> None:
+    classes = manifest.get("classes")
+    if not isinstance(classes, dict):
+        raise GoldenError("the golden's manifest carries no `classes` block")
+    isalnum = classes.get("isalnum")
+    if not isinstance(isalnum, dict) or isalnum.get("codepoints") != list(
+        EXPECTED_ISALNUM_CODEPOINTS
+    ):
+        raise GoldenError(
+            "the golden's classes.isalnum codepoints are "
+            f"{display(isalnum.get('codepoints') if isinstance(isalnum, dict) else isalnum)}, "
+            f"expected {list(EXPECTED_ISALNUM_CODEPOINTS)}"
+        )
+    require_text(isalnum.get("decides"), "classes.isalnum.decides")
+
+
+def load_query_stage(query, selectors: dict) -> None:
+    if not isinstance(query, dict):
+        raise GoldenError(
+            f"reference/query.json is {type(query).__name__}, not a JSON object"
+        )
+    recorded = set(query)
+    expected = {str(limit) for limit in selectors["query_limits"]}
+    if recorded != expected:
+        raise GoldenError(
+            "reference/query.json records limits "
+            f"{sorted(recorded)}, the selectors replay {sorted(expected)}"
+        )
+    result_qids = set(selectors["result_qids"])
+    for key in sorted(recorded):
+        entry = query[key]
+        if not isinstance(entry, dict) or not {"queries", "environment"} <= set(entry):
+            raise GoldenError(f"reference/query.json limit {key} is malformed")
+        if not isinstance(entry["queries"], dict):
+            raise GoldenError(f"reference/query.json limit {key}'s queries are not an object")
+        if set(entry["queries"]) != result_qids:
+            raise GoldenError(
+                f"reference/query.json limit {key} records qids "
+                f"{sorted(entry['queries'])}, the selectors replay {sorted(result_qids)}"
+            )
+        environment = entry["environment"]
+        if not isinstance(environment, dict) or set(environment) != set(QUERY_ENVIRONMENT_KEYS):
+            raise GoldenError(
+                f"reference/query.json limit {key}'s environment is {display(environment)}"
+            )
+
+
+def load_judge_stage(judge, selectors: dict, fingerprint: str) -> list[dict]:
+    if not isinstance(judge, dict) or "configs" not in judge:
+        raise GoldenError("reference/judge.json is not an object with `configs`")
+    if judge.get("corpus_fingerprint") != fingerprint:
+        raise GoldenError(
+            "reference/judge.json certifies another corpus: "
+            f"{judge.get('corpus_fingerprint')} != {fingerprint}"
+        )
+    configs = judge["configs"]
+    if not isinstance(configs, list):
+        raise GoldenError("reference/judge.json's `configs` is not a list")
+    recorded = {}
+    for entry in configs:
+        if not isinstance(entry, dict) or not {"name", "config", "qids", "hops"} <= set(entry):
+            raise GoldenError(f"reference/judge.json configuration is malformed: {display(entry)}")
+        name = entry["name"]
+        if not isinstance(name, str) or name in recorded:
+            raise GoldenError(f"reference/judge.json repeats configuration {name!r}")
+        recorded[name] = entry
+    expected = {record["name"]: record for record in EXPECTED_JUDGE_CONFIGS}
+    if set(recorded) != set(expected):
+        raise GoldenError(
+            "reference/judge.json records judge configurations "
+            f"{sorted(recorded)}, the selectors replay {sorted(expected)}"
+        )
+    hops = [str(hop) for hop in selectors["judge_max_hops"]]
+    ordered: list[dict] = []
+    for name, record in expected.items():
+        entry = recorded[name]
+        if entry["config"] != record["config"]:
+            raise GoldenError(
+                f"reference/judge.json configuration {name!r} is {display(entry['config'])}, "
+                f"the selectors replay {display(record['config'])}"
+            )
+        if entry["qids"] != list(record["qids"]):
+            raise GoldenError(
+                f"reference/judge.json configuration {name!r} replays "
+                f"{display(entry['qids'])}, the selectors replay {list(record['qids'])}"
+            )
+        if entry.get("explicit_flags") is not record["explicit_flags"]:
+            raise GoldenError(
+                f"reference/judge.json configuration {name!r} explicit_flags is "
+                f"{display(entry.get('explicit_flags'))}, expected {record['explicit_flags']}"
+            )
+        recorded_hops = entry["hops"]
+        if not isinstance(recorded_hops, dict) or set(recorded_hops) != set(hops):
+            raise GoldenError(
+                f"reference/judge.json configuration {name!r} records hops "
+                f"{sorted(recorded_hops) if isinstance(recorded_hops, dict) else recorded_hops}, "
+                f"the selectors replay {hops}"
+            )
+        for hop in hops:
+            hop_entry = recorded_hops[hop]
+            if not isinstance(hop_entry, dict) or not {"queries", "environment"} <= set(hop_entry):
+                raise GoldenError(
+                    f"reference/judge.json configuration {name!r} hop {hop} is malformed"
+                )
+            if set(hop_entry["queries"]) != set(record["qids"]):
+                raise GoldenError(
+                    f"reference/judge.json configuration {name!r} hop {hop} records qids "
+                    f"{sorted(hop_entry['queries'])}, the selectors replay {list(record['qids'])}"
+                )
+            environment = hop_entry["environment"]
+            if not isinstance(environment, dict) or set(environment) != set(JUDGE_ENVIRONMENT_KEYS):
+                raise GoldenError(
+                    f"reference/judge.json configuration {name!r} hop {hop}'s environment "
+                    f"is {display(environment)}"
+                )
+            for key in ("candidate_k", "seed_k", "expansion_term_limit"):
+                if environment[key] != record["config"][key]:
+                    raise GoldenError(
+                        f"reference/judge.json configuration {name!r} hop {hop}'s "
+                        f"environment.{key} is {environment[key]!r}, the configuration "
+                        f"says {record['config'][key]!r}"
+                    )
+            if environment["max_hops"] != int(hop):
+                raise GoldenError(
+                    f"reference/judge.json configuration {name!r} hop {hop}'s "
+                    f"environment.max_hops is {environment['max_hops']!r}"
+                )
+        ordered.append(entry)
+    return ordered
+
+
 def load_golden(root: Path) -> dict:
     manifest = load_manifest(root)
     payloads = validate_files(root, manifest)
+    selectors = manifest["selectors"]
+
     corpus = payloads["corpus.jsonl"]
     fingerprint = sha256(corpus)
     if manifest["corpus_fingerprint"] != fingerprint:
@@ -178,50 +606,71 @@ def load_golden(root: Path) -> dict:
             "the golden's corpus_fingerprint does not match its corpus.jsonl: "
             f"{manifest['corpus_fingerprint']} != {fingerprint}"
         )
+    rows = parse_corpus(corpus)
+    if manifest["corpus_documents"] != len(rows):
+        raise GoldenError(
+            f"the golden's corpus_documents is {manifest['corpus_documents']!r}, "
+            f"corpus.jsonl holds {len(rows)}"
+        )
+    if manifest["corpus_bytes"] != len(corpus):
+        raise GoldenError(
+            f"the golden's corpus_bytes is {manifest['corpus_bytes']!r}, "
+            f"corpus.jsonl is {len(corpus)}"
+        )
+    check_coverage(rows, selectors["coverage"])
+    check_environment(manifest)
+    check_classes(manifest)
 
     queries = parse_queries(payloads["queries.tsv"])
-    build = json.loads(payloads["reference/build.json"])
-    query = json.loads(payloads["reference/query.json"])
-    judge = json.loads(payloads["reference/judge.json"])
-
-    parameters = manifest["parameters"]
-    if parameters.get("index_workers") != 4:
-        raise GoldenError(
-            "the golden's pinned --index-workers is "
-            f"{parameters.get('index_workers')!r}; this checker runs 4"
-        )
     by_qid = dict(queries)
-    result_qids = parameters.get("result_qids")
-    if not isinstance(result_qids, list) or not result_qids:
-        raise GoldenError("the manifest records no result-stage qids")
-    unknown = [qid for qid in result_qids if qid not in by_qid]
-    if unknown:
-        raise GoldenError(f"the manifest's result qids are not in queries.tsv: {unknown}")
-    limits = parameters.get("query_limits")
-    if not isinstance(limits, list) or not limits:
-        raise GoldenError("the manifest records no query limits")
-    for limit in limits:
-        if str(limit) not in query:
-            raise GoldenError(f"reference/query.json is missing limit {limit}")
-    hops = parameters.get("judge_max_hops")
-    if not isinstance(hops, list) or not hops:
-        raise GoldenError("the manifest records no judge hops")
-    for hop in hops:
-        if str(hop) not in judge.get("hops", {}):
-            raise GoldenError(f"reference/judge.json is missing max_hops {hop}")
-    if judge.get("corpus_fingerprint") != fingerprint:
+    for qid in selectors["result_qids"] + list(
+        qid for record in selectors["judge_configs"] for qid in record["qids"]
+    ):
+        if qid not in by_qid:
+            raise GoldenError(f"the selectors replay {qid}, which is not in queries.tsv")
+
+    build = parse_payload("reference/build.json", payloads["reference/build.json"])
+    if not isinstance(build, dict):
+        raise GoldenError("reference/build.json is not a JSON object")
+    for key in ("signature", "chunks", "documents", "freq_keys", "statistics", "match_query"):
+        if key not in build:
+            raise GoldenError(f"reference/build.json is missing {key!r}")
+    if set(build["match_query"]) != {query for _, query in queries}:
+        recorded = sorted(set(build["match_query"]) - {query for _, query in queries})
+        expected = sorted({query for _, query in queries} - set(build["match_query"]))
         raise GoldenError(
-            "reference/judge.json certifies another corpus: "
-            f"{judge.get('corpus_fingerprint')} != {fingerprint}"
+            "reference/build.json expressions disagree with queries.tsv: "
+            f"{len(recorded)} not in queries.tsv, {len(expected)} missing"
         )
-    if not isinstance(judge.get("config"), dict):
-        raise GoldenError("reference/judge.json has no pinned judge configuration")
+    if not isinstance(build["documents"], int):
+        raise GoldenError(f"reference/build.json's documents is {display(build['documents'])}")
+
+    query = parse_payload("reference/query.json", payloads["reference/query.json"])
+    load_query_stage(query, selectors)
+
+    judge = parse_payload("reference/judge.json", payloads["reference/judge.json"])
+    judge_configs = load_judge_stage(judge, selectors, fingerprint)
 
     rejections = manifest["rejections"]
     if not isinstance(rejections, dict) or not isinstance(rejections.get("rows"), list):
         raise GoldenError("the manifest's rejection probes are malformed")
-    if not rejections.get("message"):
-        raise GoldenError("the manifest's rejection probes have no message")
+    if rejections.get("message") != EXPECTED_REJECTION_MESSAGE:
+        raise GoldenError(
+            f"the manifest's rejection message is {rejections.get('message')!r}, "
+            f"expected {EXPECTED_REJECTION_MESSAGE!r}"
+        )
+    names = []
+    for probe in rejections["rows"]:
+        if not isinstance(probe, dict) or not {"name", "row"} <= set(probe):
+            raise GoldenError(f"a rejection probe is malformed: {display(probe)}")
+        if not isinstance(probe["row"], dict):
+            raise GoldenError(f"rejection probe {display(probe.get('name'))} has no row object")
+        names.append(probe["name"])
+    if names != list(EXPECTED_REJECTION_NAMES):
+        raise GoldenError(
+            f"the manifest's rejection probes are {names}, expected "
+            f"{list(EXPECTED_REJECTION_NAMES)}"
+        )
 
     return {
         "root": root,
@@ -229,12 +678,12 @@ def load_golden(root: Path) -> dict:
         "corpus": corpus,
         "fingerprint": fingerprint,
         "queries": queries,
-        "result_queries": [(qid, by_qid[qid]) for qid in result_qids],
-        "query_path": root / "queries.tsv",
+        "result_queries": [(qid, by_qid[qid]) for qid in selectors["result_qids"]],
+        "selectors": selectors,
         "build": build,
         "query": query,
         "judge": judge,
-        "parameters": parameters,
+        "judge_configs": judge_configs,
         "rejections": rejections,
     }
 
@@ -258,72 +707,99 @@ def query_surface(
 
 
 def judge_surface(
-    bench: Path, index: Path, queries: Path, max_hops: int, config: dict, texts: dict
+    bench: Path,
+    index: Path,
+    queries: Path,
+    max_hops: int,
+    config: dict,
+    texts: dict,
+    explicit_flags: bool,
 ) -> dict:
-    return judge_port.dump(bench, index, queries, max_hops, config, texts)
+    return judge_port.dump(
+        bench, index, queries, max_hops, config, texts, explicit_flags=explicit_flags
+    )
 
 
 # --------------------------------------------------------------------------
 # Comparison
 
 
-def _display(value) -> str:
-    text = repr(value)
-    return text if len(text) <= 200 else f"{text[:200]}... ({len(text)} chars)"
-
-
-def report(divergence: dict, side: str = "DIVERGENCE") -> None:
+def divergence_line(divergence: dict, side: str = "DIVERGENCE") -> str:
+    """One divergence, formatted once: the comparators already store displays."""
     location = divergence.get("context", "")
     query = divergence.get("query", "")
     suffix = f" [{query}]" if query else ""
     if location:
         suffix += f" ({location})"
-    print(
-        f"{side} {divergence['item']}{suffix}: golden={_display(divergence.get('expected'))} "
-        f"port={_display(divergence.get('actual'))}"
+    golden_label = "golden" if side == "DIVERGENCE" else "reference"
+    return (
+        f"{side} {divergence['item']}{suffix}: {golden_label}={divergence.get('expected', '')} "
+        f"port={divergence.get('actual', '')}"
     )
 
 
-def sqlite_tables(path: Path) -> list[str]:
+def index_content(path: Path) -> dict:
+    """The tables and `metadata` row count of the index the build left behind."""
     if not path.exists():
-        return []
+        return {"tables": [], "metadata_rows": 0}
     try:
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     except sqlite3.Error:
-        return []
+        return {"tables": None, "metadata_rows": None}
     try:
-        return [
-            row[0]
-            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        tables = [
+            row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         ]
+        rows = (
+            db.execute("SELECT COUNT(*) FROM metadata").fetchone()[0]
+            if "metadata" in tables
+            else 0
+        )
+    except sqlite3.Error:
+        return {"tables": None, "metadata_rows": None}
     finally:
         db.close()
+    return {"tables": tables, "metadata_rows": rows}
 
 
 def check_rejections(golden: dict, cli: Path, work: Path) -> list[dict]:
     """The documented rejection of empty/whitespace title and text.
 
     These rows cannot sit in `corpus.jsonl` (a corpus that must build), so the
-    shape is carried here: exit 3, the `BuildError::EmptyDocument` message, and
-    no `chunks` table.  A panic (101) or a usage error (2) is not a rejection.
+    shape is carried here: exactly exit `3`, the `BuildError::EmptyDocument`
+    message, and no index content written (no `chunks` table, no `metadata`
+    row).  A panic (101), a usage error (2) and a clean exit are all
+    divergences.  The expected probe set is pinned in code; a probe that does
+    not run is a golden error, not a silent skip.
     """
-    workers = golden["parameters"]["index_workers"]
+    workers = golden["selectors"]["index_workers"]
     message = golden["rejections"]["message"]
+    probes = golden["rejections"]["rows"]
+    if not probes:
+        raise GoldenError("the manifest's rejection probe set is empty")
     divergences = []
-    for position, probe in enumerate(golden["rejections"]["rows"]):
+    ran: list[str] = []
+    for position, probe in enumerate(probes):
         name = probe["name"]
+        ran.append(name)
         corpus = work / f"reject-{position}.jsonl"
         corpus.write_text(
             json.dumps(probe["row"], ensure_ascii=False, separators=(",", ":")) + "\n",
             encoding="utf-8",
         )
         index = work / f"reject-{position}.sqlite"
+        for stale in (index, Path(f"{index}-journal")):
+            if stale.exists():
+                stale.unlink()
         completed = build_index(cli, corpus, index, workers)
-        tables = sqlite_tables(index)
+        output = completed.stderr or completed.stdout
+        state = index_content(index)
         accepted = (
-            completed.returncode == 0
-            or message not in (completed.stderr or completed.stdout)
-            or "chunks" in tables
+            completed.returncode != port.REJECTION_EXIT
+            or message not in output
+            or state["tables"] is None
+            or "chunks" in state["tables"]
+            or state["metadata_rows"] != 0
         )
         if accepted:
             divergences.append(
@@ -331,113 +807,36 @@ def check_rejections(golden: dict, cli: Path, work: Path) -> list[dict]:
                     "item": f"build.rejection.{name}",
                     "query": "",
                     "context": "",
-                    "expected": f"exit 3 with {message!r}, no chunks table",
-                    "actual": (
-                        f"exit {completed.returncode}: "
-                        f"{(completed.stderr or completed.stdout).strip()!r} "
-                        f"(tables: {tables or 'none'})"
+                    "expected": display(
+                        f"exit {port.REJECTION_EXIT} with {message!r}, no chunks table, "
+                        "no metadata row"
+                    ),
+                    "actual": display(
+                        f"exit {completed.returncode}: {output.strip()!r} "
+                        f"(tables: {state['tables'] or 'none'}, "
+                        f"metadata rows: {state['metadata_rows']})"
                     ),
                 }
             )
+    if ran != list(EXPECTED_REJECTION_NAMES):
+        raise GoldenError(
+            f"the rejection probes that ran are {ran}, expected "
+            f"{list(EXPECTED_REJECTION_NAMES)}"
+        )
     return divergences
 
 
-def check(golden: dict, cli: Path, bench: Path, work: Path) -> int:
-    divergences: list[dict] = []
-    recorded: list[dict] = []
-
-    corpus = work / "corpus.jsonl"
-    corpus.write_bytes(golden["corpus"])
-    index = work / "index.sqlite"
-    completed = build_index(cli, corpus, index, golden["parameters"]["index_workers"])
-    if completed.returncode != 0:
-        print(
-            "DIVERGENCE build.exit: golden=exit 0 "
-            f"port=exit {completed.returncode}: "
-            f"{(completed.stderr or completed.stdout).strip()!r}"
-        )
-        print("differential-golden: FAIL - the port could not build the golden corpus")
-        return EXIT_DIVERGENCE
-
-    # Stage 1: build surface (chunks, statistics, signature, expressions).
-    build_queries = list(golden["build"].get("match_query", {}))
-    surface = build_surface(cli, index, build_queries)
-    divergences.extend(compare.compare(golden["build"], surface))
-
-    # Stage 2: query results at every recorded limit.  The result stages replay
-    # the manifest's subset: the quote/`NEAR`/`*` shapes are expression checks
-    # (the reference's expansion retrieval rejects them), and the combining and
-    # alias shapes tie on expansion score, where the reference's absent `pyuca`
-    # orders by code point.  Both remain in `queries.tsv` and the build stage.
-    texts = dict(golden["queries"])
-    result_path = work / "queries.tsv"
-    result_path.write_text(
-        "".join(f"{qid}\t{query}\n" for qid, query in golden["result_queries"]),
-        encoding="utf-8",
-    )
-    query_coverage = compare_query.Coverage()
-    for limit in golden["parameters"]["query_limits"]:
-        entry = golden["query"][str(limit)]
-        environment = entry["environment"]
-        port_surface = query_surface(
-            bench,
-            index,
-            result_path,
-            limit,
-            golden["parameters"]["query_max_hops"],
-            texts,
-        )
-        compared, coverage = compare_query.compare(
-            entry["queries"], port_surface["queries"], environment.get("collator")
-        )
-        parameters = compare_query.compare_parameters(
-            port_surface["meta"],
-            environment,
-            limit,
-            golden["parameters"]["query_max_hops"],
-        )
-        port_side, reference_side = compare_query.split_reference_side(
-            compared + parameters
-        )
-        divergences.extend(port_side)
-        recorded.extend(reference_side)
-        query_coverage.merge(coverage)
-    missing = query_coverage.missing()
+def refuse_vacuous(stage: str, missing: dict) -> None:
+    """A stage that compared nothing is a golden defect, not agreement."""
     if missing:
         raise GoldenError(
-            "the query comparison is vacuous; these items never saw content: "
+            f"the {stage} comparison is vacuous; these items never saw content: "
             + ", ".join(f"{item} ({count} empty)" for item, count in sorted(missing.items()))
         )
 
-    # Stage 3: judge loop at every recorded max_hops.
-    judge_config = golden["judge"]["config"]
-    judge_coverage = compare_judge.Coverage()
-    for hop in golden["parameters"]["judge_max_hops"]:
-        entry = golden["judge"]["hops"][str(hop)]
-        port_surface = judge_surface(
-            bench,
-            index,
-            result_path,
-            hop,
-            judge_config,
-            texts,
-        )
-        header = {"judge": "parity", "max_hops": hop, **judge_config}
-        premises = compare_judge.compare_parameters(port_surface["meta"], header)
-        premises += compare_judge.fingerprint_divergences(
-            golden["fingerprint"], port_surface["meta"].get("corpus_fingerprint"), "port"
-        )
-        if premises:
-            divergences.extend(premises)
-            continue
-        compared, coverage = compare_judge.compare(
-            entry["queries"], port_surface["queries"], entry["environment"].get("collator")
-        )
-        port_side, reference_side = compare_query.split_reference_side(compared)
-        divergences.extend(port_side)
-        recorded.extend(reference_side)
-        judge_coverage.merge(coverage)
-    hops = golden["parameters"]["judge_max_hops"]
+
+def exemption_set(hops) -> set[str]:
+    """The judge items that legitimately stay empty at these recorded hops."""
     exempt = set()
     if not any(hop > 0 for hop in hops):
         exempt = {
@@ -448,33 +847,200 @@ def check(golden: dict, cli: Path, bench: Path, work: Path) -> int:
         }
     if not any(hop >= 2 for hop in hops):
         exempt.add(compare_judge.EVIDENCE_RECORDS)
-    missing = judge_coverage.missing(exempt)
-    if missing:
+    return exempt
+
+
+def binding_counts(record: dict) -> dict:
+    """The caps the wide judge record has to keep binding (see export_golden)."""
+    retrievals = {
+        entry["record"]["hop"]: entry["record"]
+        for entry in record.get("trace") or []
+        if entry.get("kind") == "retrieval"
+    }
+    pools = record.get("pool_ids") or []
+    scored_before: set = set()
+    for pool in pools[:2]:
+        scored_before.update(pool)
+    kept = sum(1 for chunk in pools[2] if chunk not in scored_before) if len(pools) > 2 else 0
+    return {
+        "hop0": len(record.get("baseline") or []),
+        "hop2": (retrievals.get(2) or {}).get("count", 0),
+        "kept": kept,
+        "final": len(record.get("candidates") or []),
+    }
+
+
+def check_bindings(golden: dict) -> dict:
+    """Refuse a golden whose wide record no longer exercises the loop's caps."""
+    record = None
+    for entry in golden["judge_configs"]:
+        if entry["name"] == BINDING_CONFIG:
+            hop = str(max(int(key) for key in entry["hops"]))
+            record = entry["hops"][hop]["queries"][BINDING_QID]
+            break
+    if record is None:  # pragma: no cover - the selectors pin the config
+        raise GoldenError(f"the golden has no {BINDING_CONFIG!r} judge record")
+    counts = binding_counts(record)
+    problems = []
+    if counts["hop0"] < MIN_HOP0_HITS:
+        problems.append(f"hop0 {counts['hop0']} < {MIN_HOP0_HITS}")
+    if counts["hop2"] <= HOP2_INCOMING_CAP:
+        problems.append(f"hop2 {counts['hop2']} <= {HOP2_INCOMING_CAP}")
+    if counts["kept"] != HOP2_INCOMING_CAP:
+        problems.append(f"kept {counts['kept']} != {HOP2_INCOMING_CAP}")
+    if counts["final"] <= 10:
+        problems.append(f"final {counts['final']} <= 10")
+    if problems:
         raise GoldenError(
-            "the judge comparison is vacuous; these items never saw content: "
-            + ", ".join(f"{item} ({count} empty)" for item, count in sorted(missing.items()))
+            f"the golden's {BINDING_CONFIG} judge record for {BINDING_QID} no longer binds "
+            "the search caps: " + "; ".join(problems)
         )
+    return counts
+
+
+def write_surface(work: Path, name: str, surface) -> None:
+    path = work / "port" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(surface, ensure_ascii=False, sort_keys=True, indent=1) + "\n",
+        encoding="utf-8",
+    )
+
+
+def write_queries(path: Path, queries: list[tuple[str, str]]) -> None:
+    path.write_text("".join(f"{qid}\t{query}\n" for qid, query in queries), encoding="utf-8")
+
+
+def check(golden: dict, cli: Path, bench: Path, work: Path) -> int:
+    selectors = golden["selectors"]
+    divergences: list[dict] = []
+    recorded: list[dict] = []
+    lines: list[str] = []
+
+    def emit(line: str) -> None:
+        print(line)
+        lines.append(line)
+
+    corpus = work / "corpus.jsonl"
+    corpus.write_bytes(golden["corpus"])
+    index = work / "index.sqlite"
+    completed = build_index(cli, corpus, index, selectors["index_workers"])
+    if completed.returncode != 0:
+        emit(
+            "DIVERGENCE build.exit: golden=exit 0 "
+            f"port=exit {completed.returncode}: "
+            f"{(completed.stderr or completed.stdout).strip()!r}"
+        )
+        emit("differential-golden: FAIL - the port could not build the golden corpus")
+        (work / REPORT).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return EXIT_DIVERGENCE
+
+    # Stage 1: build surface (chunks, statistics, signature, expressions).
+    build_queries = list(golden["build"].get("match_query", {}))
+    surface = build_surface(cli, index, build_queries)
+    write_surface(work, "build.json", surface)
+    divergences.extend(compare.compare(golden["build"], surface))
+
+    # Stage 2: query results at every recorded limit.
+    texts = dict(golden["queries"])
+    result_path = work / "queries.tsv"
+    write_queries(result_path, golden["result_queries"])
+    query_coverage = compare_query.Coverage()
+    for limit in selectors["query_limits"]:
+        entry = golden["query"][str(limit)]
+        environment = entry["environment"]
+        port_surface = query_surface(
+            bench,
+            index,
+            result_path,
+            limit,
+            selectors["query_max_hops"],
+            texts,
+        )
+        write_surface(work, f"query-{limit}.json", port_surface)
+        compared, coverage = compare_query.compare(
+            entry["queries"], port_surface["queries"], environment.get("collator")
+        )
+        parameters = compare_query.compare_parameters(
+            port_surface["meta"],
+            environment,
+            limit,
+            selectors["query_max_hops"],
+        )
+        port_side, reference_side = compare_query.split_reference_side(
+            compared + parameters
+        )
+        divergences.extend(port_side)
+        recorded.extend(reference_side)
+        query_coverage.merge(coverage)
+    refuse_vacuous("query", query_coverage.missing())
+
+    # Stage 3: judge loop for every recorded configuration and hop.  The
+    # `defaults` configuration is run without the parameter flags, so the port's
+    # own default constants are what the header has to report.
+    judge_coverage = compare_judge.Coverage()
+    for record in golden["judge_configs"]:
+        judge_path = work / f"queries-{record['name']}.tsv"
+        write_queries(judge_path, [(qid, texts[qid]) for qid in record["qids"]])
+        for hop in selectors["judge_max_hops"]:
+            entry = record["hops"][str(hop)]
+            port_surface = judge_surface(
+                bench,
+                index,
+                judge_path,
+                hop,
+                record["config"],
+                texts,
+                record["explicit_flags"],
+            )
+            write_surface(work, f"judge-{record['name']}-{hop}.json", port_surface)
+            header = {"judge": "parity", "max_hops": hop, **record["config"]}
+            premises = compare_judge.compare_parameters(port_surface["meta"], header)
+            premises += compare_judge.fingerprint_divergences(
+                golden["fingerprint"], port_surface["meta"].get("corpus_fingerprint"), "port"
+            )
+            if premises:
+                divergences.extend(premises)
+                continue
+            compared, coverage = compare_judge.compare(
+                entry["queries"], port_surface["queries"], entry["environment"].get("collator")
+            )
+            port_side, reference_side = compare_query.split_reference_side(compared)
+            divergences.extend(port_side)
+            recorded.extend(reference_side)
+            judge_coverage.merge(coverage)
+    hops = [int(key) for record in golden["judge_configs"] for key in record["hops"]]
+    refuse_vacuous("judge", judge_coverage.missing(exemption_set(set(hops))))
 
     # Stage 4: the rejection shapes that cannot be part of a buildable corpus.
     divergences.extend(check_rejections(golden, cli, work))
 
+    # Stage 5: the wide record must still exercise the loop's cap boundaries.
+    bindings = check_bindings(golden)
+
     for divergence in recorded:
-        report(divergence, side="REFERENCE-SIDE")
+        emit(divergence_line(divergence, side="REFERENCE-SIDE"))
     for divergence in divergences:
-        report(divergence)
+        emit(divergence_line(divergence))
 
     if divergences:
-        print(
+        verdict = (
             f"differential-golden: FAIL - {len(divergences)} port-side "
             f"divergence(s); {len(recorded)} reference-side record(s)"
         )
+        emit(verdict)
+        (work / REPORT).write_text("\n".join(lines) + "\n", encoding="utf-8")
         return EXIT_DIVERGENCE
-    print(
-        f"differential-golden: OK - build, {len(golden['parameters']['query_limits'])} "
-        f"query limit(s), {len(hops)} judge hop(s), "
-        f"{len(golden['rejections']['rows'])} rejection probe(s); "
+    emit(
+        f"differential-golden: OK - build, {len(selectors['query_limits'])} "
+        f"query limit(s), {len(golden['judge_configs'])} judge configuration(s) x "
+        f"{len(selectors['judge_max_hops'])} hop(s), "
+        f"{len(golden['rejections']['rows'])} rejection probe(s), "
+        f"{BINDING_QID} bindings hop0={bindings['hop0']} "
+        f"hop2={bindings['hop2']}->kept {bindings['kept']} final={bindings['final']}; "
         f"{len(recorded)} recorded reference-side item(s)"
     )
+    (work / REPORT).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return EXIT_OK
 
 
@@ -483,26 +1049,35 @@ def main(argv=None) -> int:
     parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN)
     parser.add_argument("--cli", type=Path, default=DEFAULT_CLI)
     parser.add_argument("--bench", type=Path, default=DEFAULT_BENCH)
-    parser.add_argument("--keep", action="store_true", help="keep the temporary index")
+    parser.add_argument(
+        "--work",
+        type=Path,
+        default=None,
+        help="keep the index, the port dumps and report.txt in this directory",
+    )
     args = parser.parse_args(argv)
+
+    keep = args.work is not None
+    if args.work is None:
+        work = Path(tempfile.mkdtemp(prefix="sag2-differential-golden-"))
+    else:
+        work = args.work
+        try:
+            work.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            print(f"differential-golden: HARNESS: cannot create {work}: {error}", file=sys.stderr)
+            return EXIT_GOLDEN
 
     try:
         golden = load_golden(args.golden)
-    except GoldenError as error:
-        print(f"differential-golden: GOLDEN: {error}", file=sys.stderr)
-        return EXIT_GOLDEN
-
-    for path, label in ((args.cli, "sag2-cli"), (args.bench, "sag2-bench")):
-        if not path.is_file():
-            print(
-                f"differential-golden: {label} is missing at {path}; build it "
-                f"with `cargo build --release -p {label}`",
-                file=sys.stderr,
-            )
-            return EXIT_GOLDEN
-
-    work = Path(tempfile.mkdtemp(prefix="sag2-differential-golden-"))
-    try:
+        for path, label in ((args.cli, "sag2-cli"), (args.bench, "sag2-bench")):
+            if not path.is_file():
+                print(
+                    f"differential-golden: {label} is missing at {path}; build it "
+                    f"with `cargo build --release -p {label}`",
+                    file=sys.stderr,
+                )
+                return EXIT_GOLDEN
         return check(golden, args.cli, args.bench, work)
     except GoldenError as error:
         print(f"differential-golden: GOLDEN: {error}", file=sys.stderr)
@@ -510,14 +1085,23 @@ def main(argv=None) -> int:
     except (judge_port.PortError, query_port.PortError) as error:
         print(f"differential-golden: DUMP: {error}", file=sys.stderr)
         return EXIT_GOLDEN
-    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
+    except (
+        AttributeError,
+        KeyError,
+        OSError,
+        sqlite3.Error,
+        TypeError,
+        ValueError,
+    ) as error:
         print(
             f"differential-golden: HARNESS: {type(error).__name__}: {error}",
             file=sys.stderr,
         )
         return EXIT_GOLDEN
     finally:
-        if not args.keep:
+        if keep:
+            print(f"differential-golden: diagnostics in {work}")
+        else:
             import shutil
 
             shutil.rmtree(work, ignore_errors=True)

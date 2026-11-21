@@ -13,6 +13,19 @@ corpus, the query set and every serialisation are deterministic, and
 checkout therefore writes byte-identical files, and `ci_check.py` refuses a
 golden whose sha256 no longer matches its manifest.
 
+The manifest's `selectors` block is the run set CI executes (limits, hops, the
+per-configuration result qids, the judge configurations, the rejection probes
+and the coverage selectors).  `ci_check.py` pins the same set in code and
+refuses a manifest that differs in either direction, so a corrupted manifest
+cannot silently drop a committed stage; `selectors_sha256` makes an edited
+selector block visibly inconsistent with the digest even before that check.
+
+Required environment: the reference's own interpreter, on this host CPython
+3.10.18 with Unicode 13.0.0 (the `str.isalnum()` tables `diversity_tokens`
+follows), plus `regex` (2026.9.3 here), `jieba` (0.42.1), SQLite and the
+compiled `sag_rank` extension.  All of them are recorded in the manifest's
+`environment`; `ci_check.py` pins the interpreter and Unicode versions.
+
 Usage:
 
     python3 tools/differential/export_golden.py
@@ -26,7 +39,6 @@ import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import sys
 import tempfile
 import unicodedata
@@ -55,14 +67,37 @@ QUERY_MAX_HOPS = 1
 QUERY_LIMITS = (100, 1)
 JUDGE_MAX_HOPS = (0, 1, 2)
 
-# The judge stage's pinned configuration: the existing harness's non-default
-# set (`run.py` `JUDGE_CONFIGS`).  `candidate_k 7` keeps the final head below
-# the ten-candidate DPP cap so the head slice is the whole result, `seed_k 3`
-# narrows the carried frontier and `expansion_term_limit 5` the expansion list.
-# It exercises pool carry, the hop-2 evidence attach and the head slice while
-# keeping the committed artifact small; `ci_check.py` passes these values to
-# `search-dump` explicitly, so the port's own defaults are never assumed.
-JUDGE_CONFIG = {"candidate_k": 7, "seed_k": 3, "expansion_term_limit": 5}
+# The judge stage's pinned narrow configuration: the existing harness's
+# non-default set (`run.py` `JUDGE_CONFIGS`).  `candidate_k 7` keeps the final
+# head below the ten-candidate DPP cap, `seed_k 3` narrows the carried frontier
+# and `expansion_term_limit 5` the expansion list.  It exercises pool carry,
+# the hop-2 evidence attach and the head slice on every replayed query while
+# keeping the committed artifact small.
+PINNED_JUDGE_CONFIG = {"candidate_k": 7, "seed_k": 3, "expansion_term_limit": 5}
+
+# The port's documented defaults (`crates/sag2/src/lib.rs`).  The `defaults`
+# record below is run by `ci_check.py` *without* the three CLI flags, so the
+# port's own default constants are what the dump header has to report; a
+# default-parameter drift is then a named `judge.parameters` divergence.
+PORT_DEFAULTS = {"candidate_k": 100, "seed_k": 10, "expansion_term_limit": 20}
+
+# The judge records the golden carries: a name, the configuration, the queries
+# replayed under it, and whether `ci_check.py` passes the parameters explicitly
+# (`pinned`) or lets the port's defaults bind (`defaults`).
+JUDGE_RECORDS = (
+    {
+        "name": "pinned",
+        "config": PINNED_JUDGE_CONFIG,
+        "qids": ("q0", "q1", "q2", "q6", "q8", "q9", "q10"),
+        "explicit_flags": True,
+    },
+    {
+        "name": "defaults",
+        "config": PORT_DEFAULTS,
+        "qids": ("q0", "q12"),
+        "explicit_flags": False,
+    },
+)
 
 # Every shape B2-n / Q-1 / Q-2 caught a real bug with, except empty title/text:
 # both builds reject those rows (`sag2.py:286-290`, `BuildError::EmptyDocument`),
@@ -144,11 +179,48 @@ CORPUS_ROWS = [
         "text": "# Overlap heading\n\n" + ("句子 overlap. " * 120),
         "path": "overlap.md",
     },
+    # A present `path: null`: falsy for the reference (`chunking.py:67`), so the
+    # Markdown branch is taken exactly like `""` and the absent key.  A
+    # regression that reads null as an absent *and* non-Markdown path would
+    # change this row's chunks and headings.
+    {
+        "title": "Null path markdown",
+        "text": "# Null heading\n\nnull path body.",
+        "path": None,
+    },
+    # `diversity_tokens` is CPython's `str.isalnum()` (via `[^\W_]`), not the
+    # `regex` module's `\p{L}` class.  U+A7DC and U+105C0 were assigned after
+    # Unicode 13: CPython 3.10's `isalnum()` says no, `regex` 2026.9.3's `\p{L}`
+    # says yes.  They must not become terms, so a regression to the regex class
+    # adds terms to `statistics.frequencies` and `diversity_idf`.
+    {"title": "Alnum class \ua7dc \U000105c0", "text": "\ua7dc x \U000105c0 y"},
 ]
+
+# The default-parameter judge record needs a query whose hop-0 retrieval exceeds
+# the ten-candidate head slice and whose hop 2 has more incoming candidates than
+# `take(20)` keeps, so `protected` (hop 0's first five), `rank_dpp(final[:10])`
+# and the hop-2 cap actually bind.  Three groups keep each hop's retrieval
+# disjoint from the previous hop's: "anchor" retrieves group A, A's seed
+# sentences expand to "alpha" (group B), and B's seed sentences expand to
+# "delta" (group C).
+BROAD_ANCHOR_DOCUMENTS = [
+    {"title": f"Anchor document {index:02d}", "text": "anchor alpha"} for index in range(12)
+]
+BROAD_ALPHA_DOCUMENTS = [
+    {"title": f"Alpha document {index:02d}", "text": "alpha delta"} for index in range(12)
+]
+BROAD_DELTA_DOCUMENTS = [
+    {"title": f"Delta document {index:02d}", "text": "delta"} for index in range(21)
+]
+CORPUS_ROWS.extend(BROAD_ANCHOR_DOCUMENTS)
+CORPUS_ROWS.extend(BROAD_ALPHA_DOCUMENTS)
+CORPUS_ROWS.extend(BROAD_DELTA_DOCUMENTS)
 
 # The query shapes B2-n / Q-1 / Q-2 named: quote, NEAR, `*`, CJK, combining
 # marks, mixed case, the 80-term cap and the empty expression.  The whole set
-# feeds the build stage's `match_query` comparison.
+# feeds the build stage's `match_query` comparison.  `q12` is the wide query
+# whose hop-0 retrieval binds the search loop's candidate caps (see
+# `BROAD_*_DOCUMENTS`); it is replayed only by the `defaults` judge record.
 QUERIES = [
     "内存 安全 所有权 借用",
     "Rust ownership borrow checker",
@@ -162,23 +234,25 @@ QUERIES = [
     "",
     "İstanbul",
     "Café Ångström Straße",
+    "anchor",
 ]
 
-# The result stages (`dump` / `search-dump`) replay only the queries both sides
+# The query stage (`sag2-bench dump`) replays only the queries both sides
 # evaluate cleanly.  The quote, `NEAR` and `*` shapes are expression-level
 # checks: the reference's `retrieve_expansion` builds a malformed FTS5 `OR`
 # expression for them and raises (the build-stage `match_query` comparison
 # still covers their expressions).  The combining/alias queries are excluded
-# from the *query* stage because their expansion terms tie on score, and the
-# reference's absent `pyuca` orders ties by code point; the judge stage accepts
-# that tie as `judge.reference_collation` by comparing term records per term,
-# but `query.term.meta` is an ordered list and would report the substitution as
-# a port divergence.  Both shapes remain in `queries.tsv` and the build stage.
+# from the *query* stage because `query.term.meta` is an ordered list and the
+# reference's absent `pyuca` orders score ties by code point; the judge stage
+# does not encode that tie either - this golden records no reference-side
+# collation item - so both shapes remain build-stage-only, in `queries.tsv` and
+# `match_query`.  (`q12` belongs to the `defaults` judge record, not here.)
 RESULT_QIDS = ("q0", "q1", "q2", "q6", "q8", "q9", "q10")
 
 # The rows both implementations must reject on the documented path.  The
 # reference raises `ValueError("Corpus row N needs non-empty title and text")`;
-# the port exits 3 with `BuildError::EmptyDocument` and writes no chunks table.
+# the port exits 3 with `BuildError::EmptyDocument` and writes no index content
+# (the output file, if created, holds no `chunks` table and no `metadata` row).
 REJECTIONS = [
     {"name": "empty-title", "row": {"title": "", "text": "body"}},
     {"name": "whitespace-title", "row": {"title": " \t\u001c\u00a0", "text": "body"}},
@@ -187,8 +261,16 @@ REJECTIONS = [
 ]
 REJECTION_MESSAGE = "needs non-empty title and text"
 
-# The manifest's `format`; `ci_check.py` refuses an unknown one.
-FORMAT = 1
+# The coverage selectors: the corpus must keep the codepoints and the row shape
+# whose classes the build surfaces encode (`ci_check.py` scans for them).
+ISALNUM_CODEPOINTS = ("U+A7DC", "U+105C0")
+REQUIRES_NULL_PATH = True
+
+# The `selectors` block's digest, and the manifest format `ci_check.py` reads.
+FORMAT = 2
+
+# The plan's size budget for the whole committed directory.
+SIZE_LIMIT = 500 * 1024
 
 
 def sha256(data: bytes) -> str:
@@ -205,10 +287,43 @@ def json_compact(value) -> str:
 
     Sorted keys and no insignificant whitespace: the reference surfaces are
     large, and the golden's size budget matters more than literal line diffs.
-    `ci_check.py` names every differing item, and `jq` renders a dump for
-    inspection.
+    `ci_check.py` names every differing item, and the README documents the
+    `jq -S .` recipe for diffing a refresh.
     """
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def selectors() -> dict:
+    """The run set CI executes; `ci_check.py` pins the identical block."""
+    return {
+        "index_workers": INDEX_WORKERS,
+        "query_limits": list(QUERY_LIMITS),
+        "query_max_hops": QUERY_MAX_HOPS,
+        "result_qids": list(RESULT_QIDS),
+        "judge_max_hops": list(JUDGE_MAX_HOPS),
+        "judge_configs": [
+            {
+                "name": record["name"],
+                "config": dict(record["config"]),
+                "qids": list(record["qids"]),
+                "explicit_flags": record["explicit_flags"],
+            }
+            for record in JUDGE_RECORDS
+        ],
+        "rejections": {
+            "message": REJECTION_MESSAGE,
+            "names": [probe["name"] for probe in REJECTIONS],
+        },
+        "coverage": {
+            "isalnum_codepoints": list(ISALNUM_CODEPOINTS),
+            "requires_null_path": REQUIRES_NULL_PATH,
+        },
+    }
+
+
+def selectors_digest(value: dict) -> str:
+    canonical = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("utf-8"))
 
 
 def write(root: Path, path: Path, data: bytes) -> dict:
@@ -221,9 +336,9 @@ def labelled() -> list[tuple[str, str]]:
     return [(f"q{position}", query) for position, query in enumerate(QUERIES)]
 
 
-def result_labelled() -> list[tuple[str, str]]:
+def labelled_subset(qids) -> list[tuple[str, str]]:
     by_qid = dict(labelled())
-    return [(qid, by_qid[qid]) for qid in RESULT_QIDS]
+    return [(qid, by_qid[qid]) for qid in qids]
 
 
 def corpus_bytes() -> bytes:
@@ -253,6 +368,49 @@ def reference_environment(provenance: dict) -> dict:
     }
 
 
+def binding_counts(record: dict) -> dict:
+    """The search-loop caps the wide judge record has to keep binding.
+
+    `hop0` is the hop-0 retrieval count: `protected` takes its first five and
+    `finish` slices `ranked()[:10]` before `rank_dpp`, so both bind once it
+    exceeds ten.  `hop2` is the hop-2 retrieval count: `retrieve_expansion`
+    excludes every already-scored id, so all of them are incoming and
+    `take(20)` truncates above twenty.  `kept` is how many incoming ids the
+    hop-2 pool actually holds after that truncation.
+    """
+    retrievals = {
+        entry["record"]["hop"]: entry["record"]
+        for entry in record.get("trace") or []
+        if entry.get("kind") == "retrieval"
+    }
+    pools = record.get("pool_ids") or []
+    scored_before: set[int] = set()
+    for pool in pools[:2]:
+        scored_before.update(pool)
+    kept = sum(1 for chunk in pools[2] if chunk not in scored_before) if len(pools) > 2 else 0
+    return {
+        "hop0": len(record.get("baseline") or []),
+        "hop2": (retrievals.get(2) or {}).get("count", 0),
+        "kept": kept,
+        "final": len(record.get("candidates") or []),
+    }
+
+
+def prune(root: Path, keep: set[str]) -> int:
+    """Delete files under `root` that the manifest does not list."""
+    removed = 0
+    for path in sorted(root.rglob("*"), reverse=True):
+        if path.is_dir():
+            if not any(path.iterdir()):
+                path.rmdir()
+            continue
+        name = path.relative_to(root).as_posix()
+        if name not in keep:
+            path.unlink()
+            removed += 1
+    return removed
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCE)
@@ -271,11 +429,8 @@ def main(argv=None) -> int:
     sag2 = query_reference.import_query_reference(args.reference)
     rows = [dict(row) for row in CORPUS_ROWS]
     body = corpus_bytes()
-    if len(rows) != 24:
-        print(f"export-golden: the corpus holds {len(rows)} rows, not 24", file=sys.stderr)
-        return 3
-    if len(QUERIES) != 12:
-        print(f"export-golden: the query set holds {len(QUERIES)} rows, not 12", file=sys.stderr)
+    if len(QUERIES) != 13:
+        print(f"export-golden: the query set holds {len(QUERIES)} rows, not 13", file=sys.stderr)
         return 3
 
     work = Path(tempfile.mkdtemp(prefix="sag2-golden-"))
@@ -302,12 +457,19 @@ def main(argv=None) -> int:
             },
             "match_query": build_surface["match_query"],
         }
+        if set(build["match_query"]) != {query for _, query in labelled()}:
+            print(
+                "export-golden: the build surface does not carry an expression for "
+                "every query",
+                file=sys.stderr,
+            )
+            return 3
 
         environment = None
         query = {}
         for limit in QUERY_LIMITS:
             surface = query_reference.dump(
-                sag2, rows, body, db_path, result_labelled(), limit, QUERY_MAX_HOPS
+                sag2, rows, body, db_path, labelled_subset(RESULT_QIDS), limit, QUERY_MAX_HOPS
             )
             environment = surface["environment"]
             query[str(limit)] = {
@@ -319,14 +481,25 @@ def main(argv=None) -> int:
                 },
             }
 
-        # The pinned configuration is checked against the reference's own
+        # The record parametrisation is checked against the reference's own
         # signature: if the reference stops honouring it, export fails instead
         # of committing a judge surface the CI comparison cannot reproduce.
         defaults = judge_reference.defaults(sag2)
+        if defaults != (
+            PORT_DEFAULTS["candidate_k"],
+            PORT_DEFAULTS["seed_k"],
+            PORT_DEFAULTS["expansion_term_limit"],
+        ):
+            print(
+                "export-golden: the reference's default judge parameters "
+                f"{defaults} are not the port defaults {PORT_DEFAULTS}",
+                file=sys.stderr,
+            )
+            return 3
         if not (
-            JUDGE_CONFIG["candidate_k"] >= 1
-            and 1 <= JUDGE_CONFIG["seed_k"] <= defaults[1]
-            and 1 <= JUDGE_CONFIG["expansion_term_limit"] <= defaults[2]
+            PINNED_JUDGE_CONFIG["candidate_k"] >= 1
+            and 1 <= PINNED_JUDGE_CONFIG["seed_k"] <= defaults[1]
+            and 1 <= PINNED_JUDGE_CONFIG["expansion_term_limit"] <= defaults[2]
         ):
             print(
                 "export-golden: the pinned judge configuration is outside the "
@@ -334,29 +507,62 @@ def main(argv=None) -> int:
                 file=sys.stderr,
             )
             return 3
-        config = dict(JUDGE_CONFIG)
-        fingerprint = reference.fingerprint(body)
-        judge = {"config": config, "corpus_fingerprint": fingerprint, "hops": {}}
-        for max_hops in JUDGE_MAX_HOPS:
-            index = sag2.CorpusIndex(db_path, rows, fingerprint)
-            try:
-                surface = judge_reference.dump(sag2, index, result_labelled(), config, max_hops)
-            finally:
-                index.close()
-            if surface["corpus_fingerprint"] != fingerprint:
-                print(
-                    "export-golden: the reference index certifies another corpus "
-                    f"({surface['corpus_fingerprint']} != {fingerprint})",
-                    file=sys.stderr,
-                )
-                return 3
-            judge["hops"][str(max_hops)] = {
-                "queries": surface["queries"],
-                "environment": surface["environment"],
-            }
 
-        assert environment is not None
+        fingerprint = reference.fingerprint(body)
+        judge = {"corpus_fingerprint": fingerprint, "configs": []}
+        bindings = None
+        for record in JUDGE_RECORDS:
+            entry = {
+                "name": record["name"],
+                "config": dict(record["config"]),
+                "qids": list(record["qids"]),
+                "explicit_flags": record["explicit_flags"],
+                "hops": {},
+            }
+            for max_hops in JUDGE_MAX_HOPS:
+                index = sag2.CorpusIndex(db_path, rows, fingerprint)
+                try:
+                    surface = judge_reference.dump(
+                        sag2, index, labelled_subset(record["qids"]), record["config"], max_hops
+                    )
+                finally:
+                    index.close()
+                if surface["corpus_fingerprint"] != fingerprint:
+                    print(
+                        "export-golden: the reference index certifies another corpus "
+                        f"({surface['corpus_fingerprint']} != {fingerprint})",
+                        file=sys.stderr,
+                    )
+                    return 3
+                entry["hops"][str(max_hops)] = {
+                    "queries": surface["queries"],
+                    "environment": surface["environment"],
+                }
+            judge["configs"].append(entry)
+
+            # The widest record must keep the search loop's caps binding; a
+            # corpus edit that narrows it is refused here, not in CI.
+            if record["name"] == "defaults":
+                counts = binding_counts(entry["hops"][str(max(JUDGE_MAX_HOPS))]["queries"]["q12"])
+                bindings = counts
+                if (
+                    counts["hop0"] < 11
+                    or counts["hop2"] <= 20
+                    or counts["kept"] != 20
+                    or counts["final"] <= 10
+                ):
+                    print(
+                        "export-golden: the defaults judge record no longer binds the "
+                        f"search caps (hop0 {counts['hop0']} >= 11, hop2 "
+                        f"{counts['hop2']} > 20, kept {counts['kept']} == 20, final "
+                        f"{counts['final']} > 10)",
+                        file=sys.stderr,
+                    )
+                    return 3
+
+        assert environment is not None and bindings is not None
         provenance = reference_environment(environment)
+        selector_block = selectors()
 
         files = [
             write(args.golden, args.golden / "corpus.jsonl", body),
@@ -383,20 +589,27 @@ def main(argv=None) -> int:
             "corpus_fingerprint": fingerprint,
             "corpus_documents": len(rows),
             "corpus_bytes": len(body),
-            "parameters": {
-                "index_workers": INDEX_WORKERS,
-                "query_limits": list(QUERY_LIMITS),
-                "query_max_hops": QUERY_MAX_HOPS,
-                "result_qids": list(RESULT_QIDS),
-                "judge_max_hops": list(JUDGE_MAX_HOPS),
-                "judge_config": config,
-            },
+            "selectors": selector_block,
+            "selectors_sha256": selectors_digest(selector_block),
             "environment": {
                 **provenance,
                 "reference": {
                     "sag2_py_sha256": sha256((args.reference / "sag2.py").read_bytes()),
                     "sag2_rank_py_sha256": sha256((args.reference / "sag2_rank.py").read_bytes()),
                     "chunking_py_sha256": sha256((args.reference / "chunking.py").read_bytes()),
+                },
+            },
+            "classes": {
+                "isalnum": {
+                    "codepoints": list(ISALNUM_CODEPOINTS),
+                    "decides": (
+                        "CPython 3.10.18 str.isalnum() (Unicode 13.0.0); the regex "
+                        "module's \\p{L} includes both, so a diversity_tokens "
+                        "regression to the regex class adds terms"
+                    ),
+                },
+                "path": {
+                    "null": "a present null path takes the Markdown branch (chunking.py:67)"
                 },
             },
             "rejections": {
@@ -406,13 +619,43 @@ def main(argv=None) -> int:
             "files": files,
         }
         write(args.golden, args.golden / "manifest.json", json_text(manifest).encode("utf-8"))
+
+        keep = {entry["path"] for entry in files} | {"manifest.json"}
+        removed = prune(args.golden, keep)
+        if removed:
+            print(f"export-golden: pruned {removed} stale file(s) from {args.golden}")
+        leftovers = sorted(
+            path.relative_to(args.golden).as_posix()
+            for path in args.golden.rglob("*")
+            if path.is_file() and path.relative_to(args.golden).as_posix() not in keep
+        )
+        if leftovers:
+            print(
+                f"export-golden: {args.golden} still holds files the manifest does not "
+                f"list: {leftovers}",
+                file=sys.stderr,
+            )
+            return 3
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    total = sum(entry["bytes"] for entry in manifest["files"])
+    total = sum(entry["bytes"] for entry in manifest["files"]) + len(
+        (args.golden / "manifest.json").read_bytes()
+    )
     print(f"export-golden: wrote {len(manifest['files'])} files, {total} bytes, to {args.golden}")
     for entry in manifest["files"]:
         print(f"  {entry['path']:<24} {entry['bytes']:>7}  {entry['sha256']}")
+    print(
+        "  bindings: hop0 "
+        f"{bindings['hop0']} hits, hop2 {bindings['hop2']} incoming -> kept "
+        f"{bindings['kept']}, final {bindings['final']} candidates"
+    )
+    if total > SIZE_LIMIT:
+        print(
+            f"export-golden: the golden is {total} bytes, over the {SIZE_LIMIT}-byte budget",
+            file=sys.stderr,
+        )
+        return 3
     return 0
 
 

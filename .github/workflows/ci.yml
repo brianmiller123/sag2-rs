@@ -299,10 +299,11 @@ jobs:
     name: differential golden (compare-only)
     # Ubuntu-only on purpose: the golden's reference surfaces were exported
     # under the Linux reference environment recorded in
-    # tools/differential/golden/manifest.json, and the index bytes compared
-    # here are measured on Linux (crates/sag2-bench/README.md).  The checker
-    # runs no reference implementation: it validates the committed golden and
-    # compares a fresh `sag2-cli build` against it.
+    # tools/differential/golden/manifest.json, and the checker pins the
+    # interpreter and Unicode versions that decided them.  The checker runs no
+    # reference implementation: it validates the committed golden and compares
+    # a fresh `sag2-cli build` against it.  SQLite is bundled and lock-pinned,
+    # so the runner image cannot change the engine.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -310,8 +311,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: build the port entry points (release)
         run: cargo build --release --locked -p sag2-cli -p sag2-bench
+      # The checker's own suite needs no binary and no reference checkout; it
+      # covers every run selector (drop/alter/extra -> exit 3), the provenance,
+      # the malformed-payload exits and the rejection probes.
+      - name: mutation tests for the checker and the golden
+        run: python3 tools/differential/test_ci_check.py
       # `ci_check.py` exit 0 = every recorded item agrees; 1 = a named
-      # divergence; 3 = missing/corrupt golden, missing binary, or a vacuous
-      # comparison.  The command is the same one run locally.
+      # divergence; 3 = missing/corrupt golden, missing binary, a vacuous
+      # comparison, or a golden whose wide record stopped binding the search
+      # caps.  The command is the same one run locally; `--work` keeps the
+      # index, the port dumps and report.txt for the artifact below.
       - name: compare against the committed golden
-        run: python3 tools/differential/ci_check.py --golden tools/differential/golden
+        run: |
+          python3 tools/differential/ci_check.py \
+            --golden tools/differential/golden \
+            --work "$RUNNER_TEMP/differential-golden"
+      - name: keep the index, dumps and report for diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-golden
+          path: ${{ runner.temp }}/differential-golden
+          if-no-files-found: warn

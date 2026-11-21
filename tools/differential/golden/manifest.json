@@ -1,7 +1,19 @@
 {
-  "corpus_bytes": 7144,
-  "corpus_documents": 24,
-  "corpus_fingerprint": "62c570784705ea898fe0086ff6bcedc75cde893146da4d4d29aff83cfd0bb2a7",
+  "classes": {
+    "isalnum": {
+      "codepoints": [
+        "U+A7DC",
+        "U+105C0"
+      ],
+      "decides": "CPython 3.10.18 str.isalnum() (Unicode 13.0.0); the regex module's \\p{L} includes both, so a diversity_tokens regression to the regex class adds terms"
+    },
+    "path": {
+      "null": "a present null path takes the Markdown branch (chunking.py:67)"
+    }
+  },
+  "corpus_bytes": 9478,
+  "corpus_documents": 71,
+  "corpus_fingerprint": "e00e4300a141e3db16b6d644759c7c3d8cd52d31627e9925e293382f587a7c15",
   "environment": {
     "jieba": "0.42.1",
     "python": "3.10.18",
@@ -21,60 +33,33 @@
   },
   "files": [
     {
-      "bytes": 7144,
+      "bytes": 9478,
       "path": "corpus.jsonl",
-      "sha256": "62c570784705ea898fe0086ff6bcedc75cde893146da4d4d29aff83cfd0bb2a7"
+      "sha256": "e00e4300a141e3db16b6d644759c7c3d8cd52d31627e9925e293382f587a7c15"
     },
     {
-      "bytes": 834,
+      "bytes": 845,
       "path": "queries.tsv",
-      "sha256": "3d4511503a922f84bb05bac15e8a0a986ab52020d600aacff52055c6fd98f355"
+      "sha256": "f5e112fe7490f28f4df28f051e75874adc9e3b828293b9d565fdb4aab2eeebb0"
     },
     {
-      "bytes": 30248,
+      "bytes": 40424,
       "path": "reference/build.json",
-      "sha256": "3cbed8f9cff3f85ceb4d593ef2edf689788791737e7d3f22fc17d132a5333a4c"
+      "sha256": "66fbafce3afae619520d378423e2d8fede43b5ee87b2a76a0df990bd93650fc8"
     },
     {
-      "bytes": 124764,
+      "bytes": 124912,
       "path": "reference/query.json",
-      "sha256": "b831291845097ef977a8b3e645dffa60c564fca42df075c6b943628ac908869c"
+      "sha256": "95d0d81a8cc4107c63a003612b152377c0ec8d88cfba2486edea78ecde5c75b3"
     },
     {
-      "bytes": 88571,
+      "bytes": 158553,
       "path": "reference/judge.json",
-      "sha256": "b5eadaace849659061e38eafeb4288c36843c064aff17311db784e8e827b8cd9"
+      "sha256": "45038d8788a678f54665cf6d07b46554d649c6305bf543d1caf52c06f5e13d03"
     }
   ],
-  "format": 1,
+  "format": 2,
   "generator": "tools/differential/export_golden.py",
-  "parameters": {
-    "index_workers": 4,
-    "judge_config": {
-      "candidate_k": 7,
-      "expansion_term_limit": 5,
-      "seed_k": 3
-    },
-    "judge_max_hops": [
-      0,
-      1,
-      2
-    ],
-    "query_limits": [
-      100,
-      1
-    ],
-    "query_max_hops": 1,
-    "result_qids": [
-      "q0",
-      "q1",
-      "q2",
-      "q6",
-      "q8",
-      "q9",
-      "q10"
-    ]
-  },
   "rejections": {
     "message": "needs non-empty title and text",
     "rows": [
@@ -107,5 +92,77 @@
         }
       }
     ]
-  }
+  },
+  "selectors": {
+    "coverage": {
+      "isalnum_codepoints": [
+        "U+A7DC",
+        "U+105C0"
+      ],
+      "requires_null_path": true
+    },
+    "index_workers": 4,
+    "judge_configs": [
+      {
+        "config": {
+          "candidate_k": 7,
+          "expansion_term_limit": 5,
+          "seed_k": 3
+        },
+        "explicit_flags": true,
+        "name": "pinned",
+        "qids": [
+          "q0",
+          "q1",
+          "q2",
+          "q6",
+          "q8",
+          "q9",
+          "q10"
+        ]
+      },
+      {
+        "config": {
+          "candidate_k": 100,
+          "expansion_term_limit": 20,
+          "seed_k": 10
+        },
+        "explicit_flags": false,
+        "name": "defaults",
+        "qids": [
+          "q0",
+          "q12"
+        ]
+      }
+    ],
+    "judge_max_hops": [
+      0,
+      1,
+      2
+    ],
+    "query_limits": [
+      100,
+      1
+    ],
+    "query_max_hops": 1,
+    "rejections": {
+      "message": "needs non-empty title and text",
+      "names": [
+        "empty-title",
+        "whitespace-title",
+        "empty-text",
+        "whitespace-text"
+      ]
+    },
+    "result_qids": [
+      "q0",
+      "q1",
+      "q2",
+      "q6",
+      "q8",
+      "q9",
+      "q10"
+    ]
+  },
+  "selectors_sha256": "da2690e106b061a7635327b9ee0e4b89721b53f920f1f8658322d5579f46f6b0"
 }

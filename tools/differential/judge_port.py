@@ -78,29 +78,38 @@ def dump(
     max_hops: int,
     config: dict,
     query_text: dict[str, str] | None = None,
+    explicit_flags: bool = True,
 ) -> dict:
-    completed = subprocess.run(
-        [
-            str(bench),
-            "search-dump",
-            "--index",
-            str(index),
-            "--queries",
-            str(queries),
-            "--judge",
-            "parity",
-            "--max-hops",
-            str(max_hops),
-            "--candidate-k",
-            str(config["candidate_k"]),
-            "--seed-k",
-            str(config["seed_k"]),
-            "--expansion-term-limit",
-            str(config["expansion_term_limit"]),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    """Run `search-dump` and parse it.
+
+    `explicit_flags=False` omits `--candidate-k`/`--seed-k`/
+    `--expansion-term-limit`, so the port's own default constants bind and the
+    dump header is the only place they can be observed.
+    """
+    command = [
+        str(bench),
+        "search-dump",
+        "--index",
+        str(index),
+        "--queries",
+        str(queries),
+        "--judge",
+        "parity",
+        "--max-hops",
+        str(max_hops),
+    ]
+    if explicit_flags:
+        command.extend(
+            [
+                "--candidate-k",
+                str(config["candidate_k"]),
+                "--seed-k",
+                str(config["seed_k"]),
+                "--expansion-term-limit",
+                str(config["expansion_term_limit"]),
+            ]
+        )
+    completed = subprocess.run(command, capture_output=True, text=True)
     if completed.returncode != 0:
         raise PortError(
             f"sag2-bench search-dump exited {completed.returncode}: "
