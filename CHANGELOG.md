@@ -18,16 +18,20 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Added
 
-- `CorpusIndex::warm()` — open the index's lazy query pool explicitly. Every
-  read-only open entry point calls it before returning, so an index opened for
-  reading is queryable; `CorpusIndex::open` does not, because a build never
-  queries. It stays public for a caller that builds an index and then serves it
-  from several threads, where the open failure can be surfaced on the caller's
-  own thread before the index is shared (`52d7f22`).
+- `CorpusIndex::warm()` — open the index's lazy query pool explicitly.
+  `open_readonly` and `open_recorded` call it before returning, so an index
+  opened for reading through either is queryable. `CorpusIndex::open` (the
+  builder) and the decision-table `open()` do not: a build never queries, and
+  `open()`'s only successful outcome is `Decision::Reuse`, which returns the
+  index with the pool still cold. It stays public for a caller that builds an
+  index and then serves it from several threads, where the open failure can be
+  surfaced on the caller's own thread before the index is shared (`52d7f22`).
 - `QueryError::Pool(OpenError)` — the lazy reader pool can fail to open its
   readers; before this variant that failure was unreachable from a query. It is
-  only reachable through an index a builder entry point returned: the read-only
-  open entry points warm the pool before they return (`52d7f22`).
+  reachable only through an index a cold-pool entry point returned:
+  `CorpusIndex::open` (a build) or `open()` reusing an existing file, because
+  `open_readonly` and `open_recorded` warm the pool before they return
+  (`52d7f22`).
 - `default_index_workers()` — the default for `IndexOptions::index_workers`:
   `std::thread::available_parallelism()` clamped to `1..=8`, or `1` when the
   platform does not report it (`64e67d7`).

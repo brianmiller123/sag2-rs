@@ -157,8 +157,10 @@ jobs:
       #
       # The comparison fails closed on the capture's container as well as its
       # values: a duplicate metric row, a second table, a line that is neither a
-      # `#` header nor `metric<TAB>repeat<TAB>value`, and a metric name the
-      # emitter does not document are all failures, each printing the line.
+      # `#` header nor a tab-separated `metric<TAB>repeat<TAB>value` row (fields
+      # are split on tabs only, so a space-separated row is malformed), and a
+      # metric name the emitter does not document are all failures, each
+      # printing the line.
       - name: compare against the checked-in golden
         run: |
           set -euo pipefail
@@ -178,6 +180,10 @@ jobs:
           fi
           awk -v golden_path="$golden" -v actual_path="$actual" '
             BEGIN {
+              # Tab-only field splitting: the documented row shape is
+              # metric<TAB>repeat<TAB>value, so a space-separated row has NF 1
+              # and is reported as malformed instead of read as a metric.
+              FS = "\t"
               n = split("wall_ms documents chunks freq_keys index_bytes rss_peak_kib rss_hwm_growth_kib", names, " ")
               for (i = 1; i <= n; i++) known[names[i]] = 1
             }
@@ -187,7 +193,7 @@ jobs:
               if ($0 == "metric\trepeat\tvalue") { gtable++; next }
               if ($0 ~ /^#/) { gheader[++gnh] = $0; next }
               if (NF != 3 || $1 == "" || $2 == "") {
-                printf "GOLDEN malformed line: %s\n", $0
+                printf "GOLDEN malformed line (tab-separated metric<TAB>repeat<TAB>value required): %s\n", $0
                 bad = 1
                 next
               }
@@ -215,7 +221,7 @@ jobs:
                 next
               }
               if (NF != 3 || $1 == "" || $2 == "") {
-                printf "UNEXPECTED line (not a # header or metric<TAB>repeat<TAB>value row): %s\n", $0
+                printf "UNEXPECTED line (not a # header or a tab-separated metric<TAB>repeat<TAB>value row; the tool emits tabs, not spaces): %s\n", $0
                 failed = 1
                 next
               }

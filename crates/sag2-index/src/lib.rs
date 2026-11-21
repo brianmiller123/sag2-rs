@@ -288,13 +288,15 @@ impl CorpusIndex {
 
     /// Open this index's query connections.
     ///
-    /// Every read-only open entry point calls this before returning, so an
-    /// index opened for reading is queryable.  [`CorpusIndex::open`] does not:
-    /// a build never queries, and the pool opens on first use if the caller
-    /// does query — a failure then surfaces as
-    /// [`QueryError::Pool`].  It stays public for a caller that builds an
-    /// index and then serves it from several threads: warming there is where
-    /// the open failure ([`OpenError::RankExtension`] or
+    /// [`open_readonly`] and [`open_recorded`] call this before returning, so
+    /// an index opened for reading through either is queryable.
+    /// [`CorpusIndex::open`] and the decision-table `open()` do not: a build
+    /// never queries, and `open()`'s only successful outcome is
+    /// [`Decision::Reuse`], which returns the index with the pool still cold.
+    /// The pool opens on first use if such a caller does query — a failure
+    /// then surfaces as [`QueryError::Pool`].  It stays public for a caller
+    /// that builds an index and then serves it from several threads: warming
+    /// there is where the open failure ([`OpenError::RankExtension`] or
     /// [`OpenError::Sqlite`]) can be surfaced on the caller's own thread
     /// before the index is shared.
     pub fn warm(&self) -> Result<(), OpenError> {
