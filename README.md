@@ -7,6 +7,8 @@ observable output must match the Python implementation byte for byte.
 Design authority: `../SAG2-Rust-移植设计.md` (§1.0 comparison functions,
 §2 crate layout, §3 index contract, §13 hard constraints).
 
+API-visible changes are recorded in [`CHANGELOG.md`](CHANGELOG.md).
+
 ## Use it as a library
 
 The crate is not published yet; depend on it by path (or git) for now:

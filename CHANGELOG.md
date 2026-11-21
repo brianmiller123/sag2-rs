@@ -1,0 +1,112 @@
+# Changelog
+
+Notable, API-visible changes to the `sag2` workspace. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). The workspace is
+pre-1.0, so a minor bump may break source compatibility.
+
+Every entry names the commit that made the change (`git show <sha>`) or the
+recorded measurement it reports. Wall-clock and RSS figures come from one
+machine; they are evidence of direction and scale, not a guarantee. The
+deterministic quantities (`documents`, `chunks`, `freq_keys`, `index_bytes`,
+artifact `sha256`) are the gateable ones.
+
+## [Unreleased]
+
+### Added
+
+- `QueryError::Pool(OpenError)` — the lazy reader pool can fail to open its
+  readers; before this variant that failure was unreachable from a query. It is
+  only reachable through an index a builder entry point returned: the read-only
+  open entry points warm the pool before they return (`52d7f22`).
+- `default_index_workers()` — the default for `IndexOptions::index_workers`:
+  `std::thread::available_parallelism()` clamped to `1..=8`, or `1` when the
+  platform does not report it (`64e67d7`).
+- `ExistingIndex::hot_journal: Option<PathBuf>` — `inspect` reports a live
+  SQLite rollback journal (a journal whose header is SQLite's journal magic)
+  instead of treating the interrupted file as unreadable (`a8054f6`).
+- `RebuildReason::HotJournal` and `OpenError::HotJournal { journal }` — the
+  §3.4 decision table names the interrupted transaction instead of leaving the
+  cause implicit in a generic read failure (`a8054f6`).
+- `sag2-bench`, an offline benchmark harness with the `build` subcommand
+  (`1c8dee0`), `query`/`recall` (`f4a7bcd`) and the A/B runner `ab.sh`
+  (`bd17a42`). `build` reports deterministic counts and `DETERMINISM: OK` /
+  `DETERMINISM: MISMATCH` (exit 3); it prints wall clock and peak RSS but gates
+  on neither. The crate is `publish = false`: it is a measurement tool, not a
+  deliverable (`1c8dee0`).
+- `sag2-cli build --index-workers <n>`, forwarding
+  `IndexOptions::index_workers` and refusing values below 1 (`ffdc164`).
+- `sag2-cli search --query-mode lexical|phrase3`; `phrase3` is opt-in
+  query-side behaviour, not derived from the index profile (`ee9f49a`).
+
+### Changed
+
+- `IndexOptions::index_workers` defaults to the available parallelism clamped
+  to `1..=8` instead of `1` (`64e67d7`). Throughput only: the 8000-document
+  corpus (`docs=8000,words=400,seed=7`) builds 12,891.4 → 2,769.8 ms (median
+  of 2 measured samples, **4.65×**) at the default (8 on that machine) versus
+  `--index-workers 1`, for 116,308 → 123,268 KiB peak RSS, and every kept and
+  per-repeat artifact is the same whole-file `sha256` (`dddbc75a…`). The
+  per-worker curve on the same corpus is 1.00× / 1.84× / 3.15× / 4.55× at
+  1 / 2 / 4 / 8 workers (`64e67d7`, doc comment of `default_index_workers`).
+  Recorded measurement (in the `sag2` harness workspace next to this
+  checkout, not in this repository): `plans/b2i-index-workers-default.md` and
+  `reviews/b2i-index-workers-default/i1.md`.
+- The workspace `[profile.release]` is `lto = "thin"` with
+  `codegen-units = 1` (`5461ff0`). It applies only when this workspace root is
+  the build root; a host crate that depends on these packages keeps its own
+  profile.
+- MSRV is 1.88 (`rust-version` in `[workspace.package]`, and the `msrv` CI job
+  now builds on that toolchain) (`e304fb3`).
+- `QueryError` is now `#[non_exhaustive]`: adding a variant is no longer a
+  breaking change, at the cost of one compile error at every downstream
+  exhaustive match. Migration is one wildcard arm:
+
+  ```rust
+  match error {
+      QueryError::Pool(inner) => report_pool(inner),
+      other => report(other), // required now: `QueryError` is non-exhaustive
+  }
+  ```
+
+### Fixed
+
+- A hot rollback journal is recovered instead of surfacing as a read-only pager
+  failure. `inspect` reports `<index>-journal` when it starts with SQLite's
+  journal magic (a zero-length journal from a clean `TRUNCATE`-mode commit is
+  not hot); `RebuildPolicy::OnCorpusChange`/`Always` rebuild and return
+  `OpenOutcome.rebuilt = Some(RebuildReason::HotJournal)`, while
+  `RebuildPolicy::Strict` and the read-only entry points refuse with
+  `OpenError::HotJournal { journal }` rather than a bare
+  `SQLITE_READONLY_ROLLBACK` (`a8054f6`).
+- The build no longer pins `PRAGMA cache_size=-65536` (64 MiB). Both
+  measurements kept it out: at 2000 documents it cost +9.69 MiB peak RSS and
+  bought nothing (interleaved samples put dropping it 3.6 ms faster at the
+  median, `9c69dc6`); at 8000 documents on a 69.6 MiB artifact, `-65536` was
+  57.7 ± 19.3 ms (1 SE) faster than SQLite's default for +64.5 MiB peak RSS
+  (116.2 → 182.2 MiB), and `-16384` was inside the noise band (−28.1 ± 19.3 ms)
+  for +14.6 MiB, so the default cache (~2 MiB) stays (`f824134`).
+- Chunk content is sized to its exact UTF-8 length before it is filled. The
+  previous `String::extend` path pre-reserved the *character* count and doubled
+  capacity on multibyte text, and one slack buffer per document stayed resident
+  until the insert loop ended: −2,342 KiB peak RSS at 2000 documents, chunk
+  bytes unchanged (`2296dc8`, fixing the buffer sizing introduced with the
+  borrowed-slice chunker in `ffdc164`).
+- The shared query cache publishes `sag_stats` under the generation the caller
+  read **before** the SQL ran, so a reader that observed a concurrent write
+  cannot install a stale statistics blob; `prime_stats` was dropped because the
+  generation guard already makes a cold-hop stampede safe (`543d9f2`).
+  Responses are unchanged — the guard closes a cache-poisoning window, not a
+  ranking difference.
+
+### Compatibility decisions
+
+This stream added variants to public enums that were not `#[non_exhaustive]`,
+which breaks downstream exhaustive matches. The verdict recorded for each type:
+
+| Type | Hazard | Decision |
+|---|---|---|
+| `QueryError` (`sag2-index`, re-exported by `sag2`) | `Pool` was added in `52d7f22`, a breaking change for every exhaustive match | **Marked `#[non_exhaustive]`.** One deliberate break now instead of one per future variant. No workspace crate outside `sag2-index` matches `QueryError` exhaustively (the `sag2` facade only wraps it with `From`, and `SearchError`/`AsyncError` match on their own variants), so the cost inside the workspace is zero. Counter-evidence: callers who want the compiler to enumerate every failure lose that, and a wildcard arm can silently swallow a new variant — accepted for a pre-1.0, unpublished crate where the alternative is an unpredictable compile break on each release. |
+| `OpenError` | Same hazard, already realised: `HotJournal` was added in `a8054f6` | **Not marked in this change.** `crates/sag2-index/src/open.rs` is outside this change's file set, and a second attribute is a second one-time break that belongs with its own migration note. The identical `other => …` migration applies. Recommended for the next release-sized change, since every future variant is breaking until then. |
+| `RebuildReason` | Same hazard: `HotJournal` was added in `a8054f6` | **Not marked in this change**, same file-set reason. Its matches are usually `match reason { … }` over a small, closed set of causes; callers that intend to handle every reason can keep that intent, and this note is the warning that an added reason compiles only after they update. |
+| `ExistingIndex` | Not an enum: a `pub struct` with all-public fields. Adding `hot_journal` (`a8054f6`) breaks a full struct literal, which is the analogous break | **No attribute.** `#[non_exhaustive]` on a struct forbids literal construction *entirely*, a larger break than field addition. `inspect` is the intended producer, the struct derives `Default`, and `ExistingIndex { file_exists: true, ..Default::default() }` keeps compiling across field additions; only a caller spelling every field is affected, and that caller must be updated deliberately. |

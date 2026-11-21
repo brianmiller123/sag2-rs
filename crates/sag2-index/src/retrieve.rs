@@ -119,7 +119,11 @@ pub(crate) struct RankKey {
 }
 
 /// A failure of the read path.
+///
+/// This enum is `#[non_exhaustive]`: a new variant is not a breaking change, so
+/// downstream matches must carry a wildcard arm (`other => …`).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum QueryError {
     /// SQLite rejected a statement or the file.
     Sqlite(crate::SqliteError),
