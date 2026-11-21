@@ -50,6 +50,19 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `--expansion-term-limit`. It writes the `term_scores` key set the reference's
   `expansion_terms` record carries (no `idf`; Q-1 compares that factor) and the
   error identity of a failed search. `sag2-cli` output is untouched (`#Q-2`).
+- `sag2-bench search-dump` also emits the judge's own input:
+  `judge.pool.ids` (the ordered pool), `judge.pool.values` (the `jev_score`
+  each pooled id carried, `null` before a round scored it) and
+  `judge.evidence.records` (id, title, score and the hop-2
+  `previous_jev_score` attach). `JudgeTrace.scores` is `ranked(retained)`, so
+  without these the pool order, a duplicate-replace value in `merged_pool` and
+  the hop-2 attach were unobservable (`67d58b9`). The dump/parse patterns are
+  exhaustive over the loop structs, so a new field is a compile error, and
+  `--candidate-k` above `i64::MAX` is a usage error like the sibling `query`
+  parser.
+- `CorpusIndex::corpus_fingerprint()` — the corpus sha256 the validated
+  `metadata.signature` certifies, parsed by the signature module instead of by
+  a second hand-written parser in a consumer (`67d58b9`).
 - `tools/differential/run.py --with-judge` / `--max-hops` — a judge-loop
   differential: the port's `sag2-bench search-dump` against `search_sag2`
   driven in-process by a duck-typed judge with only `score`
@@ -220,6 +233,14 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Fixed
 
+- The judge-loop differential no longer treats a stage that ran and compared
+  nothing as absent: the vacuity guards key on stage presence, so a run whose
+  every query failed with the same identity is refused (exit 3) instead of
+  exiting 0. The reference driver records only its documented exception classes
+  and aborts on a driver bug, and a reference-side collation substitution is
+  accepted only when the reference's tied terms are the code-point-sorted prefix
+  of the tie run's union, so a substituted term the stub could not have selected
+  is a port divergence (`67d58b9`).
 - A directory passed as `--index`/`--output` is reported as `is a directory`
   (the documented exit code) instead of SQLite's `disk I/O error`, which named
   neither the path's shape nor a fix. The diagnosis is `OpenError::Directory`

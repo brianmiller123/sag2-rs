@@ -128,6 +128,18 @@ def reference_record() -> dict:
             {"kind": "retrieval", "record": retrieval_record()},
             {"kind": "judge", "record": judge_record()},
         ],
+        "pool_ids": [[2, 1]],
+        "pool_values": [[0.5, None]],
+        "evidence": [
+            [
+                {
+                    "id": 2,
+                    "title": "two",
+                    "jev_score": 0.5,
+                    "previous_jev_score": None,
+                }
+            ]
+        ],
         "usage": {
             "requests": 2,
             "judgments": 4,
@@ -231,6 +243,72 @@ class MutationTest(unittest.TestCase):
         )
         self.assertEqual("q0 trace[0].candidate_ids[0]", compared[0]["context"])
 
+    def test_pool_order_is_named(self):
+        # `JudgeTrace.scores` is `ranked(retained)`, so a reordered pool only
+        # shows up in the judge's own recorded input.
+        reference, port = surfaces()
+        port["q0"]["pool_ids"] = [[1, 2]]
+
+        compared = divergences(reference, port)
+
+        self.assertEqual(
+            [compare_judge.POOL_IDS],
+            [divergence["item"] for divergence in compared],
+        )
+        self.assertEqual("q0 pool.ids[0][0]", compared[0]["context"])
+
+    def test_a_replaced_duplicate_value_is_named(self):
+        # The pool's ids are unchanged; only the value the duplicate carried
+        # differs (a raw `protected` object replaced by the carried one, or the
+        # reverse).  Without `judge.pool.values` this would pass.
+        reference, port = surfaces()
+        port["q0"]["pool_values"] = [[None, None]]
+
+        compared = divergences(reference, port)
+
+        self.assertEqual(
+            [compare_judge.POOL_VALUES],
+            [divergence["item"] for divergence in compared],
+        )
+        self.assertEqual("q0 pool.values[0][0]", compared[0]["context"])
+
+    def test_the_hop_two_evidence_attach_is_named(self):
+        reference, port = surfaces()
+        port["q0"]["evidence"][0][0]["previous_jev_score"] = 0.25
+
+        compared = divergences(reference, port)
+
+        self.assertEqual(
+            [compare_judge.EVIDENCE_RECORDS],
+            [divergence["item"] for divergence in compared],
+        )
+        self.assertEqual(
+            "q0 evidence[0][0].previous_jev_score", compared[0]["context"]
+        )
+
+    def test_an_unlisted_trace_field_is_compared(self):
+        # The field list is derived from the records, not from a table tuple: a
+        # dump that starts emitting a new `JudgeTrace` field cannot be dropped
+        # by forgetting to list it.
+        reference, port = surfaces()
+        reference["q0"]["trace"][1]["record"]["new_field"] = 1
+        port["q0"]["trace"][1]["record"]["new_field"] = 2
+
+        compared = divergences(reference, port)
+
+        self.assertEqual(
+            [compare_judge.judge_item("new_field")],
+            [divergence["item"] for divergence in compared],
+        )
+        self.assertEqual("q0 trace[1].new_field", compared[0]["context"])
+
+        port["q0"]["trace"][1]["record"].pop("new_field")
+        compared = divergences(reference, port)
+        self.assertEqual(
+            [compare_judge.judge_item("new_field")],
+            [divergence["item"] for divergence in compared],
+        )
+
     def test_each_mutation_exits_one(self):
         mutations = (
             lambda surface: surface["q0"]["candidates"][0].update(
@@ -260,6 +338,23 @@ class MutationTest(unittest.TestCase):
             "query_context_score"
         ] = 0.0
         self.assertEqual([], divergences(reference, port))
+
+    def test_large_integer_ids_compare_exactly(self):
+        # Above 2^53, two distinct integers are one double; the comparison must
+        # stay exact and must not attach a meaningless ULP distance.
+        reference, port = surfaces()
+        big = 2**53
+        reference["q0"]["candidates"][0]["id"] = big
+        port["q0"]["candidates"][0]["id"] = big + 1
+
+        compared = divergences(reference, port)
+
+        self.assertEqual(
+            [compare_judge.CANDIDATE_IDS],
+            [divergence["item"] for divergence in compared],
+        )
+        self.assertNotIn("ulp", compared[0])
+        self.assertEqual("q0 candidates.id[0]", compared[0]["context"])
 
 
 class PremiseTest(unittest.TestCase):
@@ -450,6 +545,69 @@ class CollationTest(unittest.TestCase):
         self.assertIn(compare_judge.retrieval_item("term_scores"), items)
         self.assertNotIn(compare_judge.REFERENCE_COLLATION, items)
 
+    def test_a_cutoff_membership_tie_is_a_reference_side_substitution(self):
+        # The seed-4 q6 shape: one unique-score term, then four tied slots.  The
+        # reference's stub keeps the four code-point-smallest of the union, so
+        # the membership difference at the `expansion_term_limit` cutoff is the
+        # reference's, not the port's.
+        scores = {
+            "각": 21.0,
+            "hangul": 12.0,
+            "jamo": 12.0,
+            "precomposed": 12.0,
+            "standalone": 12.0,
+            "ä": 12.0,
+            "ñ": 12.0,
+        }
+        left = expansion_surface(
+            ["각", "hangul", "jamo", "precomposed", "standalone"], scores
+        )
+        right = expansion_surface(["각", "ä", "hangul", "jamo", "ñ"], scores)
+        reference, port = record_pair(left, right)
+
+        compared, _ = compare_judge.compare(
+            reference, port, compare_query.COLLATOR_STUB
+        )
+
+        self.assertEqual(
+            [compare_judge.REFERENCE_COLLATION],
+            [divergence["item"] for divergence in compared],
+        )
+        self.assertEqual(
+            ["precomposed", "standalone"], compared[0]["reference_only_terms"]
+        )
+        self.assertEqual(["ä", "ñ"], compared[0]["port_only_terms"])
+
+    def test_a_replacement_the_stub_could_not_select_is_a_port_divergence(self):
+        # qc2's reproduction: replacing a port-only tied term with `QC-GARBAGE`
+        # keeps the scores and shared fields, but the stub would have selected
+        # `QC-GARBAGE` before `hangul` (code point 0x51 < 0x68), so the
+        # reference list is not the code-point prefix of the union.
+        scores = {
+            "각": 21.0,
+            "hangul": 12.0,
+            "jamo": 12.0,
+            "precomposed": 12.0,
+            "standalone": 12.0,
+            "QC-GARBAGE": 12.0,
+            "ñ": 12.0,
+        }
+        left = expansion_surface(
+            ["각", "hangul", "jamo", "precomposed", "standalone"], scores
+        )
+        right = expansion_surface(["각", "QC-GARBAGE", "hangul", "jamo", "ñ"], scores)
+        reference, port = record_pair(left, right)
+
+        compared, _ = compare_judge.compare(
+            reference, port, compare_query.COLLATOR_STUB
+        )
+
+        items = [divergence["item"] for divergence in compared]
+        self.assertIn(compare_judge.retrieval_item("terms"), items)
+        self.assertIn(compare_judge.retrieval_item("term_scores"), items)
+        self.assertNotIn(compare_judge.REFERENCE_COLLATION, items)
+        self.assertEqual(1, run.exit_status(len(compared)))
+
 
 class CoverageTest(unittest.TestCase):
     def test_an_always_empty_item_is_reported_missing(self):
@@ -478,8 +636,85 @@ class CoverageTest(unittest.TestCase):
         )
         self.assertNotIn(compare_judge.retrieval_item("terms"), missing)
 
+    def test_evidence_counts_content_only_with_a_previous_score(self):
+        reference, port = surfaces()
+        _, coverage = compare_judge.compare(reference, port)
+        self.assertNotIn(compare_judge.EVIDENCE_RECORDS, coverage.content)
+
+        reference["q0"]["evidence"][0][0]["previous_jev_score"] = 0.25
+        port["q0"]["evidence"][0][0]["previous_jev_score"] = 0.25
+        _, coverage = compare_judge.compare(reference, port)
+        self.assertIn(compare_judge.EVIDENCE_RECORDS, coverage.content)
+
+    def test_the_final_candidate_previous_score_is_not_coverage_tracked(self):
+        # Every final candidate is a post-judge object, so the field is null on
+        # both sides; the hop-2 attach is compared where it exists.
+        self.assertNotIn(
+            compare_judge.CANDIDATE_PREVIOUS, compare_judge.COVERAGE_ITEMS
+        )
+
+
+class VacuityGuardTest(unittest.TestCase):
+    """A stage that ran and compared nothing is vacuous, not absent."""
+
+    def error_surfaces(self) -> tuple[dict, dict]:
+        reference, port = surfaces()
+        error = {"class": "sqlite", "detail": "boom"}
+        reference["q0"]["error"] = dict(error)
+        port["q0"]["error"] = dict(error)
+        return reference, port
+
+    def test_an_all_error_judge_run_is_a_coverage_failure(self):
+        compared, coverage = compare_judge.compare(*self.error_surfaces())
+        self.assertEqual([], compared)
+        self.assertEqual({}, coverage.content)
+        self.assertEqual({}, coverage.empty)
+
+        with self.assertRaises(run.HarnessError):
+            run.assert_judge_coverage(
+                [{"judge": {"coverage": coverage.as_dict()}}], (1,)
+            )
+
+    def test_an_all_error_query_stage_is_not_skipped_by_a_judge_stage(self):
+        _, judge_coverage = compare_judge.compare(*self.error_surfaces())
+        result = {
+            "query": {"coverage": compare_query.Coverage().as_dict()},
+            "judge": {"coverage": judge_coverage.as_dict()},
+        }
+
+        with self.assertRaises(run.HarnessError):
+            run.assert_coverage([result])
+
+    def test_a_judge_only_run_skips_the_query_guard(self):
+        run.assert_coverage([{"judge": {"coverage": {}}}])
+
+    def test_a_build_only_run_still_refuses(self):
+        with self.assertRaises(run.HarnessError):
+            run.assert_coverage([{}])
+
+    def test_a_run_without_a_judge_stage_is_absent_not_vacuous(self):
+        run.assert_judge_coverage([{"checks": {}}], (1,))
+
 
 class ParseTest(unittest.TestCase):
+    def test_a_round_row_out_of_order_is_refused(self):
+        # The round rows are hop-keyed like the trace is position-keyed; a
+        # dropped or duplicated round must be a parse failure, not a shorter
+        # list that happens to compare.
+        text = "\n".join(
+            [
+                "# judge parity",
+                "# corpus_fingerprint " + "0" * 64,
+                "# max_hops 0",
+                "# candidate_k 100",
+                "# seed_k 10",
+                "# expansion_term_limit 20",
+                "q0\tjudge.pool.ids\t1\t[1]",
+            ]
+        )
+        with self.assertRaises(judge_port.PortError):
+            judge_port.parse(text, {"q0": "query"})
+
     def test_a_trace_row_of_the_wrong_kind_is_refused(self):
         text = "\n".join(
             [
@@ -530,6 +765,18 @@ class ParseTest(unittest.TestCase):
                 f"q0\t{item}\t{position}\t"
                 f"{json.dumps(entry['record'], ensure_ascii=False, separators=(',', ':'))}"
             )
+        for hop, (ids, values, evidence) in enumerate(
+            zip(record["pool_ids"], record["pool_values"], record["evidence"])
+        ):
+            for item, payload in (
+                ("judge.pool.ids", ids),
+                ("judge.pool.values", values),
+                ("judge.evidence.records", evidence),
+            ):
+                lines.append(
+                    f"q0\t{item}\t{hop}\t"
+                    f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
+                )
         usage = record["usage"]
         lines.append(
             "q0\tusage\t{}\t{}\t{}\t{}\t{}".format(

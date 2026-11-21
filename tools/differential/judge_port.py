@@ -32,6 +32,15 @@ HEADER_KEYS = (
 
 TRACE_ITEMS = {"trace.retrieval": "retrieval", "trace.judge": "judge"}
 
+#: The dump items that carry one judge round's input, and the record key each
+#: one appends to.  The first field is the hop, so a missing or duplicated row
+#: is caught the same way trace positions are.
+ROUND_ITEMS = {
+    "judge.pool.ids": "pool_ids",
+    "judge.pool.values": "pool_values",
+    "judge.evidence.records": "evidence",
+}
+
 
 class PortError(RuntimeError):
     """The port dump failed; the harness cannot compare anything."""
@@ -108,6 +117,9 @@ def _record(qid: str, query: str) -> dict:
         "baseline": [],
         "candidates": [],
         "trace": [],
+        "pool_ids": [],
+        "pool_values": [],
+        "evidence": [],
         "usage": None,
         "algorithm": None,
     }
@@ -201,6 +213,15 @@ def apply(record: dict, item: str, payload: list[str]) -> None:
                 f"{item} row carries a {actual!r} stage; the item says {kind!r}"
             )
         record["trace"].append({"kind": kind, "record": parsed})
+    elif item in ROUND_ITEMS:
+        key = ROUND_ITEMS[item]
+        hop = int(payload[0])
+        if hop != len(record[key]):
+            raise PortError(
+                f"{item} row is at hop {hop}, but {len(record[key])} round(s) "
+                "were already read"
+            )
+        record[key].append(json.loads(payload[1]))
     elif item == "usage":
         record["usage"] = {
             "requests": int(payload[0]),

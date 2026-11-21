@@ -45,9 +45,12 @@ observable the loop derives from a score is directly diffable.  `--max-hops`
 selects the matrix (default `0,1,2`); every hop count runs with the reference's
 own default `candidate_k`/`seed_k`/`expansion_term_limit` and with one
 non-default set (`7`/`3`/`5`).  The corpus fingerprint is asserted before each
-configuration's reference run.  A tied expansion-term permutation caused by the
+configuration's reference run.  A tied expansion-term difference caused by the
 reference's absent `pyuca` is recorded as reference-side
-`judge.reference_collation`, as in the query stage.  `--with-judge` defaults off.
+`judge.reference_collation`, as in the query stage, but only when the
+reference's terms are the code-point-sorted prefix of the tie run's union (what
+the stub must select, including at the `expansion_term_limit` cutoff); any other
+substitution stays a port divergence.  `--with-judge` defaults off.
 
 Divergences are shrunk to a minimal corpus, written under `<out>/repro/<n>/`
 with the exact rerun command and a `case.json` describing the failure; the
@@ -692,19 +695,24 @@ def assert_coverage(results: list[dict]) -> None:
     An item may be 0 because both sides produced nothing, which is not
     evidence.  Every content-bearing item must have compared content at least
     once across the run (or be listed in `compare_query.MAY_BE_EMPTY`).
+
+    The early return keys on whether the *query stage ran*, not on whether its
+    coverage happens to be empty: a query stage whose every query errored
+    identically recorded no comparison, and that is a vacuous run, not an
+    absent one.
     """
     coverage = compare_query.Coverage()
+    ran = False
     for result in results:
         if "query" in result:
+            ran = True
             coverage.merge(
                 compare_query.Coverage.from_dict(result["query"]["coverage"])
             )
-    if not coverage.content and not coverage.empty:
-        # The query stage did not run.  A judge-only run has no query coverage
-        # to assert (its stage asserts its own); a build-only run has always
-        # refused the empty comparison and still does.
-        if any("judge" in result for result in results):
-            return
+    if not ran and any("judge" in result for result in results):
+        # The query stage did not run and the judge stage asserts its own
+        # coverage; a build-only run has always refused the empty comparison.
+        return
     missing = coverage.missing()
     if missing:
         raise HarnessError(
@@ -718,16 +726,24 @@ def assert_coverage(results: list[dict]) -> None:
 def assert_judge_coverage(results: list[dict], hops: tuple[int, ...]) -> None:
     """Refuse a judge run where a content-bearing item only compared emptiness.
 
+    The stage's presence is `"judge" in result`; a judge stage that compared
+    nothing (every query failed with the same identity on both sides) is
+    vacuous, not absent, and is refused.
+
     The expansion fields are empty on every hop-0 retrieval and hop 0 passes no
-    evidence, so a run restricted to `--max-hops 0` exempts them; any run with
-    a hop > 0 must see them populated.
+    evidence, so a run restricted to `--max-hops 0` exempts them.  The hop-2
+    `previous_jev_score` attach exists only when a `max_hops 2` configuration
+    reached hop 2, so `judge.evidence.records` is exempt unless one was asked
+    for.
     """
     coverage = compare_judge.Coverage()
+    ran = False
     for result in results:
         if "judge" not in result:
             continue
+        ran = True
         coverage.merge(compare_judge.Coverage.from_dict(result["judge"]["coverage"]))
-    if not coverage.content and not coverage.empty:
+    if not ran:
         # The judge stage did not run: nothing can be vacuous.
         return
     exempt = set()
@@ -738,6 +754,8 @@ def assert_judge_coverage(results: list[dict], hops: tuple[int, ...]) -> None:
             compare_judge.retrieval_item("expansion_queries"),
             compare_judge.judge_item("evidence_ids"),
         }
+    if not any(hop >= 2 for hop in hops):
+        exempt.add(compare_judge.EVIDENCE_RECORDS)
     missing = coverage.missing(exempt)
     if missing:
         raise HarnessError(
@@ -1056,7 +1074,7 @@ def judge_markdown(results: list[dict]) -> str:
             + " | total |",
             "|---|" + "---|" * (len(columns) + 1),
         ]
-        for item in compare_judge.TABLE_ITEMS:
+        for item in _markdown_items(columns):
             counts = [
                 compare_judge.counts_by_item(divergences) for _, divergences in columns
             ]
@@ -1065,6 +1083,22 @@ def judge_markdown(results: list[dict]) -> str:
             lines.append(f"| `{item}` | " + " | ".join(cells) + f" | {total} |")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks) + "\n"
+
+
+def _markdown_items(columns: list[tuple[str, list[dict]]]) -> list[str]:
+    """The declared table items plus any item a record field introduced.
+
+    The comparator names a trace field from the record's own keys, so a new
+    field is a real divergence item before it is added to
+    `compare_judge.TABLE_ITEMS`; omitting it here would hide the row.
+    """
+    items = list(compare_judge.TABLE_ITEMS)
+    seen = {
+        item
+        for _, divergences in columns
+        for item in compare_judge.counts_by_item(divergences)
+    }
+    return items + sorted(seen - set(items))
 
 
 def judge_configurations(sag2) -> list[tuple[str, dict]]:
@@ -1414,6 +1448,11 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (HarnessError, query_port.PortError, judge_port.PortError) as error:
+    except (
+        HarnessError,
+        query_port.PortError,
+        judge_port.PortError,
+        judge_reference.DriverBug,
+    ) as error:
         print(f"differential: {error}", file=sys.stderr)
         raise SystemExit(3) from error

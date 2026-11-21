@@ -221,6 +221,16 @@ impl CorpusIndex {
         &self.signature
     }
 
+    /// The corpus sha256 the validated signature certifies.
+    ///
+    /// The signature's first field is the fingerprint of the corpus bytes the
+    /// index was built from (`sag2.py:211-220`).  An index that opened always
+    /// has one, because [`open`] rejects a signature that is not the expected
+    /// array; a hand-built [`CorpusIndex`] with another string returns `None`.
+    pub fn corpus_fingerprint(&self) -> Option<String> {
+        crate::signature::fingerprint(&self.signature)
+    }
+
     /// The analysis profile this index was built and opened with
     /// (`rust_index_metadata.analysis`).
     ///

@@ -6,6 +6,11 @@ Both drivers produce the same record shape per query (see
 * `baseline` chunk ids and document ids, in order;
 * the final `candidates`: rank order, chunk ids, document ids, hops, and
   `jev_score` / `fusion_score` / `previous_jev_score` by `f64` bits;
+* the judge's own input, per round: `judge.pool.ids` (the ordered pool),
+  `judge.pool.values` (the `jev_score` each pooled id carried, `null` before a
+  round scored it, so a duplicate-replace choice is observable) and
+  `judge.evidence.records` (id, title, score and the hop-2
+  `previous_jev_score` attach, which never reaches a final candidate);
 * every `RetrievalTrace` field and every `JudgeTrace` field, by value: ids,
   counts, ranks and strings exact; numbers by the `f64` bits of their value
   (the reference's record can carry a Python `int` where the port carries
@@ -37,6 +42,9 @@ CANDIDATE_HOPS = "judge.candidates.hops"
 CANDIDATE_JEV = "judge.candidates.jev_scores"
 CANDIDATE_FUSION = "judge.candidates.fusion_scores"
 CANDIDATE_PREVIOUS = "judge.candidates.previous_jev_scores"
+POOL_IDS = "judge.pool.ids"
+POOL_VALUES = "judge.pool.values"
+EVIDENCE_RECORDS = "judge.evidence.records"
 TRACE_COUNT = "judge.trace.count"
 TRACE_ORDER = "judge.trace.order"
 USAGE = "judge.usage"
@@ -73,11 +81,17 @@ REFERENCE_COLLATION_MECHANISM = (
     "the reference's `pyuca` dependency is absent, so its driver installs the "
     "code-point `Collator` stub; expansion terms with equal scores are ordered "
     "by code point instead of UCA 9.0.0, while the port uses the DUCET 9.0.0 "
-    "table.  This differential does not evidence collation parity; Gate B's "
-    "`sortkeys` fixtures do"
+    "table.  A differing tie run is accepted only when the reference's terms "
+    "are the code-point-sorted prefix of the run's union (what the stub must "
+    "select, including at the `expansion_term_limit` cutoff); a substitution "
+    "the stub could not have made stays a port divergence.  This differential "
+    "does not evidence collation parity; Gate B's `sortkeys` fixtures do"
 )
 
-#: The `RetrievalTrace` fields, in the reference record's order.
+#: The `RetrievalTrace` fields, in the reference record's order.  The
+#: comparison itself is driven by the keys each record carries, so a field the
+#: dump starts emitting is compared even before it is listed here; this tuple
+#: only fixes the per-item table's shape.
 RETRIEVAL_FIELDS = (
     "stage",
     "hop",
@@ -88,7 +102,8 @@ RETRIEVAL_FIELDS = (
     "term_scores",
     "expansion_queries",
 )
-#: The `JudgeTrace` fields, in the reference record's order.
+#: The `JudgeTrace` fields, in the reference record's order (same note as
+#: [`RETRIEVAL_FIELDS`]).
 JUDGE_FIELDS = (
     "hop",
     "count",
@@ -127,6 +142,9 @@ TABLE_ITEMS = (
     CANDIDATE_JEV,
     CANDIDATE_FUSION,
     CANDIDATE_PREVIOUS,
+    POOL_IDS,
+    POOL_VALUES,
+    EVIDENCE_RECORDS,
     TRACE_COUNT,
     TRACE_ORDER,
     USAGE,
@@ -138,6 +156,14 @@ TABLE_ITEMS = (
 #: Items whose emptiness must not be the whole evidence.  `terms` and
 #: `expansion_queries` are empty on every hop-0 retrieval, so a run over
 #: `max_hops = 0` only exempts them (`Coverage.missing` takes the exemption).
+#: `evidence.records` counts as content only when a compared entry carries a
+#: non-null `previous_jev_score`, i.e. when the hop-2 attach was exercised; a
+#: run without `max_hops 2` exempts it.
+#:
+#: `judge.candidates.previous_jev_scores` is deliberately *not* tracked: every
+#: final candidate is a post-judge object, so the field is `null` on both sides
+#: by construction.  The attach is compared where it exists — in
+#: `judge.evidence.records` — and an all-null list is not evidence.
 COVERAGE_ITEMS = (
     BASELINE_IDS,
     BASELINE_DOCUMENTS,
@@ -146,7 +172,9 @@ COVERAGE_ITEMS = (
     CANDIDATE_HOPS,
     CANDIDATE_JEV,
     CANDIDATE_FUSION,
-    CANDIDATE_PREVIOUS,
+    POOL_IDS,
+    POOL_VALUES,
+    EVIDENCE_RECORDS,
     retrieval_item("candidate_ids"),
     retrieval_item("candidate_document_ids"),
     retrieval_item("terms"),
@@ -155,10 +183,6 @@ COVERAGE_ITEMS = (
     judge_item("evidence_ids"),
     judge_item("scores"),
 )
-
-#: An item whose emptiness is itself the contract.  `batches` is empty by the
-#: shared judge's contract, so it is not coverage-tracked at all.
-MAY_BE_EMPTY: frozenset[str] = frozenset()
 
 #: A field a record does not carry; compared as a value, never as `None`.
 MISSING_VALUE = object()
@@ -185,9 +209,7 @@ class Coverage:
         return {
             item: self.empty.get(item, 0)
             for item in COVERAGE_ITEMS
-            if item not in self.content
-            and item not in MAY_BE_EMPTY
-            and item not in exempt
+            if item not in self.content and item not in exempt
         }
 
     def as_dict(self) -> dict:
@@ -251,8 +273,10 @@ def _is_number(value) -> bool:
 def _first_difference(expected, actual, path: str = ""):
     """The first differing leaf, as `(path, expected, actual, ulp)`.
 
-    Dicts compare by key set then key order, lists by length then element.
-    Numbers compare by the `f64` bits of their value: the reference's trace can
+    Dicts compare by key set then key order, lists by length then element.  Two
+    integers compare exactly (an id above 2^53 must not collapse into a double,
+    and an exact integer difference has no ULP distance).  Any other numeric
+    pair compares by the `f64` bits of its value: the reference's trace can
     carry a Python `int` where the port carries `f64` (its `max(0, 0.0)`
     returns the int literal `0` for a zero `query_context_score`,
     `sag2.py:641`), and both sides mean the same number.  A value that differs
@@ -281,6 +305,18 @@ def _first_difference(expected, actual, path: str = ""):
             if difference is not None:
                 return difference
         return None
+    if (
+        isinstance(expected, int)
+        and isinstance(actual, int)
+        and not isinstance(expected, bool)
+        and not isinstance(actual, bool)
+    ):
+        # Ids and counts compare exactly.  Routing them through `f64` would map
+        # two distinct integers above 2^53 onto one double and report a
+        # meaningless ULP distance on a swap.
+        if expected == actual:
+            return None
+        return (path, expected, actual, None)
     if _is_number(expected) and _is_number(actual):
         if float_bits(float(expected)) != float_bits(float(actual)):
             return (
@@ -473,6 +509,33 @@ def _compare_record(
             f"{qid} candidates.{field}",
         )
 
+    _compare(
+        divergences,
+        coverage,
+        POOL_IDS,
+        query,
+        expected["pool_ids"],
+        actual["pool_ids"],
+        f"{qid} pool.ids",
+    )
+    _compare(
+        divergences,
+        coverage,
+        POOL_VALUES,
+        query,
+        expected["pool_values"],
+        actual["pool_values"],
+        f"{qid} pool.values",
+    )
+    _compare_evidence(
+        divergences,
+        coverage,
+        query,
+        expected["evidence"],
+        actual["evidence"],
+        f"{qid} evidence",
+    )
+
     _compare_trace(
         divergences,
         coverage,
@@ -504,6 +567,45 @@ def _compare_record(
     )
 
 
+def _evidence_has_previous(rounds) -> bool:
+    """Whether any evidence entry carries the hop-2 `previous_jev_score`."""
+    if not isinstance(rounds, list):
+        return False
+    return any(
+        isinstance(evidence, list)
+        and any(
+            isinstance(record, dict) and record.get("previous_jev_score") is not None
+            for record in evidence
+        )
+        for evidence in rounds
+    )
+
+
+def _compare_evidence(
+    divergences: list[dict],
+    coverage: Coverage,
+    query: str,
+    expected,
+    actual,
+    context: str,
+) -> None:
+    """Compare the evidence lists; content means the hop-2 attach was seen.
+
+    A non-empty evidence list with every `previous_jev_score` null is hop-1
+    evidence, so it is not evidence of *this* item's payload; only a non-null
+    previous score (on either side) makes the comparison content-bearing.
+    """
+    coverage.record(
+        EVIDENCE_RECORDS,
+        _evidence_has_previous(expected) or _evidence_has_previous(actual),
+    )
+    difference = _first_difference(expected, actual)
+    if difference is None:
+        return
+    path, left, right, ulp = difference
+    _add(divergences, EVIDENCE_RECORDS, query, left, right, context=f"{context}{path}", ulp=ulp)
+
+
 def _numbers_equal(left, right) -> bool:
     if not (_is_number(left) and _is_number(right)):
         return False
@@ -511,32 +613,78 @@ def _numbers_equal(left, right) -> bool:
 
 
 def _collation(left, right):
-    """The reference-side collation substitution between two term lists.
+    """The reference-side code-point substitution between two term lists.
 
-    Returns the evidence for the substitution, or `None` when the difference is
-    a value difference the port owns.  The premises are:
+    Returns the recorded evidence, or `None` when the difference is a value
+    difference the port owns.  The reference sorted with the code-point stub, so
+    what it may legitimately produce is:
 
-    * the same length, and the same score at every position by `f64` bits
-      (so the ranking's score sequence is unchanged);
-    * every term present in both lists has identical exact fields and float
+    * equal length and the same score at every position by `f64` bits;
+    * every term present in both lists with identical exact fields and float
       bits;
-    * every *differing* position sits at a tied score (that score occurs more
-      than once in the list).  A tied position is one the reference's code-point
-      collator may legitimately order differently, including which equal-scoring
-      term survives the `limit` cutoff; an untied substitution is the port's.
+    * inside every contiguous run of one tied score, the reference's terms are
+      exactly the code-point-sorted prefix of that run's union of both sides'
+      terms.  That is what the stub does to a tie: it keeps the code-point
+      smallest `len(run)` terms, and the union holds every term either side
+      selected.  A pure permutation is the same rule with a one-element union.
+
+    A run whose union prefix is not the reference's list is the port's.  This
+    rejects a substitution the stub could not have made — a replacement term
+    that sorts inside the prefix, such as qc2's `QC-GARBAGE` — while still
+    recording the `expansion_term_limit` cutoff tie of seed 4's `q6`, where the
+    stub's four code-point-smallest terms are the reference list.  A term that
+    sorts after the reference's cutoff is indistinguishable from a legitimate
+    DUCET pick without the `pyuca` table; the run's `judge.reference_collation`
+    row is where that residual is disclosed.
     """
     if not isinstance(left, list) or not isinstance(right, list):
         return None
-    if len(left) != len(right) or len(left) < 2:
+    size = len(left)
+    if size != len(right) or size < 2:
         return None
-    if any(not isinstance(term, dict) or "term" not in term for term in left + right):
+    if any(
+        not isinstance(term, dict) or not isinstance(term.get("term"), str)
+        for term in left + right
+    ):
         return None
-    if [term["term"] for term in left] == [term["term"] for term in right]:
+    left_terms = [term["term"] for term in left]
+    right_terms = [term["term"] for term in right]
+    if left_terms == right_terms:
+        return None
+    if len(set(left_terms)) != size or len(set(right_terms)) != size:
         return None
     if any(
         not _numbers_equal(expected["score"], actual["score"])
         for expected, actual in zip(left, right)
     ):
+        return None
+    runs = []
+    position = 0
+    while position < size:
+        end = position + 1
+        while end < size and _numbers_equal(
+            left[end]["score"], left[position]["score"]
+        ):
+            end += 1
+        run_left = left_terms[position:end]
+        run_right = right_terms[position:end]
+        if run_left != run_right:
+            # A differing position outside a tie is the port's; inside a tie the
+            # reference must be the stub's code-point prefix of the union.
+            if len(run_left) < 2:
+                return None
+            union = sorted(set(run_left) | set(run_right))
+            if run_left != union[: len(run_left)]:
+                return None
+            runs.append(
+                {
+                    "positions": [position, end],
+                    "reference_only": sorted(set(run_left) - set(run_right)),
+                    "port_only": sorted(set(run_right) - set(run_left)),
+                }
+            )
+        position = end
+    if not runs:
         return None
     left_by_term = {term["term"]: term for term in left}
     right_by_term = {term["term"]: term for term in right}
@@ -557,20 +705,16 @@ def _collation(left, right):
     for term in left:
         score = float(term["score"])
         counts[score] = counts.get(score, 0) + 1
-    for expected, actual in zip(left, right):
-        if expected["term"] == actual["term"]:
-            continue
-        if counts.get(float(expected["score"]), 0) < 2:
-            return None
     return {
-        "reference": [term["term"] for term in left],
-        "port": [term["term"] for term in right],
+        "reference": left_terms,
+        "port": right_terms,
         "shared": sorted(shared),
         "reference_only": sorted(set(left_by_term) - set(right_by_term)),
         "port_only": sorted(set(right_by_term) - set(left_by_term)),
         "tie_scores": [
             repr(score) for score, count in sorted(counts.items()) if count > 1
         ],
+        "runs": runs,
     }
 
 
@@ -587,8 +731,8 @@ def _compare_queries_by_term(
 
     `term_rank` and `ranking_expression` are derived from the term order, which
     the `judge.reference_collation` row already reports; every record is
-    per-term, so what is compared here is independent of the permutation and of
-    a boundary tie's membership change.
+    per-term, so what is compared here is independent of the tied-run order and
+    of a cutoff tie's membership change.
     """
     item = retrieval_item("expansion_queries")
     coverage.record(item, bool(expected) or bool(actual))
@@ -692,14 +836,19 @@ def _compare_trace(
                 shared_terms=collation["shared"],
                 reference_only_terms=collation["reference_only"],
                 port_only_terms=collation["port_only"],
+                tie_runs=collation["runs"],
                 anchor="golden/manifest.json pyuca 9.0.0; Gate B sortkeys",
             )
-        fields = RETRIEVAL_FIELDS if left["kind"] == "retrieval" else JUDGE_FIELDS
+        # The keys the records actually carry, not a hand-maintained list: a
+        # field a driver starts emitting is compared (against `MISSING_VALUE`
+        # when only one side has it) even before it is named in the table.
+        fields = list(left["record"])
+        fields.extend(key for key in right["record"] if key not in left["record"])
         for field in fields:
             if collation is not None and field in ("terms", "term_scores"):
-                # The permutation is the recorded reference-side substitution;
-                # `_collation` proved every shared term's values agree and that
-                # only tied positions moved.
+                # The tied-run difference is the recorded reference-side
+                # substitution; `_collation` proved the reference's terms are
+                # the code-point prefix and every shared term's values agree.
                 continue
             if collation is not None and field == "expansion_queries":
                 _compare_queries_by_term(

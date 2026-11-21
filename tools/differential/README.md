@@ -164,9 +164,18 @@ hide an ordering difference.
 | `candidate` | rank, chunk id, document id, hop, `jev_score`, `fusion_score`, `previous_jev_score` |
 | `trace.retrieval` | position in the trace, the `RetrievalTrace` as compact JSON |
 | `trace.judge` | position in the trace, the `JudgeTrace` as compact JSON |
+| `judge.pool.ids` | hop, the ordered chunk ids the judge was handed |
+| `judge.pool.values` | hop, the `jev_score` each pooled id carried (`null` before a round scored it) |
+| `judge.evidence.records` | hop, the evidence list as received: `id`, `title`, `jev_score`, `previous_jev_score` |
 | `usage` | requests, judgments, input/output tokens, batch count |
 | `algorithm` | `"SAG2"` |
 | `error` | error class, detail |
+
+The pool and evidence rows are recorded by `ParityJudge` itself, because
+`JudgeTrace.scores` is `ranked(retained)`: without them the pool order, the
+value a duplicate kept in `merged_pool`, and the hop-2 `previous_jev_score`
+attach (which never reaches a final candidate) would be unobservable.  The dump
+emits one row set per judge round and refuses a round/trace mismatch.
 
 The matrix is `--max-hops` (default `0,1,2`) × two parameter sets × the seeds.
 The first set is the reference's own `candidate_k`/`seed_k`/
@@ -180,10 +189,16 @@ The corpus premise is checked before the reference runs: the port dump's
 `# corpus_fingerprint` is the first field of the index's `metadata.signature`,
 and it must equal the sha256 of the corpus both builds used.  A mismatch is a
 `judge.corpus_fingerprint` divergence and that configuration's reference run is
-skipped, because two different corpora cannot be compared.
+skipped, because two different corpora cannot be compared.  The reference
+surface carries its own index's fingerprint; it is checked after that run and
+before the comparison, so a reference whose index certifies another corpus is
+reported instead of compared.  (Only the port premise can skip a run; the
+reference dump must happen before its own fingerprint can be read.)
 
 Compared items (`compare_judge.py`): `baseline` ids/documents, the final
 `candidates` (order, ids, document ids, hops, and every score by `f64` bits),
+the judge's own input (`judge.pool.ids`, `judge.pool.values` and
+`judge.evidence.records`, including the hop-2 `previous_jev_score` attach),
 every `RetrievalTrace` field, every `JudgeTrace` field, `usage`, `algorithm`, the
 parameter header, the corpus fingerprint and the error identity.  Counts are
 length diagnostics of sequences the comparator compares element by element.
@@ -195,10 +210,22 @@ a value one ULP away still differs by bits.
 A port error is one `judge.error` divergence unless both sides failed with the
 same identity; a reference-only failure is `judge.reference_error` and fails the
 run.  A run where a content-bearing item only compared empty lists is refused,
-like the query stage.  As in the query stage, a tied expansion-term permutation
-that the reference's absent `pyuca` produces is recorded as reference-side
+like the query stage — including a stage that ran and compared nothing at all
+(every query failing identically).  `judge.candidates.previous_jev_scores` is
+compared but not coverage-tracked: every final candidate is a post-judge object,
+so the field is `null` on both sides, and the attach is the evidence item.
+
+The reference's absent `pyuca` makes its driver sort expansion terms with the
+code-point stub.  A difference is recorded as reference-side
 `judge.reference_collation` (the port's DUCET order is the correct one; Gate B's
-`sortkeys` fixtures are the collation evidence), never as a port divergence.
+`sortkeys` fixtures are the collation evidence), never as a port divergence,
+only when the reference's terms inside each tied-score run are the
+code-point-sorted prefix of that run's union of both sides' terms.  That is
+what the stub must select — including a membership change at the
+`expansion_term_limit` cutoff — and it rejects a substitution the stub could not
+have made.  A term that sorts after the reference's cutoff is indistinguishable
+from a legitimate DUCET pick without `pyuca`; the recorded row discloses that
+residual.
 
 ## Coverage boundary
 

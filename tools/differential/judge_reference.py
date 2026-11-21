@@ -28,6 +28,17 @@ both are equal (`sag2.py:641`), while the port's field is `f64`.  The
 comparator compares numbers by the bits of their value, so that difference is
 not a divergence; every id, count and string is still compared exactly.
 
+`ParityJudge` also records its own input — the ordered pool and each pooled
+id's carried `jev_score`, plus the evidence list with its hop-2
+`previous_jev_score` attach.  `search_sag2` exposes neither in its trace, and
+`JudgeTrace.scores` is the *ranked* view, so this is the only place the pool
+order and the duplicate-replace value can be observed.
+
+Only the documented failure classes (`RECORDED_ERRORS`) become the reference's
+error datum.  Anything else is a driver bug and raises `DriverBug`, which
+`run.py` reports as a harness failure (exit 3) instead of letting a bug on both
+sides read as agreement.
+
 `context` is pinned to `None`: the multi-turn branches are a separate plan row
 (`plans/judge-loop-parity.md` §6 B2-p5).
 """
@@ -37,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import sqlite3
 
 import query_reference
 from compare_query import COLLATOR_STUB
@@ -44,9 +56,32 @@ from compare_query import COLLATOR_STUB
 #: The `jev_model` both halves of the shared judge stamp.
 PARITY_MODEL = "parity-stub"
 
+#: The exceptions `search_sag2` raises for a *documented* search failure: the
+#: hop guard's `ValueError` (`sag2.py:942`), the index's sqlite errors and the
+#: `KeyError` its row lookups raise (`query_reference.error_identity` maps all
+#: three to a cross-implementation class).  Anything else is a driver bug: it
+#: aborts the run instead of becoming comparable error data, because a
+#: `TypeError` or `AttributeError` on both sides would otherwise read as
+#: agreement.
+RECORDED_ERRORS = (ValueError, KeyError, sqlite3.Error)
+
+
+class DriverBug(RuntimeError):
+    """The reference driver raised outside its documented error classes."""
+
 
 class ParityJudge:
-    """The shared judge: `score` only, no client construction, no network."""
+    """The shared judge: `score` only, no client construction, no network.
+
+    The judge also records what it was handed.  `search_sag2` only exposes the
+    pool through this call, and `JudgeTrace.scores` is the *ranked* view, so the
+    pool order, the value a duplicate kept and the evidence payload can only be
+    observed here.  `jev_score` presence follows the reference's own marker: a
+    candidate a previous round scored carries the key, a raw hit does not.
+    """
+
+    def __init__(self) -> None:
+        self.rounds: list[dict] = []
 
     async def score(
         self,
@@ -56,6 +91,24 @@ class ParityJudge:
         *,
         context: dict | None = None,
     ) -> tuple[list[dict], dict]:
+        self.rounds.append(
+            {
+                "ids": [candidate["id"] for candidate in candidates],
+                "values": [
+                    candidate["jev_score"] if "jev_score" in candidate else None
+                    for candidate in candidates
+                ],
+                "evidence": [
+                    {
+                        "id": candidate["id"],
+                        "title": candidate["title"],
+                        "jev_score": candidate.get("jev_score"),
+                        "previous_jev_score": candidate.get("previous_jev_score"),
+                    }
+                    for candidate in evidence
+                ],
+            }
+        )
         scored = []
         for candidate in candidates:
             text = candidate["title"] + "\n" + candidate["content"]
@@ -101,8 +154,8 @@ def collator_label() -> str:
     """The collator the reference sorted expansion terms with.
 
     `reference.py` installs the code-point stub when `pyuca` is absent, which
-    is what lets the comparator record a tie-order difference as the
-    reference-side substitution it is (`compare_judge._collation_only`).
+    is what lets the comparator record a tied-run difference as the
+    reference-side substitution it is (`compare_judge._collation`).
     """
     import pyuca
 
@@ -120,6 +173,9 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
         "baseline": [],
         "candidates": [],
         "trace": [],
+        "pool_ids": [],
+        "pool_values": [],
+        "evidence": [],
         "usage": None,
         "algorithm": None,
     }
@@ -136,9 +192,20 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
                 expansion_term_limit=config["expansion_term_limit"],
             )
         )
-    except Exception as error:  # noqa: BLE001 - the reference's own error is the datum
-        record["error"] = query_reference.error_identity(error)
+    except RECORDED_ERRORS as error:
+        # A documented search failure *is* the datum: the port's identity for
+        # the same failure is compared against it.
+        record["error"] = {
+            **query_reference.error_identity(error),
+            "reason": "search_sag2 raised a documented search error",
+        }
         return record
+    except Exception as error:  # noqa: BLE001 - re-raised as a driver bug
+        # A bug in this driver is not comparable data: if the port happened to
+        # raise the same class it would read as agreement.
+        raise DriverBug(
+            f"{qid}: the reference driver raised {type(error).__name__}: {error}"
+        ) from error
     record["baseline"] = [
         {"rank": rank, "id": candidate["id"], "document_id": candidate["document_id"]}
         for rank, candidate in enumerate(result["baseline"])
@@ -162,6 +229,21 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
         }
         for entry in result["trace"]
     ]
+    judge_hops = [
+        entry["record"]["hop"]
+        for entry in record["trace"]
+        if entry["kind"] == "judge"
+    ]
+    if judge_hops != list(range(len(judge_hops))):
+        raise DriverBug(f"{qid}: judge trace hops are not 0..n: {judge_hops!r}")
+    if len(judge.rounds) != len(judge_hops):
+        raise DriverBug(
+            f"{qid}: the judge scored {len(judge.rounds)} round(s), but the "
+            f"trace holds {len(judge_hops)} judge record(s)"
+        )
+    record["pool_ids"] = [round["ids"] for round in judge.rounds]
+    record["pool_values"] = [round["values"] for round in judge.rounds]
+    record["evidence"] = [round["evidence"] for round in judge.rounds]
     usage = result["jev_usage"]
     record["usage"] = {
         "requests": usage["requests"],

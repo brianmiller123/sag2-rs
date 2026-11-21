@@ -108,3 +108,63 @@ fn values_the_library_cannot_honour_are_usage_errors() {
         stderr(&refused)
     );
 }
+
+/// `search-dump` is a dev tool, but its flags are still a usage contract: a
+/// value the library would silently reinterpret must be exit 2 before any
+/// index is opened.  The parse runs first, so a missing index path suffices.
+#[test]
+fn search_dump_flag_values_are_usage_errors() {
+    let directory = scratch("search-dump");
+    let queries = queries(&directory);
+    let index = directory.join("missing.sqlite");
+    let queries = queries.to_str().expect("queries path");
+    let index = index.to_str().expect("index path");
+
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["--max-hops", "3"], "--max-hops must be 0, 1 or 2"),
+        (
+            vec!["--candidate-k", "0"],
+            "--candidate-k must be at least 1",
+        ),
+        (
+            vec!["--candidate-k", "9223372036854775808"],
+            "--candidate-k must be at most 9223372036854775807",
+        ),
+        (
+            vec!["--expansion-term-limit", "0"],
+            "--expansion-term-limit must be at least 1",
+        ),
+        (
+            vec!["--judge", "oracle"],
+            "--judge \"oracle\" is not available",
+        ),
+        (
+            vec!["--max-hops", "1", "--max-hops", "1"],
+            "--max-hops may be given only once",
+        ),
+    ];
+    for (extra, expected) in cases {
+        let mut arguments = vec![
+            "search-dump",
+            "--index",
+            index,
+            "--queries",
+            queries,
+            "--judge",
+            "parity",
+        ];
+        arguments.extend(extra.iter().copied());
+        let output = run(&arguments);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{arguments:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(expected),
+            "{arguments:?}: expected {expected:?} in {}",
+            stderr(&output)
+        );
+    }
+}

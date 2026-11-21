@@ -27,9 +27,19 @@
 //! | `candidate` | rank, chunk id, document id, hop, `jev_score`, `fusion_score`, `previous_jev_score` |
 //! | `trace.retrieval` | position in the trace, the [`RetrievalTrace`] as compact JSON |
 //! | `trace.judge` | position in the trace, the [`JudgeTrace`] as compact JSON |
+//! | `judge.pool.ids` | hop, the ordered chunk ids the judge was handed |
+//! | `judge.pool.values` | hop, the `jev_score` each pooled id carried (`null` before a round scored it) |
+//! | `judge.evidence.records` | hop, the evidence list as received: `id`, `title`, `jev_score`, `previous_jev_score` |
 //! | `usage` | requests, judgments, input_tokens, output_tokens, batch count |
 //! | `algorithm` | the result's `algorithm` |
 //! | `error` | error class, detail |
+//!
+//! The pool rows are the judge's own input, recorded inside [`ParityJudge`]:
+//! `JudgeTrace::scores` is `ranked(retained)`, so without them the pool order
+//! and the value a duplicate kept (`merged`/`merged_pool`) would be invisible.
+//! The evidence rows likewise carry the hop-2 `previous_jev_score` attach,
+//! which never reaches a final candidate.  One row set is emitted per judge
+//! round, in hop order, and the dump refuses a round/trace mismatch.
 //!
 //! Floats use `{:?}`, the shortest round-trip representation, and `null` marks
 //! an absent `previous_jev_score`.  A trace record is serialised with
@@ -46,21 +56,24 @@
 //! * `JudgeTrace` has no `stage` field, because the variant already names it;
 //!   the emitted JSON carries the reference's `"stage": "jev"`.
 //!
-//! `# corpus_fingerprint` is the first field of the index's
-//! `metadata.signature` (`["<sha256>",…]`, `signature.rs`).  The harness
-//! asserts it equals the reference index's fingerprint before comparing, so a
-//! dump can never describe a different corpus than the one it was built from.
+//! `# corpus_fingerprint` is `CorpusIndex::corpus_fingerprint()`: the first
+//! field of the index's `metadata.signature` (`["<sha256>",…]`,
+//! `signature.rs`), read from that index's own signature.  The harness asserts
+//! it equals the reference index's fingerprint before comparing, so a dump can
+//! never describe a different corpus than the one it was built from.
 
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use sag2_json::{compact_json, Object, Value};
 
 use sag2::{
     open_recorded, search, BatchDetail, Candidate, CorpusIndex, ExpansionQuery, ExpansionTerm,
     Judge, JudgeError, JudgeTrace, QueryMode, QueryOptions, RetrievalTrace, RoundUsage,
-    SearchContext, SearchError, SearchOptions, TraceEntry, Usage,
+    SearchContext, SearchError, SearchOptions, SearchResult, Selected, TraceEntry, TraceScore,
+    Usage,
 };
 
 use crate::dump::{emit, expansion_class, float, io_text, query_class};
@@ -74,9 +87,10 @@ pub(crate) const JUDGE_MODEL: &str = "parity-stub";
 const SEARCH_DUMP_USAGE: &str =
     "sag2-bench search-dump --index <path> --queries <tsv> --judge parity [options]\n\n\
 Emits TSV: `#` metadata, then one row per (query, item): `baseline`,\n\
-`candidate`, `trace.retrieval`, `trace.judge`, `usage`, `algorithm` or `error`.\n\
-The items and columns are documented in search_dump.rs.  Floats are written\n\
-with full precision (`{:?}`) and trace records as compact JSON.\n\n\
+`candidate`, `trace.retrieval`, `trace.judge`, `judge.pool.ids`,\n\
+`judge.pool.values`, `judge.evidence.records`, `usage`, `algorithm` or\n\
+`error`.  The items and columns are documented in search_dump.rs.  Floats are\n\
+written with full precision (`{:?}`) and records as compact JSON.\n\n\
 options:\n  \
 --index <path>                 existing index (from `build --keep` or `sag2-cli build`)\n  \
 --queries <tsv>                query set (`qid<TAB>query`, `#` comments skipped)\n  \
@@ -109,17 +123,83 @@ enum Parsed {
     Dump(Config),
 }
 
+/// One evidence entry exactly as the judge received it.
+///
+/// `jev_score` is `Some` only for an entry a previous round scored; the
+/// reference marks the same thing by the presence of its `jev_score` key.
+/// `previous_jev_score` is the hop-2 attach (`search.rs:496`), which never
+/// reaches a final candidate and is otherwise unobservable.
+#[derive(Debug)]
+struct EvidenceRecord {
+    id: i64,
+    title: String,
+    jev_score: Option<f64>,
+    previous_jev_score: Option<f64>,
+}
+
+/// One round exactly as the judge received it.
+///
+/// `pool_values` is the value each pooled id carried at hand-over — its
+/// `jev_score`, or `None` when no round had scored it yet — so a duplicate
+/// resolved to the carried (scored) object in `merged_pool` is distinguishable
+/// from one resolved to the raw `protected` object.
+#[derive(Debug)]
+struct RoundObservation {
+    pool_ids: Vec<i64>,
+    pool_values: Vec<Option<f64>>,
+    evidence: Vec<EvidenceRecord>,
+}
+
 /// The shared deterministic judge (`score` only, like the Python half).
-pub(crate) struct ParityJudge;
+///
+/// It also records its own input: [`JudgeTrace::scores`] is `ranked(retained)`,
+/// not the pool, and the evidence payload is not in the trace at all, so the
+/// dump reads the pool order, the duplicate-replace value and the evidence
+/// list from here.
+pub(crate) struct ParityJudge {
+    rounds: Mutex<Vec<RoundObservation>>,
+}
+
+impl ParityJudge {
+    fn new() -> Self {
+        ParityJudge {
+            rounds: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The rounds scored so far, in call order (one call per hop).
+    fn rounds(&self) -> std::sync::MutexGuard<'_, Vec<RoundObservation>> {
+        self.rounds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 impl Judge for ParityJudge {
     fn score(
         &self,
         _query: &str,
         candidates: &[Candidate],
-        _evidence: &[Candidate],
+        evidence: &[Candidate],
         _context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        self.rounds().push(RoundObservation {
+            pool_ids: candidates
+                .iter()
+                .map(|candidate| candidate.hit.id)
+                .collect(),
+            pool_values: candidates
+                .iter()
+                .map(|candidate| candidate.jev_model.is_some().then_some(candidate.jev_score))
+                .collect(),
+            evidence: evidence
+                .iter()
+                .map(|candidate| EvidenceRecord {
+                    id: candidate.hit.id,
+                    title: candidate.hit.title.clone(),
+                    jev_score: candidate.jev_model.is_some().then_some(candidate.jev_score),
+                    previous_jev_score: candidate.previous_jev_score,
+                })
+                .collect(),
+        });
         let mut scored = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let total: u64 = candidate
@@ -205,6 +285,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 if parsed == 0 {
                     return Err("--candidate-k must be at least 1".to_owned());
                 }
+                // SQLite takes a signed 64-bit LIMIT; above `i64::MAX` it
+                // wraps negative (unbounded), so reject the value at parse
+                // time like the sibling `query` and `dump` parsers.
+                if parsed > i64::MAX as usize {
+                    return Err(format!(
+                        "--candidate-k must be at most {} (SQLite's LIMIT is a signed 64-bit integer)",
+                        i64::MAX
+                    ));
+                }
                 set_once(&mut candidate_k, "--candidate-k", SEARCH_DUMP_USAGE, parsed)?;
             }
             "--seed-k" => {
@@ -271,11 +360,16 @@ fn execute(config: &Config) -> Result<(), String> {
         },
     )
     .map_err(|error| format!("cannot open {}: {error}", config.index.display()))?;
-    let fingerprint = corpus_fingerprint(index.signature())?;
+    let fingerprint = index.corpus_fingerprint().ok_or_else(|| {
+        format!(
+            "the index signature {:?} does not start with a corpus fingerprint",
+            index.signature()
+        )
+    })?;
 
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    header(&mut out, config, fingerprint)
+    header(&mut out, config, &fingerprint)
         .map_err(|error| format!("cannot write the dump: {error}"))?;
     for row in &rows {
         dump_query(&index, &mut out, config, &row.qid, &row.query)
@@ -283,19 +377,6 @@ fn execute(config: &Config) -> Result<(), String> {
     }
     out.flush()
         .map_err(|error| format!("cannot write the dump: {error}"))
-}
-
-/// The corpus fingerprint `metadata.signature` certifies (`signature.rs`).
-///
-/// A signature is `[<fingerprint>, <chunk_chars>, <schema>, <source_dir|null>,
-/// <chunk_policy>, …]`; the port writes it and the reference writes the same
-/// shape (`sag2.py:211-220`), so the first JSON string is the corpus sha256.
-fn corpus_fingerprint(signature: &str) -> Result<&str, String> {
-    let malformed =
-        || format!("the index signature {signature:?} does not start with a corpus fingerprint");
-    let rest = signature.strip_prefix("[\"").ok_or_else(malformed)?;
-    let end = rest.find('"').ok_or_else(malformed)?;
-    Ok(&rest[..end])
 }
 
 fn header(out: &mut impl Write, config: &Config, fingerprint: &str) -> io::Result<()> {
@@ -340,7 +421,8 @@ fn dump_query(
         context: None,
         query_mode: QueryMode::Lexical,
     };
-    let result = match search(index, &ParityJudge, query, &options) {
+    let judge = ParityJudge::new();
+    let result = match search(index, &judge, query, &options) {
         Ok(result) => result,
         Err(error) => {
             emit(
@@ -353,75 +435,212 @@ fn dump_query(
             return Ok(());
         }
     };
-    for (rank, candidate) in result.baseline.iter().enumerate() {
+    // Every `SearchResult` field is bound: a new one is a compile error here
+    // rather than a silently un-emitted observable.  `elapsed_ms` is the one
+    // excluded field (it is wall clock, not part of the compared surface).
+    let SearchResult {
+        candidates,
+        baseline,
+        trace,
+        usage,
+        elapsed_ms: _,
+        algorithm,
+    } = &result;
+    for (rank, candidate) in baseline.iter().enumerate() {
+        let Candidate {
+            hit,
+            hop: _,
+            fusion_score: _,
+            jev_score: _,
+            jev_model: _,
+            previous_jev_score: _,
+        } = candidate;
         emit(
             out,
             qid,
             "baseline",
             &[
                 rank.to_string(),
-                candidate.hit.id.to_string(),
-                candidate.hit.document_id.to_string(),
+                hit.id.to_string(),
+                hit.document_id.to_string(),
             ],
         )
         .map_err(io_text)?;
     }
-    for (rank, candidate) in result.candidates.iter().enumerate() {
+    for (rank, candidate) in candidates.iter().enumerate() {
+        let Candidate {
+            hit,
+            hop,
+            fusion_score,
+            jev_score,
+            jev_model: _,
+            previous_jev_score,
+        } = candidate;
         emit(
             out,
             qid,
             "candidate",
             &[
                 rank.to_string(),
-                candidate.hit.id.to_string(),
-                candidate.hit.document_id.to_string(),
-                candidate.hop.to_string(),
-                float(candidate.jev_score),
-                float(candidate.fusion_score),
-                match candidate.previous_jev_score {
-                    Some(score) => float(score),
+                hit.id.to_string(),
+                hit.document_id.to_string(),
+                hop.to_string(),
+                float(*jev_score),
+                float(*fusion_score),
+                match previous_jev_score {
+                    Some(score) => float(*score),
                     None => "null".to_owned(),
                 },
             ],
         )
         .map_err(io_text)?;
     }
-    for (position, entry) in result.trace.iter().enumerate() {
+    for (position, entry) in trace.iter().enumerate() {
         let (item, record) = match entry {
             TraceEntry::Retrieval(trace) => ("trace.retrieval", retrieval_json(trace)),
             TraceEntry::Judge(trace) => ("trace.judge", judge_json(trace)),
         };
         emit(out, qid, item, &[position.to_string(), record]).map_err(io_text)?;
     }
-    emit(out, qid, "usage", &usage_fields(&result.usage)).map_err(io_text)?;
-    emit(out, qid, "algorithm", &[result.algorithm.to_owned()]).map_err(io_text)?;
+    // The judge's own input, one row set per round.  The trace names each
+    // round's hop; a mismatch means the observation cannot be attributed.
+    let judge_hops: Vec<u32> = trace
+        .iter()
+        .filter_map(|entry| match entry {
+            TraceEntry::Judge(trace) => Some(trace.hop),
+            TraceEntry::Retrieval(_) => None,
+        })
+        .collect();
+    let rounds = judge.rounds();
+    if rounds.len() != judge_hops.len() {
+        return Err(format!(
+            "the judge scored {} round(s), but the trace holds {} judge record(s)",
+            rounds.len(),
+            judge_hops.len()
+        ));
+    }
+    for (hop, round) in judge_hops.iter().zip(rounds.iter()) {
+        let hop = hop.to_string();
+        emit(
+            out,
+            qid,
+            "judge.pool.ids",
+            &[hop.clone(), ids_json(&round.pool_ids)],
+        )
+        .map_err(io_text)?;
+        emit(
+            out,
+            qid,
+            "judge.pool.values",
+            &[hop.clone(), pool_values_json(&round.pool_values)],
+        )
+        .map_err(io_text)?;
+        emit(
+            out,
+            qid,
+            "judge.evidence.records",
+            &[hop, evidence_json(&round.evidence)],
+        )
+        .map_err(io_text)?;
+    }
+    drop(rounds);
+    emit(out, qid, "usage", &usage_fields(usage)).map_err(io_text)?;
+    emit(out, qid, "algorithm", &[algorithm.to_string()]).map_err(io_text)?;
     Ok(())
 }
 
+/// One integer list, as the compact JSON the reference's lists encode.
+fn ids_json(ids: &[i64]) -> String {
+    compact_json(&Value::Array(ids.iter().copied().map(Value::Int).collect()))
+}
+
+/// The pool's per-id carried value (`null` for an unscored entry).
+fn pool_values_json(values: &[Option<f64>]) -> String {
+    compact_json(&Value::Array(
+        values
+            .iter()
+            .map(|value| match value {
+                Some(score) => Value::Float(*score),
+                None => Value::Null,
+            })
+            .collect(),
+    ))
+}
+
+/// The evidence list, with the hop-2 `previous_jev_score` payload.
+fn evidence_json(records: &[EvidenceRecord]) -> String {
+    compact_json(&Value::Array(
+        records
+            .iter()
+            .map(|record| {
+                let mut object = Object::new();
+                object.insert("id", Value::Int(record.id));
+                object.insert("title", Value::Str(record.title.clone()));
+                object.insert(
+                    "jev_score",
+                    match record.jev_score {
+                        Some(score) => Value::Float(score),
+                        None => Value::Null,
+                    },
+                );
+                object.insert(
+                    "previous_jev_score",
+                    match record.previous_jev_score {
+                        Some(score) => Value::Float(score),
+                        None => Value::Null,
+                    },
+                );
+                Value::Object(object)
+            })
+            .collect(),
+    ))
+}
+
 fn usage_fields(usage: &Usage) -> Vec<String> {
+    // The `batches` vector is deliberately collapsed to its count: batching is
+    // a plan non-goal, and `JudgeTrace::batches` (the per-round detail) is
+    // compared.  Listing `batches` keeps a new `Usage` field a compile error.
+    let Usage {
+        requests,
+        judgments,
+        input_tokens,
+        output_tokens,
+        batches,
+    } = usage;
     vec![
-        usage.requests.to_string(),
-        usage.judgments.to_string(),
-        usage.input_tokens.to_string(),
-        usage.output_tokens.to_string(),
-        usage.batches.len().to_string(),
+        requests.to_string(),
+        judgments.to_string(),
+        input_tokens.to_string(),
+        output_tokens.to_string(),
+        batches.len().to_string(),
     ]
 }
 
 /// One `RetrievalTrace`, in the reference dict's key order (`sag2.py:969-980`).
 ///
+/// The pattern lists every field, so adding one to `RetrievalTrace` stops this
+/// dump compiling instead of silently dropping it from the compared surface.
 /// `term_scores` omits `ExpansionTerm::idf` because the reference's
 /// `expansion_terms` record never carries it; see the module docs.
 fn retrieval_json(trace: &RetrievalTrace) -> String {
+    let RetrievalTrace {
+        stage,
+        hop,
+        count,
+        candidate_document_ids,
+        candidate_ids,
+        terms,
+        term_scores,
+        expansion_queries,
+    } = trace;
     let mut object = Object::new();
-    object.insert("stage", Value::Str(trace.stage.to_owned()));
-    object.insert("hop", Value::Int(i64::from(trace.hop)));
-    object.insert("count", Value::Int(as_int(trace.count)));
+    object.insert("stage", Value::Str(stage.to_string()));
+    object.insert("hop", Value::Int(i64::from(*hop)));
+    object.insert("count", Value::Int(as_int(*count)));
     object.insert(
         "candidate_document_ids",
         Value::Array(
-            trace
-                .candidate_document_ids
+            candidate_document_ids
                 .iter()
                 .copied()
                 .map(Value::Int)
@@ -430,54 +649,56 @@ fn retrieval_json(trace: &RetrievalTrace) -> String {
     );
     object.insert(
         "candidate_ids",
-        Value::Array(
-            trace
-                .candidate_ids
-                .iter()
-                .copied()
-                .map(Value::Int)
-                .collect(),
-        ),
+        Value::Array(candidate_ids.iter().copied().map(Value::Int).collect()),
     );
     object.insert(
         "terms",
-        Value::Array(
-            trace
-                .terms
-                .iter()
-                .map(|term| Value::Str(term.clone()))
-                .collect(),
-        ),
+        Value::Array(terms.iter().map(|term| Value::Str(term.clone())).collect()),
     );
     object.insert(
         "term_scores",
-        Value::Array(trace.term_scores.iter().map(term_json).collect()),
+        Value::Array(term_scores.iter().map(term_json).collect()),
     );
     object.insert(
         "expansion_queries",
-        Value::Array(trace.expansion_queries.iter().map(query_json).collect()),
+        Value::Array(expansion_queries.iter().map(query_json).collect()),
     );
     compact_json(&Value::Object(object))
 }
 
 /// One `term_scores` entry (`sag2.py:647-660`, then `:656`'s scored record).
+///
+/// `idf` is bound explicitly to `_`: it is the one field the reference record
+/// does not carry, and the omission is deliberate (see the module docs).  A new
+/// `ExpansionTerm` field still fails the pattern.
 fn term_json(term: &ExpansionTerm) -> Value {
+    let ExpansionTerm {
+        term,
+        score,
+        unweighted_score,
+        seed_weight,
+        seed_jev_score,
+        idf: _,
+        term_frequency,
+        document_frequency,
+        query_context_score,
+        seed_document_id,
+        kind,
+        name,
+    } = term;
     let mut object = Object::new();
-    object.insert("term", Value::Str(term.term.clone()));
-    object.insert("score", Value::Float(term.score));
-    object.insert("unweighted_score", Value::Float(term.unweighted_score));
-    object.insert("seed_weight", Value::Float(term.seed_weight));
-    object.insert("seed_jev_score", Value::Float(term.seed_jev_score));
-    object.insert("term_frequency", Value::Int(term.term_frequency));
-    object.insert("document_frequency", Value::Int(term.document_frequency));
-    object.insert(
-        "query_context_score",
-        Value::Float(term.query_context_score),
-    );
-    object.insert("seed_document_id", Value::Int(term.seed_document_id));
-    object.insert("kind", Value::Str(term.kind.as_str().to_owned()));
+    object.insert("term", Value::Str(term.clone()));
+    object.insert("score", Value::Float(*score));
+    object.insert("unweighted_score", Value::Float(*unweighted_score));
+    object.insert("seed_weight", Value::Float(*seed_weight));
+    object.insert("seed_jev_score", Value::Float(*seed_jev_score));
+    object.insert("term_frequency", Value::Int(*term_frequency));
+    object.insert("document_frequency", Value::Int(*document_frequency));
+    object.insert("query_context_score", Value::Float(*query_context_score));
+    object.insert("seed_document_id", Value::Int(*seed_document_id));
+    object.insert("kind", Value::Str(kind.as_str().to_owned()));
     // The reference adds the key only for name-phrase terms (`sag2.py:659`).
-    if let Some(name) = &term.name {
+    if let Some(name) = name {
         object.insert("name", Value::Str(name.clone()));
     }
     Value::Object(object)
@@ -485,30 +706,37 @@ fn term_json(term: &ExpansionTerm) -> Value {
 
 /// One `expansion_queries` entry (`sag2.py:723-733`).
 fn query_json(query: &ExpansionQuery) -> Value {
+    let ExpansionQuery {
+        term,
+        term_rank,
+        kind,
+        match_expression,
+        ranking_expression,
+        retrieved_count,
+        selected,
+    } = query;
     let mut object = Object::new();
-    object.insert("term", Value::Str(query.term.clone()));
-    object.insert("term_rank", Value::Int(as_int(query.term_rank)));
-    object.insert("kind", Value::Str(query.kind.as_str().to_owned()));
-    object.insert(
-        "match_expression",
-        Value::Str(query.match_expression.clone()),
-    );
-    object.insert(
-        "ranking_expression",
-        Value::Str(query.ranking_expression.clone()),
-    );
-    object.insert("retrieved_count", Value::Int(as_int(query.retrieved_count)));
+    object.insert("term", Value::Str(term.clone()));
+    object.insert("term_rank", Value::Int(as_int(*term_rank)));
+    object.insert("kind", Value::Str(kind.as_str().to_owned()));
+    object.insert("match_expression", Value::Str(match_expression.clone()));
+    object.insert("ranking_expression", Value::Str(ranking_expression.clone()));
+    object.insert("retrieved_count", Value::Int(as_int(*retrieved_count)));
     object.insert(
         "selected",
         Value::Array(
-            query
-                .selected
+            selected
                 .iter()
                 .map(|selected| {
+                    let Selected {
+                        document_id,
+                        bm25_rank,
+                        bm25_score,
+                    } = selected;
                     let mut entry = Object::new();
-                    entry.insert("document_id", Value::Int(selected.document_id));
-                    entry.insert("bm25_rank", Value::Int(as_int(selected.bm25_rank)));
-                    entry.insert("bm25_score", Value::Float(selected.bm25_score));
+                    entry.insert("document_id", Value::Int(*document_id));
+                    entry.insert("bm25_rank", Value::Int(as_int(*bm25_rank)));
+                    entry.insert("bm25_score", Value::Float(*bm25_score));
                     Value::Object(entry)
                 })
                 .collect(),
@@ -518,33 +746,45 @@ fn query_json(query: &ExpansionQuery) -> Value {
 }
 
 /// One `JudgeTrace` (`sag2.py:1014-1031`), with the variant's implicit stage.
+///
+/// The pattern lists every field, so a new `JudgeTrace` field is a compile
+/// error here rather than a silent gap in the comparison.
 fn judge_json(trace: &JudgeTrace) -> String {
+    let JudgeTrace {
+        hop,
+        count,
+        carried_seed_count,
+        protected_bm25_count,
+        evidence_ids,
+        scores,
+        batches,
+    } = trace;
     let mut object = Object::new();
     object.insert("stage", Value::Str("jev".to_owned()));
-    object.insert("hop", Value::Int(i64::from(trace.hop)));
-    object.insert("count", Value::Int(as_int(trace.count)));
+    object.insert("hop", Value::Int(i64::from(*hop)));
+    object.insert("count", Value::Int(as_int(*count)));
     object.insert(
         "carried_seed_count",
-        Value::Int(as_int(trace.carried_seed_count)),
+        Value::Int(as_int(*carried_seed_count)),
     );
     object.insert(
         "protected_bm25_count",
-        Value::Int(as_int(trace.protected_bm25_count)),
+        Value::Int(as_int(*protected_bm25_count)),
     );
     object.insert(
         "evidence_ids",
-        Value::Array(trace.evidence_ids.iter().copied().map(Value::Int).collect()),
+        Value::Array(evidence_ids.iter().copied().map(Value::Int).collect()),
     );
     object.insert(
         "scores",
         Value::Array(
-            trace
-                .scores
+            scores
                 .iter()
                 .map(|score| {
+                    let TraceScore { id, score } = score;
                     let mut entry = Object::new();
-                    entry.insert("id", Value::Int(score.id));
-                    entry.insert("score", Value::Float(score.score));
+                    entry.insert("id", Value::Int(*id));
+                    entry.insert("score", Value::Float(*score));
                     Value::Object(entry)
                 })
                 .collect(),
@@ -552,34 +792,36 @@ fn judge_json(trace: &JudgeTrace) -> String {
     );
     object.insert(
         "batches",
-        Value::Array(trace.batches.iter().map(batch_json).collect()),
+        Value::Array(batches.iter().map(batch_json).collect()),
     );
     compact_json(&Value::Object(object))
 }
 
-/// One batch detail (`sag2.py:904-913`).
+/// One batch detail (`sag2.py:904-913`); the pattern is exhaustive for the
+/// same reason as [`judge_json`].
 fn batch_json(detail: &BatchDetail) -> Value {
+    let BatchDetail {
+        candidate_count,
+        estimated_input_tokens,
+        request_attempts,
+        http_attempts,
+        failed_attempts,
+        input_tokens,
+        output_tokens,
+        model,
+    } = detail;
     let mut object = Object::new();
-    object.insert(
-        "candidate_count",
-        Value::Int(as_int(detail.candidate_count)),
-    );
+    object.insert("candidate_count", Value::Int(as_int(*candidate_count)));
     object.insert(
         "estimated_input_tokens",
-        Value::Int(as_int(detail.estimated_input_tokens)),
+        Value::Int(as_int(*estimated_input_tokens)),
     );
-    object.insert(
-        "request_attempts",
-        Value::Int(as_int(detail.request_attempts)),
-    );
-    object.insert("http_attempts", Value::Int(as_int(detail.http_attempts)));
-    object.insert(
-        "failed_attempts",
-        Value::Object(detail.failed_attempts.clone()),
-    );
-    object.insert("input_tokens", Value::Int(as_int(detail.input_tokens)));
-    object.insert("output_tokens", Value::Int(as_int(detail.output_tokens)));
-    object.insert("model", Value::Str(detail.model.clone()));
+    object.insert("request_attempts", Value::Int(as_int(*request_attempts)));
+    object.insert("http_attempts", Value::Int(as_int(*http_attempts)));
+    object.insert("failed_attempts", Value::Object(failed_attempts.clone()));
+    object.insert("input_tokens", Value::Int(as_int(*input_tokens)));
+    object.insert("output_tokens", Value::Int(as_int(*output_tokens)));
+    object.insert("model", Value::Str(model.clone()));
     Value::Object(object)
 }
 

@@ -65,6 +65,19 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
+/// The corpus fingerprint a validated `stored` signature certifies.
+///
+/// The signature is `compact_json([fingerprint, …])`, so the fingerprint is its
+/// first element.  `None` when `stored` is not a JSON array whose first element
+/// is a string; [`open`](crate::open) rejects such a signature, so an index
+/// that opened always has one.  Callers read the fingerprint through
+/// [`CorpusIndex::corpus_fingerprint`](crate::CorpusIndex::corpus_fingerprint)
+/// so the layout is parsed in one place.
+pub fn fingerprint(stored: &str) -> Option<String> {
+    let fields = serde_json::from_str::<Vec<serde_json::Value>>(stored).ok()?;
+    fields.first()?.as_str().map(str::to_owned)
+}
+
 /// Whether `stored` has the shape [`signature`] produces.
 ///
 /// A signature is a JSON array of `[fingerprint, chunk_chars, index_schema,
@@ -112,7 +125,7 @@ pub fn changed_field(expected: &str, stored: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_field, has_expected_format, signature, CHUNK_POLICY};
+    use super::{changed_field, fingerprint, has_expected_format, signature, CHUNK_POLICY};
 
     #[test]
     fn matches_the_reference_signature_bytes() {
@@ -194,6 +207,19 @@ mod tests {
         assert!(has_expected_format(
             "[\"other\",10000,4,null,\"desktop-sentences-v1\",\"plain-text-default\"]"
         ));
+    }
+
+    #[test]
+    fn the_fingerprint_is_the_first_signature_field() {
+        let stored = signature("abc123", 2200, None);
+        assert_eq!(fingerprint(&stored).as_deref(), Some("abc123"));
+        assert_eq!(
+            fingerprint("[\"deadbeef\",2200,5,null,\"p\"]").as_deref(),
+            Some("deadbeef")
+        );
+        for malformed in ["", "not-json", "{}", "[]", "[1,2200,5]"] {
+            assert_eq!(fingerprint(malformed), None, "{malformed}");
+        }
     }
 
     #[test]
