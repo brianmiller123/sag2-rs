@@ -204,11 +204,21 @@ def _error(payload: list[str]) -> dict:
 
 
 def parse(text: str, queries: dict[str, str] | None = None) -> dict:
-    """Parse the dump TSV into `{"queries": {qid: record}, "meta": header}`."""
+    """Parse the dump TSV into `{"queries": {qid: record}, "meta": header}`.
+
+    Rows are split on `"\n"` — never `str.splitlines()`.  A `--context` run
+    records the judge state, which carries caller text verbatim
+    (`previous_decisions`, `retrieval_history`, `original_question`, passage
+    text), and `compact_json` leaves U+0085, U+2028 and U+2029 literal.
+    `splitlines()` breaks on those three code points (and on U+000B/U+000C),
+    turning one row into fragments; the dump's own escape only encodes `\\`,
+    `\\t`, `\\n` and `\\r`, so `"\n"` is the only row separator that cannot
+    appear inside a field.
+    """
     records: dict[str, dict] = {}
     meta: dict[str, str] = {}
     queries = queries or {}
-    for line in text.splitlines():
+    for line in text.split("\n"):
         if not line:
             continue
         if line.startswith("#"):

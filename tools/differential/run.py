@@ -53,7 +53,7 @@ the stub must select, including at the `expansion_term_limit` cutoff); any other
 substitution stays a port divergence.  `--with-judge` defaults off.
 
 `--with-context` runs the multi-turn matrix of `plans/context-parity.md` §4:
-eight context cells plus one real turn-1 -> turn-2 chain on one query.  Each
+ten context cells plus one real turn-1 -> turn-2 chain on one query.  Each
 cell's context is a `search-dump --context` file, handed unchanged to the
 reference's `search_sag2(context=...)`.  Both halves run their production
 payload builder (the reference's real `JevClient.score`, the port's real
@@ -1477,7 +1477,7 @@ def main(argv=None) -> int:
         "--with-context",
         action="store_true",
         help=(
-            "also compare the multi-turn `context` matrix (eight cells plus one "
+            "also compare the multi-turn `context` matrix (ten cells plus one "
             "real turn-1 -> turn-2 chain) with both sides running their real "
             "payload builder; off by default"
         ),

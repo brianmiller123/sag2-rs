@@ -47,6 +47,7 @@ sys.path.insert(0, str(HERE))
 import ci_check  # noqa: E402  - local module after the path insert
 import compare_judge  # noqa: E402
 import compare_query  # noqa: E402
+import contexts  # noqa: E402
 
 GOLDEN = HERE / "golden"
 
@@ -104,17 +105,19 @@ class GoldenSurfaces:
 
     def chain_lookup(self):
         """The lookup the chain's turn-1 derivation needs, from the committed
-        evidence objects (the checker's index is faked away here)."""
+        evidence objects (the checker's index is faked away here).
+
+        The evidence objects are the caller's full candidate objects, so their
+        `chunks` columns are exactly the ones the derivation reads back; the
+        loop's `hop`/`fusion_score`/`jev_score` are re-attached from the
+        record, matching `contexts._returned_candidate`.
+        """
         cell = next(
             cell for cell in self.context_stage["cells"] if cell["name"] == "chain"
         )
         rows = {
             entry["id"]: {
-                "id": entry["id"],
-                "document_id": entry.get("document_id", 0),
-                "title": entry["title"],
-                "heading": entry.get("heading", ""),
-                "content": entry["content"],
+                column: entry[column] for column in contexts.CHUNK_COLUMNS
             }
             for entry in cell["context"]["evidence"]
         }
@@ -467,6 +470,32 @@ class MutationTest(unittest.TestCase):
         self.assertIn("DIVERGENCE judge.payload.state", output)
         self.assertIn("DIVERGENCE judge.payload.state_sha256", output)
 
+    def test_a_drifted_turn_one_names_the_chain_row(self) -> None:
+        # A reversed turn-1 candidate order is a real turn-1 drift: the chain's
+        # derived context then differs from the committed one, and the checker
+        # must name `context.chain` instead of aborting on an unorderable row.
+        def mutate(queries):
+            record = queries[self.surfaces.qid]
+            record["candidates"].reverse()
+
+        code, output = self.run_context_mutation("none", mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE context.chain", output)
+        self.assertNotIn("HARNESS:", output)
+
+    def test_the_golden_pins_the_unicode_separator_state(self) -> None:
+        # The state carries U+0085/U+2028/U+2029 literally (`compact_json`
+        # leaves them), so a live `ci_check` run exercises the row reader on
+        # them: the state row must stay one row.
+        cell = next(
+            cell
+            for cell in self.surfaces.context_stage["cells"]
+            if cell["name"] == "context-shapes"
+        )
+        state = cell["queries"][self.surfaces.qid]["payloads"][0]["state"]
+        for character in ("\u0085", "\u2028", "\u2029"):
+            self.assertIn(character, state)
+
 
 class GoldenValidationTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -710,6 +739,69 @@ class GoldenValidationTest(unittest.TestCase):
             lambda m, g: self.edit_context(g, edit), rehash=True
         )
         self.assert_refused(code, output, "no longer exercises its branches")
+
+    def test_a_context_cell_losing_its_shape_exits_three(self) -> None:
+        def drop_duplicate(document):
+            cell = next(
+                cell
+                for cell in document["cells"]
+                if cell["name"] == "context-shapes"
+            )
+            cell["context"]["evidence"].pop()
+
+        code, output = self.mutate(
+            lambda m, g: self.edit_context(g, drop_duplicate), rehash=True
+        )
+        self.assert_refused(code, output, "duplicate context id")
+
+    def test_a_context_cell_dropping_below_candidate_k_exits_three(self) -> None:
+        def shrink(document):
+            cell = next(
+                cell
+                for cell in document["cells"]
+                if cell["name"] == "context-shapes"
+            )
+            entries = cell["context"]["evidence"]
+            # The duplicate pair, the scored entry and the empty heading stay;
+            # the unique id count drops to three, below `candidate_k` 7.
+            cell["context"]["evidence"] = entries[:3] + [entries[-1]]
+
+        code, output = self.mutate(
+            lambda m, g: self.edit_context(g, shrink), rehash=True
+        )
+        self.assert_refused(code, output, "more than candidate_k")
+
+    def test_the_context_free_cell_may_not_record_payloads(self) -> None:
+        def edit(document):
+            cell = next(
+                cell for cell in document["cells"] if cell["name"] == "none"
+            )
+            record = cell["queries"][document["qid"]]
+            payload = {
+                "state": "{}",
+                "state_sha256": hashlib.sha256(b"{}").hexdigest(),
+                "questions": '{"candidate_1":{"type":"noul"}}',
+                "heading": [False],
+                "batches": [1],
+            }
+            # One payload per judge round keeps the length check quiet, so the
+            # context-free-cell guard is the assertion under test.
+            record["payloads"] = [dict(payload) for _ in record["pool_ids"]]
+
+        code, output = self.mutate(
+            lambda m, g: self.edit_context(g, edit), rehash=True
+        )
+        self.assert_refused(
+            code, output, "has no context but recorded payloads"
+        )
+
+    def test_an_over_budget_golden_exits_three(self) -> None:
+        golden = self.copy_golden()
+        path = golden / "reference" / "query.json"
+        path.write_bytes(path.read_bytes() + b" " * ci_check.SIZE_LIMIT)
+        self.rehash(golden)
+        code, output = self.run_golden(golden)
+        self.assert_refused(code, output, "byte budget")
 
     # -- provenance and counts ---------------------------------------------
 

@@ -4,19 +4,26 @@ Both halves of the judge differential must be handed the *same* context object,
 and CI must be able to replay it without the reference implementation.  This
 module is the single definition of that matrix:
 
-* [`build`] derives the eight cells of `plans/context-parity.md` §4 from a
+* [`build`] derives the eleven cells of `plans/context-parity.md` §4 from a
   context-free turn (`base`) of one query.  A cell's `context` is a plain dict
   in `agentic_sag2.py:73-85`'s shape, so `judge_reference` passes it straight to
   `search_sag2(context=...)` and `search-dump --context` reads the same bytes.
 * [`chain_context`] is the one *real* chain of §4: turn 1's returned candidates
-  become turn 2's `evidence`, and turn 1's trace ids become its
-  `search_history`/`previous_decisions`.  It is derived, never hand-written, so
-  a stale golden cannot pretend to be a multi-turn run.
+  become turn 2's `evidence` as the objects the caller kept, and turn 1's trace
+  ids become its `search_history`/`previous_decisions`.  It is derived, never
+  hand-written, so a stale golden cannot pretend to be a multi-turn run.
 * [`check_branches`] is the non-vacuity guard of §5: every cell must be
   present, each cell's state must contain/exclude the keys its branch forces,
   two cells' states must differ, a duplicate id must merge with the current
   round's value, `heading` must be both present and absent, and a context
-  evidence state must carry `previous_jev_score`.
+  evidence state must carry `previous_jev_score`.  The context-only shapes the
+  caller can produce but a round-reduced matrix would miss — an empty evidence
+  list under a non-empty history, a repeated id inside `context["evidence"]`, a
+  present-but-empty `heading`, a context entry carrying `previous_jev_score`,
+  more context entries than `candidate_k`, and `previous_decisions` values
+  carried verbatim — are declared by branch flags and proved from the cell's
+  own context, so a cell that stops carrying the shape is refused instead of
+  credited with agreement.
 
 A cell's state is read out of the record's `payloads` (one entry per judge hop;
 see `judge_port`/`judge_reference`).  The records themselves are not built here:
@@ -59,12 +66,30 @@ HISTORY_NOTE = (
 
 _MISSING = object()
 
+#: The `chunks` columns a returned candidate carries: `sag2.py`'s `retrieve`
+#: selects `SELECT *` and hands the row to the caller, so an `evidence` object
+#: built from these is the caller's object (`agentic_sag2.py:83` stores the
+#: returned candidates verbatim).  `heading` is always present, even when it is
+#: the empty string, and `full_doc`/`spans`/`characters`/`source_id` are the
+#: keys a port could start validating by mistake.
+CHUNK_COLUMNS = (
+    "id",
+    "document_id",
+    "title",
+    "heading",
+    "content",
+    "full_doc",
+    "spans",
+    "characters",
+    "source_id",
+)
+
 
 def lookup_from_index(path: Path):
-    """A `chunk_id -> {id, document_id, title, heading, content}` reader.
+    """A `chunk_id -> row` reader over every [`CHUNK_COLUMNS`] column.
 
     The differential's evidence objects are the chunks the turn actually
-    returned; a record only names their ids, so the text comes from the index
+    returned; a record only names their ids, so the row comes from the index
     both sides read.  `ci_check.py` uses the port's freshly built index, the
     harness uses the reference one.
     """
@@ -73,16 +98,8 @@ def lookup_from_index(path: Path):
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         rows = {
-            row[0]: {
-                "id": row[0],
-                "document_id": row[1],
-                "title": row[2],
-                "heading": row[3] or "",
-                "content": row[4],
-            }
-            for row in db.execute(
-                "SELECT id, document_id, title, heading, content FROM chunks"
-            )
+            row[0]: dict(zip(CHUNK_COLUMNS, row))
+            for row in db.execute(f"SELECT {', '.join(CHUNK_COLUMNS)} FROM chunks")
         }
     finally:
         db.close()
@@ -298,6 +315,94 @@ def build(base: dict, lookup, query: str) -> list[dict]:
         ],
     }
 
+    # --- history-empty-evidence: the history branch with no context evidence.
+    #
+    # The branch keys come from `search_history`, not from `evidence`
+    # (`sag2.py:836`), so an empty evidence list must still open it, and the
+    # merged list is then exactly the current round's evidence — a port that
+    # gated the branch on a non-empty evidence list would lose every history
+    # key here.
+    history_empty_evidence = {
+        **_base_context(query, base, lookup),
+        "evidence": [],
+    }
+
+    # --- context-shapes: the shapes only the real caller produces.
+    #
+    # One cell carries every intra-context shape the branch logic keeps: a
+    # repeated id (first position, last value), a `heading` key that is present
+    # but empty, a context entry with `previous_jev_score` (the merge drops
+    # it), more entries than `candidate_k` (neither side truncates context
+    # evidence), and `previous_decisions` values the state carries verbatim
+    # (`null`, booleans, floats, astral text and the U+0085/U+2028/U+2029 code
+    # points `compact_json` leaves literal — the reader's row split must
+    # survive them).
+    excluded: set[int] = set()
+    for record in _retrieval_records(base).values():
+        excluded.update(record.get("candidate_ids") or [])
+    for record in _judge_records(base).values():
+        excluded.update(record.get("evidence_ids") or [])
+    excluded.update(entry["id"] for entry in base.get("candidates") or [])
+    shapes = _context_only_ids(lookup, excluded, 9)
+    duplicate, scored, bare = shapes[0], shapes[1], shapes[2]
+    shape_evidence = [
+        _evidence(
+            duplicate,
+            lookup,
+            title="context dup first",
+            content="重复第一条",
+        ),
+        _evidence(
+            scored,
+            lookup,
+            title="context scored",
+            content="带评分的第一轮对象",
+        ),
+        _evidence(bare, lookup, title="context 空标题", content="空标题正文"),
+    ]
+    # A present-but-empty heading: both sides must omit the key.
+    shape_evidence[2]["heading"] = ""
+    # A context entry that carries the hop-2 attach: the merge must drop it.
+    shape_evidence[1]["previous_jev_score"] = 0.25
+    for position, chunk_id in enumerate(shapes[3:]):
+        shape_evidence.append(
+            _evidence(
+                chunk_id,
+                lookup,
+                title=f"context 形状 {position}",
+                content=f"形状正文 {position}",
+            )
+        )
+    # The repeated id, last value: the merged entry keeps position 0's slot and
+    # this object's title.
+    shape_evidence.append(
+        _evidence(duplicate, lookup, title="context dup second", content="重复第二条")
+    )
+    shape_decisions = [
+        {
+            "action": "search",
+            "query": query,
+            "confirmed_relations": [],
+            "unresolved_relations": [],
+            "score": 0.5,
+            "rank": 3,
+            "reviewed": True,
+            "missing": None,
+            "zero": -0.0,
+            "tiny": 1e-07,
+            "huge": 1e300,
+            "name": 'astral 𝐀𐐀😀 "q" \\ back \u0085 next \u2028 para \u2029 end',
+            "nested": {"z": None, "a": [True, 1.5, "内存"], "": "empty-key"},
+            "list": [None, "😀", 4],
+        }
+    ]
+    shapes_context = {
+        "original_question": query,
+        "search_history": _history(query, base),
+        "previous_decisions": shape_decisions,
+        "evidence": shape_evidence,
+    }
+
     # --- unicode: the state must carry the four marker classes verbatim.
     unicode_question = '哪个 𝐀𝐁𝐂 与 "引用" 的 反斜杠 \\ 以及 😀 内存 相关？'
     unicode_context = {
@@ -338,6 +443,8 @@ def build(base: dict, lookup, query: str) -> list[dict]:
         "merge-heading": merge_heading,
         "history": history_context,
         "hop2-score-note": history_context,
+        "history-empty-evidence": history_empty_evidence,
+        "context-shapes": shapes_context,
         "unicode": unicode_context,
         "chain": chain_context(base, lookup, query),
     }
@@ -467,6 +574,47 @@ def specs() -> list[dict]:
             },
         },
         {
+            "name": "history-empty-evidence",
+            "max_hops": 1,
+            "branch": {
+                # `search_history` alone opens the branch, so every history key
+                # must appear even though the context evidence list is empty.
+                "requires": [
+                    "original_question",
+                    "previously_retrieved_evidence",
+                    "current_search_query",
+                    "retrieval_history",
+                    "previous_decisions",
+                    "history_note",
+                ],
+                "excludes": [],
+                "context_evidence": "empty",
+                # With no context evidence the merged list is the current
+                # round's evidence, in its order (non-empty from hop 1 on).
+                "merged_equals_round": True,
+            },
+        },
+        {
+            "name": "context-shapes",
+            "max_hops": 0,
+            "branch": {
+                "requires": [
+                    "original_question",
+                    "previously_retrieved_evidence",
+                    "current_search_query",
+                    "retrieval_history",
+                    "previous_decisions",
+                    "history_note",
+                ],
+                "excludes": [],
+                "context_evidence": "over-candidate-k",
+                "context_duplicate": True,
+                "context_heading_empty": True,
+                "context_previous_score": True,
+                "decisions_verbatim": True,
+            },
+        },
+        {
             "name": "unicode",
             "max_hops": 0,
             "branch": {
@@ -509,22 +657,53 @@ def _context_only(lookup, exclude, *, heading: bool, query: str) -> int:
     )
 
 
+def _context_only_ids(lookup, exclude, count: int) -> list[int]:
+    """The first `count` index chunks outside `exclude`, in id order."""
+    ids = [chunk_id for chunk_id in lookup.ids if chunk_id not in exclude][:count]
+    if len(ids) < count:
+        raise ValueError(
+            f"the index holds {len(ids)} chunk(s) outside the round's evidence, "
+            f"the context shapes need {count}"
+        )
+    return ids
+
+
+def _returned_candidate(entry: dict, lookup) -> dict:
+    """One turn-1 candidate exactly as the caller's `evidence` dict holds it.
+
+    `agentic_sag2.py:83` stores `search_sag2`'s returned candidates verbatim,
+    so the object carries every [`CHUNK_COLUMNS`] column plus the loop's
+    `hop`/`fusion_score`/`jev_score`.  The BM25 `score` is the one returned
+    field the differential record does not keep (it is not part of the compared
+    surface), so it is the one key omitted here; every key the judge state
+    reads is the real one, including a `heading` key whose value is `""`.
+    """
+    row = lookup(entry["id"])
+    return {
+        **{column: row[column] for column in CHUNK_COLUMNS},
+        "hop": entry["hop"],
+        "fusion_score": entry["fusion_score"],
+        "jev_score": entry["jev_score"],
+    }
+
+
 def chain_context(base: dict, lookup, query: str) -> dict:
     """Turn 2's context built from turn 1's returned candidates (`§4` chain).
 
     `evidence` is turn 1's final candidate list in rank order, each object the
-    chunk the turn returned; `search_history` is turn 1's hop-0 retrieval, and
+    candidate `search_sag2` returned (`agentic_sag2.py:83` keeps those objects
+    as they are); `search_history` is turn 1's hop-0 retrieval, and
     `previous_decisions` cites a candidate by id — the shape
     `agentic_sag2.py:73-85` sends.
     """
-    candidates = [entry["id"] for entry in base.get("candidates") or []]
+    candidates = base.get("candidates") or []
     if not candidates:
         raise ValueError(f"{query!r}: the chain's turn 1 returned no candidate")
     return {
         "original_question": query,
         "search_history": _history(query, base),
         "previous_decisions": _decisions(query, base, lookup),
-        "evidence": [_evidence(chunk_id, lookup) for chunk_id in candidates],
+        "evidence": [_returned_candidate(entry, lookup) for entry in candidates],
     }
 
 
@@ -649,8 +828,10 @@ def check_branches(cells: list[dict], records: dict[str, dict]) -> dict:
         if not payloads:
             problems.append(f"cell {name!r} recorded no payload")
             continue
+        cell_states: list[dict] = []
         for hop in range(len(payloads)):
             state = _state(record, hop)
+            cell_states.append(state)
             states[f"{name}@{hop}"] = payloads[hop]["state"]
             last = hop == len(payloads) - 1
             required = list(branch.get("requires") or [])
@@ -693,6 +874,9 @@ def check_branches(cells: list[dict], records: dict[str, dict]) -> dict:
             merge = branch.get("merge")
             if merge and hop == merge["hop"]:
                 problems.extend(_check_merge(record, state, merge, measured))
+        problems.extend(
+            _check_context_shapes(cell, record, cell_states, measured)
+        )
         if branch.get("original_question_differs"):
             state = _state(record, 0)
             if state.get("original_question") == record.get("query"):
@@ -740,6 +924,183 @@ def check_branches(cells: list[dict], records: dict[str, dict]) -> dict:
     if problems:
         raise BranchError("; ".join(problems))
     return measured
+
+
+def _check_context_shapes(
+    cell: dict, record: dict, states: list[dict], measured: dict
+) -> list[str]:
+    """Prove the context-only shapes a cell declares, from its own context.
+
+    A state assertion alone cannot prove non-vacuity: a cell can lose the input
+    shape it was written for while every state assertion still passes.  Each
+    flag is therefore checked twice — the shape is present in the cell's
+    context, and every state of the cell kept the documented behaviour for that
+    shape.
+    """
+    problems: list[str] = []
+    branch = cell.get("branch") or {}
+    name = cell["name"]
+    context = cell.get("context") or {}
+    evidence = [
+        entry for entry in context.get("evidence") or [] if isinstance(entry, dict)
+    ]
+    ids = [entry.get("id") for entry in evidence]
+    last_by_id = {entry.get("id"): entry for entry in evidence}
+    merged_per_state = [
+        [
+            entry
+            for entry in state.get("previously_retrieved_evidence") or []
+            if isinstance(entry, dict)
+        ]
+        for state in states
+    ]
+
+    if branch.get("context_evidence") == "empty":
+        if evidence:
+            problems.append(
+                f"cell {name!r} declares an empty context evidence but carries "
+                f"{len(evidence)} entries"
+            )
+        else:
+            measured["empty_context_evidence"] = (
+                measured.get("empty_context_evidence", 0) + 1
+            )
+
+    if branch.get("context_evidence") == "over-candidate-k":
+        candidate_k = CONTEXT_CONFIG["candidate_k"]
+        if len(evidence) <= candidate_k:
+            problems.append(
+                f"cell {name!r} carries {len(evidence)} context entrie(s); the "
+                f"branch needs more than candidate_k {candidate_k}"
+            )
+        else:
+            measured["context_over_candidate_k"] = (
+                measured.get("context_over_candidate_k", 0) + 1
+            )
+
+    duplicates = sorted({entry_id for entry_id in ids if ids.count(entry_id) > 1})
+    if branch.get("context_duplicate"):
+        if not duplicates:
+            problems.append(
+                f"cell {name!r} declares a duplicate context id but carries none"
+            )
+        unique_ids = _unique(ids)
+        for entries in merged_per_state:
+            observed = [entry.get("passage_id") for entry in entries]
+            if observed[: len(unique_ids)] != unique_ids:
+                problems.append(
+                    f"cell {name!r} merged {observed}, not the context's "
+                    f"{unique_ids} (first position, last value)"
+                )
+                break
+        for entry_id in duplicates:
+            last = last_by_id[entry_id]
+            for entries in merged_per_state:
+                observed = [
+                    entry for entry in entries if entry.get("passage_id") == entry_id
+                ]
+                if len(observed) != 1:
+                    problems.append(
+                        f"cell {name!r} merged {len(observed)} entries for the "
+                        f"duplicate id {entry_id}"
+                    )
+                elif observed[0].get("title") != last.get("title"):
+                    problems.append(
+                        f"cell {name!r} kept {observed[0].get('title')!r} for the "
+                        f"duplicate id {entry_id}, not the last value "
+                        f"{last.get('title')!r}"
+                    )
+        measured["duplicate_ids"] = measured.get("duplicate_ids", 0) + len(duplicates)
+
+    if branch.get("context_heading_empty"):
+        empty = [
+            entry_id
+            for entry_id, entry in last_by_id.items()
+            if entry.get("heading") == ""
+        ]
+        if not empty:
+            problems.append(
+                f"cell {name!r} declares a present-but-empty context heading but "
+                "carries none"
+            )
+        for entry_id in empty:
+            for entries in merged_per_state:
+                observed = [
+                    entry for entry in entries if entry.get("passage_id") == entry_id
+                ]
+                if observed and "heading" in observed[0]:
+                    problems.append(
+                        f"cell {name!r} rendered heading {observed[0]['heading']!r} "
+                        f"for the empty-heading passage {entry_id}"
+                    )
+                    break
+        measured["empty_heading_entries"] = (
+            measured.get("empty_heading_entries", 0) + len(empty)
+        )
+
+    if branch.get("context_previous_score"):
+        scored = [entry for entry in evidence if "previous_jev_score" in entry]
+        if not scored:
+            problems.append(
+                f"cell {name!r} declares a context previous_jev_score but carries "
+                "none"
+            )
+        for entries in merged_per_state:
+            if any("previous_jev_score" in entry for entry in entries):
+                problems.append(
+                    f"cell {name!r} kept previous_jev_score through the merge"
+                )
+                break
+        measured["context_previous_scores"] = (
+            measured.get("context_previous_scores", 0) + len(scored)
+        )
+
+    if branch.get("decisions_verbatim"):
+        expected = json.dumps(
+            context.get("previous_decisions"),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        for state in states:
+            actual = json.dumps(
+                state.get("previous_decisions"),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            if actual != expected:
+                problems.append(
+                    f"cell {name!r} did not carry previous_decisions verbatim"
+                )
+                break
+        measured["verbatim_decision_states"] = (
+            measured.get("verbatim_decision_states", 0) + len(states)
+        )
+
+    if branch.get("merged_equals_round"):
+        non_empty = False
+        evidence_rounds = record.get("evidence") or []
+        for hop, entries in enumerate(merged_per_state):
+            round_ids = [
+                entry["id"]
+                for entry in (
+                    evidence_rounds[hop] if hop < len(evidence_rounds) else []
+                )
+            ]
+            non_empty = non_empty or bool(round_ids)
+            observed = [entry.get("passage_id") for entry in entries]
+            if observed != round_ids:
+                problems.append(
+                    f"cell {name!r} hop {hop} merged {observed}, not the round's "
+                    f"evidence {round_ids}"
+                )
+        if not non_empty:
+            problems.append(
+                f"cell {name!r} declares merged==round but no hop carried round "
+                "evidence"
+            )
+        measured["merged_equals_round"] = measured.get("merged_equals_round", 0) + 1
+
+    return problems
 
 
 def _check_merge(record: dict, state: dict, merge: dict, measured: dict) -> list[str]:

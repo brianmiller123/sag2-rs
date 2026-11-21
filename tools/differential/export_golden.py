@@ -269,9 +269,6 @@ REQUIRES_NULL_PATH = True
 # The `selectors` block's digest, and the manifest format `ci_check.py` reads.
 FORMAT = 2
 
-# The plan's size budget for the whole committed directory.
-SIZE_LIMIT = 500 * 1024
-
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -339,10 +336,15 @@ def selectors_digest(value: dict) -> str:
     return sha256(canonical.encode("utf-8"))
 
 
+def describe(root: Path, path: Path, data: bytes) -> dict:
+    """The manifest entry for one file (path relative to the golden root)."""
+    return {"path": path.relative_to(root).as_posix(), "bytes": len(data), "sha256": sha256(data)}
+
+
 def write(root: Path, path: Path, data: bytes) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
-    return {"path": path.relative_to(root).as_posix(), "bytes": len(data), "sha256": sha256(data)}
+    return describe(root, path, data)
 
 
 def labelled() -> list[tuple[str, str]]:
@@ -439,6 +441,7 @@ def main(argv=None) -> int:
     import judge_reference
     import query_reference
     import reference
+    from ci_check import SIZE_LIMIT  # noqa: E402  - the checker owns the budget
 
     sag2 = query_reference.import_query_reference(args.reference)
     rows = [dict(row) for row in CORPUS_ROWS]
@@ -676,30 +679,27 @@ def main(argv=None) -> int:
             }
         )
 
-        files = [
-            write(args.golden, args.golden / "corpus.jsonl", body),
-            write(args.golden, args.golden / "queries.tsv", queries_bytes()),
-            write(
-                args.golden,
+        planned = [
+            (args.golden / "corpus.jsonl", body),
+            (args.golden / "queries.tsv", queries_bytes()),
+            (
                 args.golden / "reference" / "build.json",
                 json_compact(build).encode("utf-8"),
             ),
-            write(
-                args.golden,
+            (
                 args.golden / "reference" / "query.json",
                 json_compact(query).encode("utf-8"),
             ),
-            write(
-                args.golden,
+            (
                 args.golden / "reference" / "judge.json",
                 json_compact(judge).encode("utf-8"),
             ),
-            write(
-                args.golden,
+            (
                 args.golden / "reference" / "context.json",
                 json_ordered(context_document).encode("utf-8"),
             ),
         ]
+        files = [describe(args.golden, path, data) for path, data in planned]
         manifest = {
             "format": FORMAT,
             "generator": "tools/differential/export_golden.py",
@@ -735,7 +735,18 @@ def main(argv=None) -> int:
             },
             "files": files,
         }
-        write(args.golden, args.golden / "manifest.json", json_text(manifest).encode("utf-8"))
+        manifest_bytes = json_text(manifest).encode("utf-8")
+        total = sum(entry["bytes"] for entry in files) + len(manifest_bytes)
+        if total > SIZE_LIMIT:
+            print(
+                f"export-golden: the golden would be {total} bytes, over the "
+                f"{SIZE_LIMIT}-byte budget; nothing was written",
+                file=sys.stderr,
+            )
+            return 3
+        for path, data in planned:
+            write(args.golden, path, data)
+        write(args.golden, args.golden / "manifest.json", manifest_bytes)
 
         keep = {entry["path"] for entry in files} | {"manifest.json"}
         removed = prune(args.golden, keep)
@@ -756,9 +767,6 @@ def main(argv=None) -> int:
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
-    total = sum(entry["bytes"] for entry in manifest["files"]) + len(
-        (args.golden / "manifest.json").read_bytes()
-    )
     print(f"export-golden: wrote {len(manifest['files'])} files, {total} bytes, to {args.golden}")
     for entry in manifest["files"]:
         print(f"  {entry['path']:<24} {entry['bytes']:>7}  {entry['sha256']}")
@@ -773,12 +781,6 @@ def main(argv=None) -> int:
         f"{branches['heading_present']}/{branches['heading_absent']}, "
         f"previous_jev_score states {branches['previous_jev_score_states']}"
     )
-    if total > SIZE_LIMIT:
-        print(
-            f"export-golden: the golden is {total} bytes, over the {SIZE_LIMIT}-byte budget",
-            file=sys.stderr,
-        )
-        return 3
     return 0
 
 

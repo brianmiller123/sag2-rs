@@ -650,12 +650,19 @@ def _excerpt(text: str, offset: int, before: int = 40, after: int = 60) -> str:
 
 
 def _text_difference(expected: str, actual: str) -> tuple[int, str, str]:
-    """The first differing byte offset and both windows around it."""
+    """The first differing byte offset and both windows around it.
+
+    The offset is a **UTF-8 byte offset** into the state string, matching the
+    `payload["state"]` bytes the wire carries (and the sha256 over them); the
+    windows are built from character indices because slicing bytes would cut a
+    multi-byte character.
+    """
     limit = min(len(expected), len(actual))
-    offset = 0
-    while offset < limit and expected[offset] == actual[offset]:
-        offset += 1
-    return offset, _excerpt(expected, offset), _excerpt(actual, offset)
+    index = 0
+    while index < limit and expected[index] == actual[index]:
+        index += 1
+    offset = len(expected[:index].encode("utf-8"))
+    return offset, _excerpt(expected, index), _excerpt(actual, index)
 
 
 def _compare_payloads(

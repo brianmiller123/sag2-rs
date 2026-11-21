@@ -307,10 +307,22 @@ strings, `heading` a string when present), `search_history` an array of objects
 whose `call` is an integer and whose `top20_ids` is an integer array, and
 `previous_decisions` an array.  A violation is a usage error (exit 2) raised
 **before the index is opened**.  Extra top-level keys — the real caller also
-sends `confirmed_relations` and `unresolved_relations` — are ignored, exactly
-as the reference's dict semantics ignore them.  Key order is preserved: a
+sends `confirmed_relations`/`unresolved_relations` — are ignored, exactly as
+the reference's dict semantics ignore them.  Key order is preserved: a
 duplicate key keeps its first position and its last value, like a Python
 `dict`, and integers stay integers (no `f64` round trip).
+
+Two input limits are the port's own, both usage errors (exit 2):
+
+* **JSON integers are `i64`.** `Value::Int` is 64-bit, so
+  `9223372036854775808` is refused with `integer <value> does not fit in 64
+  bits` where CPython's arbitrary-precision `int` would carry it into the
+  state.  Chunk ids, `call` counters and `top20_ids` are 64-bit ids, so the
+  narrowing is unreachable from `agentic_sag2.py`; it is a documented
+  divergence from the reference, not a silent one.
+* **Nesting is limited to 128 levels.** The reader is recursive, so deeper
+  input (including inside an ignored extra key) is refused as malformed JSON
+  instead of overflowing the stack.
 
 `--context` affects the judge only; the plain `dump` stage neither accepts nor
 reads it.
@@ -332,23 +344,37 @@ JSON in `reference/context.json`.
 | `merge-heading` | 1 | same, plus one headed and one bare context-only entry | both `heading` cases in the state |
 | `history` | 1 | non-empty history | `current_search_query`, `retrieval_history`, `previous_decisions`, `history_note` |
 | `hop2-score-note` | 2 | non-empty history | `evidence_score_note`; the hop-2 evidence records carry the transferred `previous_jev_score` |
+| `history-empty-evidence` | 1 | non-empty history, `evidence: []` | the history keys come from `search_history` alone; the merged list is exactly the current round's evidence (from hop 1 on) |
+| `context-shapes` | 0 | non-empty history; ten evidence entries: a repeated id, a present-but-empty `heading`, a `previous_jev_score`, nine unique ids (> `candidate_k` 7), and `previous_decisions` with `null`/bool/float/astral text/U+0085/U+2028/U+2029 | first position + last value for the repeat; the empty heading is omitted; `previous_jev_score` is dropped by the merge; nothing is truncated to `candidate_k`; `previous_decisions` is carried verbatim |
 | `unicode` | 0 | CJK/astral/quote/backslash in the question and evidence | those bytes survive verbatim in the state |
-| `chain` | 1 | derived from turn 1 | the real turn-1 → turn-2 link |
+| `chain` | 1 | derived from turn 1 | the real turn-1 → turn-2 link, with turn 1's full candidate objects |
 
 The chain runs turn 1 (`max_hops 2`, no context), takes its returned candidates
 as turn 2's `evidence` in rank order, and builds `search_history` from turn 1's
-hop-0 retrieval and `previous_decisions` citing a returned id.  In the harness
-the derivation happens in the run; in `ci_check.py` it is re-derived from the
-port's own `none` record and compared with the committed context as the
-`context.chain` row before it is used, so a port whose turn 1 drifted is named
-instead of being fed a context it never produced.
+hop-0 retrieval and `previous_decisions` citing a returned id.  `evidence` is
+the caller's object, not a reduced one: every `chunks` column the reference's
+`SELECT *` returns (`id`, `document_id`, `title`, `heading` — including `""` —
+`content`, `full_doc`, `spans`, `characters`, `source_id`) plus the loop's
+`hop`/`fusion_score`/`jev_score`.  The BM25 `score` is the one returned field
+the differential record does not keep (it is not part of the compared surface).
+In the harness the derivation happens in the run; in `ci_check.py` it is
+re-derived from the port's own `none` record and compared with the committed
+context as the `context.chain` row before it is used, so a port whose turn 1
+drifted is named instead of being fed a context it never produced.
 
-`contexts.check_branches` is the non-vacuity guard (exit 3): all nine cells
+`contexts.check_branches` is the non-vacuity guard (exit 3): all eleven cells
 must be present, each cell's state must contain/exclude the keys its branch
 forces, at least two states must differ, a duplicate id must be merged with the
 current round's value, `heading` must be present and absent, and a context
-evidence state must carry `previous_jev_score`.  The measured counts are stored
-in `reference/context.json` and re-checked on load.
+evidence state must carry `previous_jev_score`.  The context-only shapes a
+round-reduced matrix would miss are declared by branch flags and proved from
+the cell's own context: an empty evidence list under a non-empty history, a
+repeated id (first position, last value), a present-but-empty `heading`, a
+context entry carrying `previous_jev_score` (the merge must drop it), more
+context entries than `candidate_k`, and `previous_decisions` carried verbatim.
+A cell that loses the input shape it was written for is therefore refused
+instead of credited with agreement.  The measured counts are stored in
+`reference/context.json` and re-checked on load.
 
 ### Compared rows
 
@@ -365,10 +391,16 @@ keeps the Q-2 surface and the golden's byte budget):
 
 `compare_judge.py` compares, per hop: `judge.payload.count` (a length
 diagnostic), the state string byte for byte (a difference reports the first
-differing offset with both windows), its sha256, the question set as one exact
-compact-JSON string (key order and every question's bytes), and the
-`candidate_heading` flags.  Every existing row — pool, evidence, trace,
+differing **UTF-8 byte offset** with both windows), its sha256, the question set
+as one exact compact-JSON string (key order and every question's bytes), and
+the `candidate_heading` flags.  Every existing row — pool, evidence, trace,
 candidates, usage, algorithm, parameters, fingerprint — is kept.
+
+A dump row is split on `"\n"` only, never `str.splitlines()`: the state carries
+caller text verbatim, `compact_json` leaves U+0085, U+2028 and U+2029 literal,
+and Python's `splitlines()` breaks on those three code points (the dump's own
+escape only encodes `\\`, `\t`, `\n` and `\r`).  The golden's `context-shapes`
+cell carries all three, so every `ci_check` run exercises the reader on them.
 
 ### Not compared
 
@@ -527,7 +559,7 @@ sha256 and the directory's file set (a file the manifest does not list is exit
 provenance keys (`python`, `unicode`, `regex`, `sqlite`, `jieba`, the extension
 sha256s and the reference sources), builds the corpus with
 `sag2-cli build --index-workers 4`, runs `sag2-bench dump` and `search-dump`
-plus the nine `--context` cells, and replays the comparators' comparison
+plus the eleven `--context` cells, and replays the comparators' comparison
 functions (`compare.compare`, `compare_query.compare`,
 `compare_judge.compare`) plus the documented rejection
 of empty/whitespace title/text (exactly exit 3, the documented message, no

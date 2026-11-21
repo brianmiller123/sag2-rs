@@ -91,6 +91,12 @@ MANIFEST = "manifest.json"
 REPORT = "report.txt"
 FORMAT = 2
 
+#: The committed directory's byte budget (`plans/context-parity.md` §6).
+#: `export_golden.py` imports this before it writes anything, and
+#: `validate_files` re-asserts it on the committed tree, so a golden that grows
+#: past the budget is refused on both paths instead of only after a rewrite.
+SIZE_LIMIT = 500 * 1024
+
 # The expected run set, in code.  `export_golden.py` carries the same
 # parametrisation independently; the checker refuses a manifest that differs in
 # either direction, so a corrupted manifest cannot delete a committed stage.
@@ -349,6 +355,11 @@ def validate_files(root: Path, manifest: dict) -> dict[str, bytes]:
     if stale:
         raise GoldenError(
             f"the golden holds {len(stale)} file(s) the manifest does not list: {stale}"
+        )
+    total = sum(len(data) for data in payloads.values()) + (root / MANIFEST).stat().st_size
+    if total > SIZE_LIMIT:
+        raise GoldenError(
+            f"the golden is {total} bytes, over the {SIZE_LIMIT}-byte budget"
         )
     return payloads
 
@@ -1144,6 +1155,27 @@ def write_queries(path: Path, queries: list[tuple[str, str]]) -> None:
     path.write_text("".join(f"{qid}\t{query}\n" for qid, query in queries), encoding="utf-8")
 
 
+def _chain_evidence(context: dict | None) -> list[dict]:
+    """A chain context's evidence in order, as the printable drift row.
+
+    Order is the signal: turn 1's candidate order becomes turn 2's merged
+    evidence order, so a reversed turn 1 must be visible in the row.  The
+    projection also keeps the row JSON-printable — the evidence entries are
+    dicts, which Python 3 cannot order, so sorting them raises `TypeError`
+    instead of naming the divergence.
+    """
+    entries = (context or {}).get("evidence") or []
+    return [
+        {
+            "id": entry.get("id"),
+            "title": entry.get("title"),
+            "heading": entry.get("heading"),
+        }
+        for entry in entries
+        if isinstance(entry, dict)
+    ]
+
+
 def check_context(golden: dict, bench: Path, index: Path, work: Path) -> dict:
     """Compare every context cell against the port's real payload builder.
 
@@ -1217,12 +1249,8 @@ def check_context(golden: dict, bench: Path, index: Path, work: Path) -> dict:
                         "family": "context.chain",
                         "query": query,
                         "context": f"{qid} chain",
-                        "expected": display(
-                            sorted((context_object or {}).get("evidence") or [])
-                        ),
-                        "actual": display(
-                            sorted(derived.get("evidence") or [])
-                        ),
+                        "expected": display(_chain_evidence(context_object)),
+                        "actual": display(_chain_evidence(derived)),
                         "detail": (
                             "the port's turn 1 does not reproduce the committed "
                             "chain context"

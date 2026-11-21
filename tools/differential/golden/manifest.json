@@ -58,9 +58,9 @@
       "sha256": "44c3e155236add3ce628851be842fd37d6c8b41680aa3f066bf32da5e997bc81"
     },
     {
-      "bytes": 121169,
+      "bytes": 142525,
       "path": "reference/context.json",
-      "sha256": "d452a82e45a3dd9d48b6a037e6c7fa235c59ddec47df3838e4320c0690b93e72"
+      "sha256": "de6114e295fb72705c75312484b855a35a65e45aa2f5dc640a1c310a5e06e5cf"
     }
   ],
   "format": 2,
@@ -209,6 +209,43 @@
         },
         {
           "branch": {
+            "context_evidence": "empty",
+            "excludes": [],
+            "merged_equals_round": true,
+            "requires": [
+              "original_question",
+              "previously_retrieved_evidence",
+              "current_search_query",
+              "retrieval_history",
+              "previous_decisions",
+              "history_note"
+            ]
+          },
+          "max_hops": 1,
+          "name": "history-empty-evidence"
+        },
+        {
+          "branch": {
+            "context_duplicate": true,
+            "context_evidence": "over-candidate-k",
+            "context_heading_empty": true,
+            "context_previous_score": true,
+            "decisions_verbatim": true,
+            "excludes": [],
+            "requires": [
+              "original_question",
+              "previously_retrieved_evidence",
+              "current_search_query",
+              "retrieval_history",
+              "previous_decisions",
+              "history_note"
+            ]
+          },
+          "max_hops": 0,
+          "name": "context-shapes"
+        },
+        {
+          "branch": {
             "excludes": [],
             "heading": "absent",
             "markers": [
@@ -320,5 +357,5 @@
       "q10"
     ]
   },
-  "selectors_sha256": "b2f066b4becbb96c6dfcb3afead0124aca4915f26c70d4d1935b2beafffee2b4"
+  "selectors_sha256": "e32beae355e342e74eb8e545f4049980ef5e8bd17c0ad2875d28e2cf3474f54b"
 }

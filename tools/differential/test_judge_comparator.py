@@ -106,7 +106,7 @@ PAYLOAD_STATE = (
 )
 PAYLOAD_QUESTIONS = (
     '{"candidate_2":{"type":"noul","instructions":{"question":"criterion",'
-    '"candidate_title":"two","candidate_passage":"two\nbody"}}}'
+    '"candidate_title":"two","candidate_passage":"two\\nbody"}}}'
 )
 
 
@@ -195,6 +195,109 @@ def payload_surfaces() -> tuple[dict, dict]:
 def divergences(reference: dict, port: dict) -> list[dict]:
     compared, _ = compare_judge.compare(reference, port)
     return compared
+
+
+def dump_escape(value: str) -> str:
+    """`crates/sag2-bench/src/dump.rs::escape`, the dump's field encoding."""
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\t", "\\t")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+
+
+def dump_rows(record: dict) -> list[str]:
+    """One record as the `search-dump` TSV rows `judge_port.parse` reads back.
+
+    Every field goes through the port's `dump::escape`; records are the
+    `compact_json`/`json.dumps` text the drivers emit.  Payload rows are
+    emitted only when the record has `payloads` (a `--context` run).
+    """
+    rows = [
+        "# judge parity",
+        "# context none",
+        "# corpus_fingerprint " + "0" * 64,
+        "# max_hops 1",
+        "# candidate_k 100",
+        "# seed_k 10",
+        "# expansion_term_limit 20",
+    ]
+
+    def row(*fields: str) -> None:
+        rows.append("\t".join(dump_escape(field) for field in fields))
+
+    def compact(value) -> str:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    for entry in record["baseline"]:
+        row(
+            "q0",
+            "baseline",
+            str(entry["rank"]),
+            str(entry["id"]),
+            str(entry["document_id"]),
+        )
+    for entry in record["candidates"]:
+        row(
+            "q0",
+            "candidate",
+            str(entry["rank"]),
+            str(entry["id"]),
+            str(entry["document_id"]),
+            str(entry["hop"]),
+            repr(entry["jev_score"]),
+            repr(entry["fusion_score"]),
+            "null",
+        )
+    for position, entry in enumerate(record["trace"]):
+        row("q0", "trace." + entry["kind"], str(position), compact(entry["record"]))
+    for hop, (ids, values, evidence) in enumerate(
+        zip(record["pool_ids"], record["pool_values"], record["evidence"])
+    ):
+        for item, payload in (
+            ("judge.pool.ids", ids),
+            ("judge.pool.values", values),
+            ("judge.evidence.records", evidence),
+        ):
+            row("q0", item, str(hop), compact(payload))
+    for hop, payload in enumerate(record.get("payloads") or []):
+        row("q0", "judge.payload.state", str(hop), payload["state"])
+        row("q0", "judge.payload.state_sha256", str(hop), payload["state_sha256"])
+        for index in range(len(payload["batches"])):
+            row(
+                "q0",
+                "judge.payload.questions",
+                str(hop),
+                str(index),
+                payload["questions"],
+            )
+            row(
+                "q0",
+                "judge.payload.heading",
+                str(hop),
+                str(index),
+                compact(payload["heading"]),
+            )
+            row(
+                "q0",
+                "judge.payload.batch",
+                str(hop),
+                str(index),
+                str(payload["batches"][index]),
+            )
+    usage = record["usage"]
+    row(
+        "q0",
+        "usage",
+        str(usage["requests"]),
+        str(usage["judgments"]),
+        str(usage["input_tokens"]),
+        str(usage["output_tokens"]),
+        str(usage["batches"]),
+    )
+    row("q0", "algorithm", record["algorithm"])
+    return rows
 
 
 class MutationTest(unittest.TestCase):
@@ -380,6 +483,23 @@ class MutationTest(unittest.TestCase):
         )
         self.assertIn("payload[0].state offset", state["context"])
         self.assertIn("\"query\"}".strip("\\"), state["expected"])
+
+    def test_the_offset_is_a_utf8_byte_offset(self):
+        reference, port = payload_surfaces()
+        # Two CJK characters (3 bytes each) before the first difference.
+        prefix = '{"original_question":"内存",'
+        reference["q0"]["payloads"][0]["state"] = prefix + "A}"
+        port["q0"]["payloads"][0]["state"] = prefix + "B}"
+
+        compared = divergences(reference, port)
+
+        state = next(
+            divergence
+            for divergence in compared
+            if divergence["item"] == compare_judge.PAYLOAD_STATE
+        )
+        self.assertEqual(len(prefix.encode("utf-8")), state["offset"])
+        self.assertGreater(state["offset"], len(prefix))
 
     def test_a_state_hash_change_is_named_on_its_own_row(self):
         reference, port = payload_surfaces()
@@ -1130,63 +1250,31 @@ class ParseTest(unittest.TestCase):
 
     def test_a_full_row_set_round_trips(self):
         record = reference_record()
-        lines = [
-            "# judge parity",
-            "# context none",
-            "# corpus_fingerprint " + "0" * 64,
-            "# max_hops 1",
-            "# candidate_k 100",
-            "# seed_k 10",
-            "# expansion_term_limit 20",
-        ]
-        for entry in record["baseline"]:
-            lines.append(
-                f"q0\tbaseline\t{entry['rank']}\t{entry['id']}\t{entry['document_id']}"
-            )
-        for entry in record["candidates"]:
-            lines.append(
-                "q0\tcandidate\t{}\t{}\t{}\t{}\t{}\t{}\tnull".format(
-                    entry["rank"],
-                    entry["id"],
-                    entry["document_id"],
-                    entry["hop"],
-                    repr(entry["jev_score"]),
-                    repr(entry["fusion_score"]),
-                )
-            )
-        for position, entry in enumerate(record["trace"]):
-            item = "trace." + entry["kind"]
-            lines.append(
-                f"q0\t{item}\t{position}\t"
-                f"{json.dumps(entry['record'], ensure_ascii=False, separators=(',', ':'))}"
-            )
-        for hop, (ids, values, evidence) in enumerate(
-            zip(record["pool_ids"], record["pool_values"], record["evidence"])
-        ):
-            for item, payload in (
-                ("judge.pool.ids", ids),
-                ("judge.pool.values", values),
-                ("judge.evidence.records", evidence),
-            ):
-                lines.append(
-                    f"q0\t{item}\t{hop}\t"
-                    f"{json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}"
-                )
-        usage = record["usage"]
-        lines.append(
-            "q0\tusage\t{}\t{}\t{}\t{}\t{}".format(
-                usage["requests"],
-                usage["judgments"],
-                usage["input_tokens"],
-                usage["output_tokens"],
-                usage["batches"],
-            )
-        )
-        lines.append(f"q0\talgorithm\t{record['algorithm']}")
 
-        parsed = judge_port.parse("\n".join(lines), {"q0": record["query"]})
+        parsed = judge_port.parse("\n".join(dump_rows(record)), {"q0": record["query"]})
 
         self.assertEqual("0" * 64, parsed["meta"]["corpus_fingerprint"])
+        self.assertEqual([], divergences({"q0": record}, parsed["queries"]))
+
+    def test_a_state_with_unicode_line_separators_round_trips(self):
+        # U+0085, U+2028 and U+2029 are legal JSON string content and
+        # `compact_json` leaves them literal, while Python's `splitlines()`
+        # breaks on all three.  A state carrying them must therefore survive
+        # the row split on `"\n"` only.
+        state = (
+            '{"original_question":"q","previously_retrieved_evidence":[],'
+            '"previous_decisions":["x\u0085y\u2028z\u2029w",'
+            '{"a":"\u2028"}],"history_note":"n"}'
+        )
+        record = reference_record()
+        record["payloads"] = [payload_record(state=state)]
+        text = "\n".join(dump_rows(record))
+        for character in ("\u0085", "\u2028", "\u2029"):
+            self.assertIn(character, text)
+
+        parsed = judge_port.parse(text, {"q0": record["query"]})
+
+        self.assertEqual(state, parsed["queries"]["q0"]["payloads"][0]["state"])
         self.assertEqual([], divergences({"q0": record}, parsed["queries"]))
 
 
