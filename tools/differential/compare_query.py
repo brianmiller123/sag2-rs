@@ -102,6 +102,17 @@ REFERENCE_COLLATION_MECHANISM = (
 # The environment value `reference.py` reports for the code-point stub.
 COLLATOR_STUB = "stub(code-point)"
 
+# The record errors that make `_compare_record` / `_compare_expansion` return
+# before they read `expansion_retrieve_error`, in the order the comparator
+# visits them.  The port-error probe injects that field, so a record pair that
+# stops at any of these stages never exercises the injection.
+PROBE_STOP_STAGES = (
+    ("expression", "expression_error"),
+    ("terms", "terms_error"),
+    ("hop0.retrieve", "retrieve_error"),
+    ("expansion.terms", "expansion_terms_error"),
+)
+
 # The comparator's item names: 19 independent comparisons plus three length
 # diagnostics (`query.hop0.count`, `query.expansion.count`,
 # `query.interleave.count`) whose values the corresponding id/order sequences
@@ -925,6 +936,24 @@ def _compare_expansion(
         )
 
 
+def _probe_stop(expected: dict, actual: dict) -> tuple[str, str, list[str]] | None:
+    """The first stage that returns before the probe's injected field.
+
+    Both records are checked: the comparator returns as soon as *either* side
+    carries the stage's error, so a reference-side error blocks the injection
+    exactly like a port-side one.
+    """
+    for stage, field in PROBE_STOP_STAGES:
+        sides = [
+            side
+            for side, record in (("port", actual), ("reference", expected))
+            if record[field]
+        ]
+        if sides:
+            return stage, field, sides
+    return None
+
+
 def probe_port_error(
     reference: dict, port: dict, reference_collator: str | None = None
 ) -> dict:
@@ -938,6 +967,11 @@ def probe_port_error(
     items: the injection may add exactly one `query.error` and change nothing
     else.  A run that already diverges elsewhere (that is what this harness
     exists to report) therefore keeps its diagnostics instead of aborting.
+
+    An error at an earlier stage on either record would stop the comparator
+    before it reads the injected field, leaving the delta empty.  That premise
+    is checked first and reported as blocked with the stage named; the delta
+    assertion stays reserved for an injection the comparator did read.
     """
     for qid, expected in reference.items():
         refusal = expected["expansion_retrieve_error"]
@@ -949,10 +983,24 @@ def probe_port_error(
                 "blocked": True,
                 "reason": f"the refused query {qid} has no port record to mutate",
             }
+        stop = _probe_stop(expected, port[qid])
+        if stop is not None:
+            stage, field, sides = stop
+            return {
+                "ran": False,
+                "blocked": True,
+                "stage": stage,
+                "reason": (
+                    f"the refused query {qid} stops on the "
+                    f"{' and '.join(sides)} side at {stage} ({field}) before "
+                    "the injected expansion-retrieve error is read"
+                ),
+            }
         if port[qid]["expansion_retrieve_error"] is not None:
             return {
                 "ran": False,
                 "blocked": True,
+                "stage": "expansion.retrieve",
                 "reason": f"the port already errors on the refused query {qid}",
             }
         mutated = copy.deepcopy(port)

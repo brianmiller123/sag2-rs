@@ -60,6 +60,29 @@ def refused_pair() -> tuple[dict, dict]:
     return {"q6": reference}, {"q6": port}
 
 
+def surfaces(reference: dict, port: dict) -> tuple[dict, dict]:
+    """The mocked driver surfaces `evaluate_query` compares."""
+    return (
+        {
+            "queries": port,
+            "meta": {
+                "limit": "100",
+                "max_hops": "1",
+                "seed_k": "10",
+                "expansion_term_limit": "20",
+            },
+        },
+        {
+            "queries": reference,
+            "environment": {
+                "pyuca": compare_query.COLLATOR_STUB,
+                "seed_k": 10,
+                "expansion_term_limit": 20,
+            },
+        },
+    )
+
+
 class ProbeDeltaTest(unittest.TestCase):
     def test_probe_reports_one_added_item_over_a_diverging_baseline(self):
         reference, port = refused_pair()
@@ -93,27 +116,12 @@ class ProbeDeltaTest(unittest.TestCase):
 
         self.assertFalse(probe["ran"])
         self.assertTrue(probe["blocked"])
+        self.assertEqual("expansion.retrieve", probe["stage"])
         self.assertIn("already errors", probe["reason"])
 
     def test_evaluate_query_keeps_both_items_and_exits_one(self):
         reference, port = refused_pair()
-        port_surface = {
-            "queries": port,
-            "meta": {
-                "limit": "100",
-                "max_hops": "1",
-                "seed_k": "10",
-                "expansion_term_limit": "20",
-            },
-        }
-        reference_surface = {
-            "queries": reference,
-            "environment": {
-                "pyuca": compare_query.COLLATOR_STUB,
-                "seed_k": 10,
-                "expansion_term_limit": 20,
-            },
-        }
+        port_surface, reference_surface = surfaces(reference, port)
         with tempfile.TemporaryDirectory() as work, mock.patch.object(
             run.query_port, "dump", return_value=port_surface
         ), mock.patch.object(
@@ -159,6 +167,94 @@ class ProbeDeltaTest(unittest.TestCase):
         # `main` returns EXIT_DIVERGENCE when any result carries a divergence.
         total = sum(len(result["divergences"]) for result in [entry])
         self.assertEqual(1, run.EXIT_DIVERGENCE)
+        self.assertEqual(run.EXIT_DIVERGENCE, 1 if total else 0)
+
+
+class ProbeBlockedPremiseTest(unittest.TestCase):
+    """A refused query that stops before the injected field blocks, never aborts.
+
+    The comparator returns as soon as either record carries an earlier error,
+    so the injected `expansion_retrieve_error` is never read and the delta
+    would be empty.  Each stage is reported by name, on either side.
+    """
+
+    def _assert_blocked(self, field: str, side: str, stage: str) -> None:
+        reference, port = refused_pair()
+        record = reference["q6"] if side == "reference" else port["q6"]
+        record[field] = ERROR
+
+        probe = compare_query.probe_port_error(reference, port)
+
+        self.assertFalse(probe["ran"])
+        self.assertTrue(probe["blocked"])
+        self.assertEqual(stage, probe["stage"])
+        self.assertIn(stage, probe["reason"])
+        self.assertIn(side, probe["reason"])
+
+    def test_probe_is_blocked_at_the_expression_stage(self):
+        for side in ("port", "reference"):
+            with self.subTest(side=side):
+                self._assert_blocked("expression_error", side, "expression")
+
+    def test_probe_is_blocked_at_the_terms_stage(self):
+        for side in ("port", "reference"):
+            with self.subTest(side=side):
+                self._assert_blocked("terms_error", side, "terms")
+
+    def test_probe_is_blocked_at_the_hop0_retrieve_stage(self):
+        for side in ("port", "reference"):
+            with self.subTest(side=side):
+                self._assert_blocked("retrieve_error", side, "hop0.retrieve")
+
+    def test_probe_is_blocked_at_the_expansion_terms_stage(self):
+        for side in ("port", "reference"):
+            with self.subTest(side=side):
+                self._assert_blocked("expansion_terms_error", side, "expansion.terms")
+
+    def test_an_unexplained_empty_delta_still_asserts(self):
+        """Blocked needs a named premise; an empty delta alone is still a bug."""
+        reference, port = refused_pair()
+        with mock.patch.object(
+            compare_query, "compare", return_value=([], compare_query.Coverage())
+        ):
+            with self.assertRaises(AssertionError):
+                compare_query.probe_port_error(reference, port)
+
+    def test_blocked_premise_still_writes_the_summary_and_exits_one(self):
+        reference, port = refused_pair()
+        port["q6"]["retrieve_error"] = ERROR
+        port_surface, reference_surface = surfaces(reference, port)
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(
+            run.query_port, "dump", return_value=port_surface
+        ), mock.patch.object(
+            run.query_reference, "dump", return_value=reference_surface
+        ):
+            entry = run.evaluate_query(
+                None,
+                Path("sag2-bench"),
+                [],
+                b"",
+                Path("reference.sqlite"),
+                Path("port.sqlite"),
+                Path(work),
+                [reference["q6"]["query"]],
+                100,
+            )
+
+        # The port's hop-0 error is the reported divergence; the probe's
+        # premise is blocked by the same record, with the stage named.
+        self.assertEqual(["query.error"], [d["item"] for d in entry["divergences"]])
+        self.assertFalse(entry["probe"]["ran"])
+        self.assertTrue(entry["probe"]["blocked"])
+        self.assertEqual("hop0.retrieve", entry["probe"]["stage"])
+
+        query = {"limits": {"100": entry}}
+        report = run.query_markdown([{"seed": "probe", "query": query}])
+        self.assertIn("| `query.error` | 1 | 1 |", report)
+        summary = {"query_probes": {entry["limit"]: entry["probe"]}}
+        self.assertIn("hop0.retrieve", json.dumps(summary))
+
+        total = sum(len(result["divergences"]) for result in [entry])
         self.assertEqual(run.EXIT_DIVERGENCE, 1 if total else 0)
 
 

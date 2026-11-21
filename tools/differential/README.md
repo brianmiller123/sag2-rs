@@ -87,9 +87,14 @@ produced, and the expansion list it did produce is still compared.  A probe
 injects a port error on that refused query and re-runs the comparator: the
 injection must add exactly one `query.error` over that run's own baseline items
 and change nothing else, so a run that already diverges elsewhere keeps its
-diagnostics instead of aborting.  The harness records the probe result in
-`summary.json`'s `query_probes` (`ran`, `added`, `items`, the baseline and
-mutated port-divergence counts).
+diagnostics instead of aborting.  The premise is checked first: when either
+record stops at an earlier stage (`expression_error`, `terms_error`, hop-0
+`retrieve_error`, `expansion_terms_error`) or the port already errors at
+`expansion_retrieve_error`, the comparator never reads the injected field, so
+the probe reports `blocked` with the stage named and does not assert; the delta
+assertion covers only an injection the comparator read.  The harness records
+the probe result in `summary.json`'s `query_probes` (`ran`, `blocked`, `stage`,
+`added`, `items`, the baseline and mutated port-divergence counts).
 
 A reference-side collation difference is recorded as
 `query.reference_collation`: the reference's `pyuca` dependency is absent, so
