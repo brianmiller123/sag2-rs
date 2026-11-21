@@ -60,12 +60,29 @@ artifact `sha256`) are the gateable ones.
   now builds on that toolchain) (`e304fb3`).
 - `QueryError` is now `#[non_exhaustive]`: adding a variant is no longer a
   breaking change, at the cost of one compile error at every downstream
-  exhaustive match. Migration is one wildcard arm:
+  exhaustive match.
+- `OpenError` and `RebuildReason` are now `#[non_exhaustive]` for the same
+  reason. Both already carried the hazard — `HotJournal` was added in
+  `a8054f6`, so downstream exhaustive matches were already broken by that
+  variant — and this is the one deliberate break that keeps every future
+  variant from being another. No workspace crate outside `sag2-index` matches
+  either type exhaustively. Migration is a wildcard arm on each; all three
+  types in one snippet:
 
   ```rust
-  match error {
+  match query_error {
       QueryError::Pool(inner) => report_pool(inner),
       other => report(other), // required now: `QueryError` is non-exhaustive
+  }
+
+  match open_error {
+      OpenError::HotJournal { journal } => recover(journal),
+      other => report(other), // `OpenError` too
+  }
+
+  match reason {
+      RebuildReason::SignatureChanged { field } => report_field(field),
+      other => report(other), // and `RebuildReason`
   }
   ```
 
@@ -107,6 +124,6 @@ which breaks downstream exhaustive matches. The verdict recorded for each type:
 | Type | Hazard | Decision |
 |---|---|---|
 | `QueryError` (`sag2-index`, re-exported by `sag2`) | `Pool` was added in `52d7f22`, a breaking change for every exhaustive match | **Marked `#[non_exhaustive]`.** One deliberate break now instead of one per future variant. No workspace crate outside `sag2-index` matches `QueryError` exhaustively (the `sag2` facade only wraps it with `From`, and `SearchError`/`AsyncError` match on their own variants), so the cost inside the workspace is zero. Counter-evidence: callers who want the compiler to enumerate every failure lose that, and a wildcard arm can silently swallow a new variant — accepted for a pre-1.0, unpublished crate where the alternative is an unpredictable compile break on each release. |
-| `OpenError` | Same hazard, already realised: `HotJournal` was added in `a8054f6` | **Not marked in this change.** `crates/sag2-index/src/open.rs` is outside this change's file set, and a second attribute is a second one-time break that belongs with its own migration note. The identical `other => …` migration applies. Recommended for the next release-sized change, since every future variant is breaking until then. |
-| `RebuildReason` | Same hazard: `HotJournal` was added in `a8054f6` | **Not marked in this change**, same file-set reason. Its matches are usually `match reason { … }` over a small, closed set of causes; callers that intend to handle every reason can keep that intent, and this note is the warning that an added reason compiles only after they update. |
+| `OpenError` (`sag2-index`, re-exported by `sag2`) | `HotJournal` was added in `a8054f6`, a breaking change for every exhaustive match, and every future variant would be another | **Marked `#[non_exhaustive]`.** One deliberate break now instead of one per future variant. No workspace crate outside `sag2-index` matches `OpenError` exhaustively (the `sag2` facade only constructs it, and `sag2-cli` handles one rebuild-refusal variant with an `Err(error)` fallback), so the cost inside the workspace is zero. Counter-evidence: callers who want the compiler to enumerate every failure lose that, and a wildcard arm can silently swallow a new variant — accepted for a pre-1.0, unpublished crate where the alternative is an unpredictable compile break on each release. |
+| `RebuildReason` | Same hazard, already realised: `HotJournal` was added in `a8054f6` | **Marked `#[non_exhaustive]`.** Its matches are usually `match reason { … }` over a small, closed set of causes; callers that intend to handle every reason must now write the wildcard arm — the one-time cost of every future reason compiling without a downstream edit. No workspace match is exhaustive, so the cost inside the workspace is zero. |
 | `ExistingIndex` | Not an enum: a `pub struct` with all-public fields. Adding `hot_journal` (`a8054f6`) breaks a full struct literal, which is the analogous break | **No attribute.** `#[non_exhaustive]` on a struct forbids literal construction *entirely*, a larger break than field addition. `inspect` is the intended producer, the struct derives `Default`, and `ExistingIndex { file_exists: true, ..Default::default() }` keeps compiling across field additions; only a caller spelling every field is affected, and that caller must be updated deliberately. |

@@ -245,7 +245,11 @@ pub enum OpenAction {
 }
 
 /// Why a rebuild happened; always surfaced, never silent.
+///
+/// This enum is `#[non_exhaustive]`: a new variant is not a breaking change, so
+/// downstream matches must carry a wildcard arm (`other => …`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RebuildReason {
     /// No index file was present.
     MissingIndex,
@@ -283,7 +287,11 @@ impl OpenOutcome {
 }
 
 /// A refused open.
+///
+/// This enum is `#[non_exhaustive]`: a new variant is not a breaking change, so
+/// downstream matches must carry a wildcard arm (`other => …`).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum OpenError {
     /// The index file does not exist.
     MissingDatabase(PathBuf),
