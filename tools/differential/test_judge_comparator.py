@@ -27,6 +27,7 @@ import copy
 import json
 import math
 import os
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -39,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_judge  # noqa: E402  - local module after the path insert
 import compare_query  # noqa: E402
 import judge_port  # noqa: E402
+import judge_reference  # noqa: E402
 import run  # noqa: E402
 
 
@@ -271,6 +273,22 @@ class MutationTest(unittest.TestCase):
             [divergence["item"] for divergence in compared],
         )
         self.assertEqual("q0 pool.values[0][0]", compared[0]["context"])
+
+    def test_a_changed_carried_value_is_named_and_content_bearing(self):
+        # A hop>=1 pool hands an already-scored seed over again; changing that
+        # carried value is the regression the item exists to catch, and it must
+        # still count as content (the null-only case is what was hollow).
+        reference, port = surfaces()
+        port["q0"]["pool_values"] = [[0.25, None]]
+
+        compared, coverage = compare_judge.compare(reference, port)
+
+        self.assertEqual(
+            [compare_judge.POOL_VALUES],
+            [divergence["item"] for divergence in compared],
+        )
+        self.assertEqual("q0 pool.values[0][0]", compared[0]["context"])
+        self.assertEqual(1, coverage.content.get(compare_judge.POOL_VALUES))
 
     def test_the_hop_two_evidence_attach_is_named(self):
         reference, port = surfaces()
@@ -646,6 +664,31 @@ class CoverageTest(unittest.TestCase):
         _, coverage = compare_judge.compare(reference, port)
         self.assertIn(compare_judge.EVIDENCE_RECORDS, coverage.content)
 
+    def test_pool_values_are_content_only_when_a_value_was_carried(self):
+        # Hop 0 hands every pooled entry over unscored: `[None, None]` is a
+        # non-empty list but not evidence of a carried value, so it must not
+        # claim content (the item is not exempted; a hop-0-only run is refused
+        # rather than credited).
+        reference, port = surfaces()
+        reference["q0"]["pool_values"] = [[None, None]]
+        port["q0"]["pool_values"] = [[None, None]]
+
+        compared, coverage = compare_judge.compare(reference, port)
+
+        self.assertEqual([], compared)
+        self.assertNotIn(compare_judge.POOL_VALUES, coverage.content)
+        self.assertEqual(1, coverage.empty.get(compare_judge.POOL_VALUES))
+        self.assertIn(compare_judge.POOL_VALUES, coverage.missing())
+
+        # From hop 1 on, the carried score is what the comparison exists for.
+        reference["q0"]["pool_values"] = [[0.5, None]]
+        port["q0"]["pool_values"] = [[0.5, None]]
+        _, coverage = compare_judge.compare(reference, port)
+
+        self.assertEqual(1, coverage.content.get(compare_judge.POOL_VALUES))
+        self.assertNotIn(compare_judge.POOL_VALUES, coverage.empty)
+        self.assertNotIn(compare_judge.POOL_VALUES, coverage.missing())
+
     def test_the_final_candidate_previous_score_is_not_coverage_tracked(self):
         # Every final candidate is a post-judge object, so the field is null on
         # both sides; the hop-2 attach is compared where it exists.
@@ -694,6 +737,74 @@ class VacuityGuardTest(unittest.TestCase):
 
     def test_a_run_without_a_judge_stage_is_absent_not_vacuous(self):
         run.assert_judge_coverage([{"checks": {}}], (1,))
+
+
+def fts5_expression_error() -> sqlite3.OperationalError:
+    """A real FTS5 expression-parser refusal, as `search_sag2` would see it."""
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE VIRTUAL TABLE chunk_fts USING fts5(content)")
+        try:
+            db.execute(
+                "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?", ("a:",)
+            ).fetchone()
+        except sqlite3.OperationalError as error:
+            return error
+    finally:
+        db.close()
+    raise AssertionError("the FTS5 parser accepted a bare column filter")
+
+
+class ErrorClassificationTest(unittest.TestCase):
+    """Only documented failure signatures become comparable reference data.
+
+    A matching exception class is not enough: the message must be one of the
+    signatures `judge_reference._is_documented_failure` lists, otherwise the
+    driver bug aborts the harness (`run.HARNESS_ERRORS` -> exit 3) instead of
+    reading as a two-sided failure.
+    """
+
+    def record_for(self, error: BaseException) -> dict:
+        sag2 = mock.Mock()
+        sag2.search_sag2.side_effect = error
+        return judge_reference._record(
+            sag2,
+            mock.Mock(),
+            "q0",
+            "query",
+            {"candidate_k": 100, "seed_k": 10, "expansion_term_limit": 20},
+            2,
+        )
+
+    def test_an_undocumented_value_error_is_a_driver_bug(self):
+        with self.assertRaises(judge_reference.DriverBug):
+            self.record_for(ValueError("boom"))
+
+    def test_the_driver_bug_is_the_exit_three_route(self):
+        self.assertIn(judge_reference.DriverBug, run.HARNESS_ERRORS)
+
+    def test_the_documented_hop_guard_error_is_recorded(self):
+        record = self.record_for(ValueError(judge_reference.HOP_GUARD_MESSAGE))
+        self.assertEqual("ValueError", record["error"]["class"])
+
+    def test_an_int_keyed_key_error_is_a_driver_bug(self):
+        # `repair_names`' documented refusal key is a quoted string; a bare
+        # integer key is the unrelated materialisation `KeyError`.
+        with self.assertRaises(judge_reference.DriverBug):
+            self.record_for(KeyError(7))
+
+    def test_a_real_fts5_expression_error_records_and_compares(self):
+        record = self.record_for(fts5_expression_error())
+
+        self.assertEqual("sqlite", record["error"]["class"])
+        self.assertEqual("no such column: a", record["error"]["detail"])
+
+        # The port reports the same identity for the same expression; the
+        # comparator must agree on it instead of treating the record as absent.
+        port = copy.deepcopy(record)
+        port["error"] = {"class": "sqlite", "detail": "no such column: a"}
+        compared, _ = compare_judge.compare({"q0": record}, {"q0": port})
+        self.assertEqual([], compared)
 
 
 class ParseTest(unittest.TestCase):

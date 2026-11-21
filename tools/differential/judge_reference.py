@@ -34,10 +34,11 @@ id's carried `jev_score`, plus the evidence list with its hop-2
 `JudgeTrace.scores` is the *ranked* view, so this is the only place the pool
 order and the duplicate-replace value can be observed.
 
-Only the documented failure classes (`RECORDED_ERRORS`) become the reference's
-error datum.  Anything else is a driver bug and raises `DriverBug`, which
-`run.py` reports as a harness failure (exit 3) instead of letting a bug on both
-sides read as agreement.
+Only a documented failure — one of `RECORDED_ERRORS` *and* a message matching
+`_is_documented_failure`'s signatures — becomes the reference's error datum.
+Anything else is a driver bug and raises `DriverBug`, which `run.py` reports as
+a harness failure (exit 3) instead of letting a bug on both sides read as
+agreement.
 
 `context` is pinned to `None`: the multi-turn branches are a separate plan row
 (`plans/judge-loop-parity.md` §6 B2-p5).
@@ -56,18 +57,60 @@ from compare_query import COLLATOR_STUB
 #: The `jev_model` both halves of the shared judge stamp.
 PARITY_MODEL = "parity-stub"
 
-#: The exceptions `search_sag2` raises for a *documented* search failure: the
-#: hop guard's `ValueError` (`sag2.py:942`), the index's sqlite errors and the
-#: `KeyError` its row lookups raise (`query_reference.error_identity` maps all
-#: three to a cross-implementation class).  Anything else is a driver bug: it
-#: aborts the run instead of becoming comparable error data, because a
-#: `TypeError` or `AttributeError` on both sides would otherwise read as
-#: agreement.
+#: The exception classes `search_sag2` raises for a *documented* search failure.
+#: The class alone is not enough: [`_is_documented_failure`] also requires the
+#: message to be one of the signatures below, so `ValueError("boom")` or a
+#: schema/IO `sqlite3` error from this driver is a `DriverBug`, not comparable
+#: data.  A `TypeError` or `AttributeError` on both sides would otherwise read
+#: as agreement.
 RECORDED_ERRORS = (ValueError, KeyError, sqlite3.Error)
+
+#: `sag2.py:942` raises this `ValueError` when `max_hops` is outside `0..=2`.
+#: The matrix never asks for one, but a bad driver parameter must still become
+#: an error datum instead of aborting the harness.
+HOP_GUARD_MESSAGE = "SAG2 supports at most two expansion rounds"
+
+#: The FTS5 expression parser's text.  `search_sag2` executes `match_query`'s
+#: expression against `chunk_fts` in `has_match` (`sag2.py:447`) and
+#: `_retrieve_snapshot` (`sag2.py:497`); the parser's own refusals for the
+#: query shapes the differential sends (`""`, `"`, `NEAR(`, `a:`, `*`, `AND`,
+#: `-`) are these four messages.  The query stage already compares the empty
+#: query's `fts5: syntax error near ""` by identity.
+FTS5_MESSAGE_PREFIXES = (
+    "fts5: syntax error near ",
+    "unterminated string",
+    "no such column: ",
+    "unknown special query: ",
+)
 
 
 class DriverBug(RuntimeError):
-    """The reference driver raised outside its documented error classes."""
+    """The reference driver raised outside its documented failure signatures."""
+
+
+def _is_documented_failure(error: BaseException) -> bool:
+    """Whether `error` is one of the reference's documented search failures.
+
+    Each accepted shape is tied to the line that produces it:
+
+    * the hop guard's `ValueError` (`sag2.py:942`);
+    * the FTS5 parser's `sqlite3` errors (`sag2.py:447`/`:497`), matching
+      [`FTS5_MESSAGE_PREFIXES`];
+    * `repair_names`' alias lookup `KeyError` (`sag2.py:411`), whose message is
+      the key's `repr`; a documented refusal key is therefore a quoted string,
+      the same shape `query_reference.is_documented_refusal` requires.
+
+    Everything else — a bare `ValueError`, an int-keyed `KeyError`, a
+    schema/IO `sqlite3` error — is a driver bug.
+    """
+    if not isinstance(error, RECORDED_ERRORS):
+        return False
+    message = " ".join(str(error).split())
+    if isinstance(error, ValueError):
+        return message == HOP_GUARD_MESSAGE
+    if isinstance(error, KeyError):
+        return len(message) >= 2 and message.startswith("'") and message.endswith("'")
+    return message.startswith(FTS5_MESSAGE_PREFIXES)
 
 
 class ParityJudge:
@@ -192,7 +235,15 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
                 expansion_term_limit=config["expansion_term_limit"],
             )
         )
-    except RECORDED_ERRORS as error:
+    except Exception as error:  # noqa: BLE001 - classified by documented signature
+        # Only a documented failure is comparable data: a bug in this driver
+        # would read as agreement if the port happened to raise the same class.
+        if not _is_documented_failure(error):
+            raise DriverBug(
+                f"{qid}: the reference driver raised "
+                f"{type(error).__name__} outside its documented failure "
+                f"signatures: {error}"
+            ) from error
         # A documented search failure *is* the datum: the port's identity for
         # the same failure is compared against it.
         record["error"] = {
@@ -200,12 +251,6 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
             "reason": "search_sag2 raised a documented search error",
         }
         return record
-    except Exception as error:  # noqa: BLE001 - re-raised as a driver bug
-        # A bug in this driver is not comparable data: if the port happened to
-        # raise the same class it would read as agreement.
-        raise DriverBug(
-            f"{qid}: the reference driver raised {type(error).__name__}: {error}"
-        ) from error
     record["baseline"] = [
         {"rank": rank, "id": candidate["id"], "document_id": candidate["document_id"]}
         for rank, candidate in enumerate(result["baseline"])

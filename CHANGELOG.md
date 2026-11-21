@@ -233,6 +233,19 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Fixed
 
+- The judge-loop differential counts `judge.pool.values` as content only when a
+  compared pooled entry carries a non-null `jev_score` (the same rule as the
+  hop-2 evidence attach). Hop 0 hands every entry over unscored, so `[None] * n`
+  was credited as content comparisons and a lost carried value could hide; from
+  hop 1 on the carried score is compared and counted, and the item is not
+  exempted from the vacuity guard. The reference driver records a
+  `ValueError`/`KeyError`/`sqlite3.Error` as error data only when its message
+  matches a documented signature (the `sag2.py:942` hop guard, the FTS5
+  expression-parser text at `sag2.py:447`/`:497`, or `repair_names`'
+  quoted-string refusal key at `sag2.py:411`); any other instance raises
+  `DriverBug` (exit 3) instead of reading as a two-sided failure. The README
+  now states that a build-only `run.py` invocation exits 3 from the
+  pre-existing query-vacuity guard rather than 0.
 - The judge-loop differential no longer treats a stage that ran and compared
   nothing as absent: the vacuity guards key on stage presence, so a run whose
   every query failed with the same identity is refused (exit 3) instead of

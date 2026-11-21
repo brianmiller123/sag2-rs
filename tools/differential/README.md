@@ -23,11 +23,17 @@ SQLite builds.
 
 ```sh
 cargo build -p sag2-cli
-python3 tools/differential/run.py                      # seeds 1-5, 210 documents each
+python3 tools/differential/run.py                      # build-only; exits 3 (see Exit status)
 python3 tools/differential/run.py --seeds 6 --documents 300   # batch-crossing round
 python3 tools/differential/run.py --seeds 1 --no-minimize
 python3 tools/differential/run.py --corpus <corpus.jsonl> --out <dir>
 ```
+
+A bare `run.py` compares only the build surfaces.  It still exits `3`: with
+neither `--with-queries` nor `--with-judge` the query stage never ran, and the
+query-stage vacuity guard refuses a run whose content-bearing query items never
+compared anything.  That exit pre-dates both opt-in flags; add one of them for
+a gated comparison.
 
 The query-result stage is opt-in:
 
@@ -130,8 +136,14 @@ under the output directory; `--keep` retains them.
 
 Exit status: `0` every compared item agrees; `1` at least one divergence or a
 comparison error (a build failed on either side); `3` the harness cannot
-proceed (missing CLI or reference, or a seed's main corpus failing on either
-side).  A gate is therefore just `python3 tools/differential/run.py`.
+proceed (missing CLI or reference, a seed's main corpus failing on either side,
+a dump the stage cannot parse, a reference driver bug, or a vacuity guard
+refusing a stage that compared nothing).  A build-only invocation — `run.py`
+without `--with-queries`/`--with-judge` — is therefore exit `3`, not `0`: the
+query stage did not run, so its content-bearing items never compared content
+and the guard refuses instead of crediting the build surfaces with a query
+verdict.  A gate is `python3 tools/differential/run.py --with-queries` (or
+`--with-judge`; either stage makes the guard see its own content).
 
 Generation and comparison are pure functions of the seed and the reference
 source: two runs produce byte-identical `summary.json` and repro corpora.
@@ -209,11 +221,22 @@ a value one ULP away still differs by bits.
 
 A port error is one `judge.error` divergence unless both sides failed with the
 same identity; a reference-only failure is `judge.reference_error` and fails the
-run.  A run where a content-bearing item only compared empty lists is refused,
-like the query stage — including a stage that ran and compared nothing at all
-(every query failing identically).  `judge.candidates.previous_jev_scores` is
-compared but not coverage-tracked: every final candidate is a post-judge object,
-so the field is `null` on both sides, and the attach is the evidence item.
+run.  The reference driver records an exception as that error datum only when
+its message is one of the documented failure signatures: the hop guard's
+`ValueError` (`sag2.py:942`), an FTS5 expression-parser message
+(`sag2.py:447`/`:497`), or `repair_names`' quoted-string refusal key
+(`sag2.py:411`).  Any other `ValueError`/`KeyError`/`sqlite3` error is a driver
+bug: it aborts the run as a harness failure (exit `3`) instead of reading as
+agreement.  A run where a content-bearing item only compared empty lists is
+refused, like the query stage — including a stage that ran and compared nothing
+at all (every query failing identically).  `judge.pool.values` counts as
+content only when at least one compared element is non-null: hop 0 hands every
+pool entry over unscored, so `[None] * n` is not evidence of a carried value
+and a hop-0-only run is refused rather than credited with that item; from hop 1
+on the carried score is compared and counted.  `judge.candidates.previous_jev_scores`
+is compared but not coverage-tracked: every final candidate is a post-judge
+object, so the field is `null` on both sides, and the attach is the evidence
+item.
 
 The reference's absent `pyuca` makes its driver sort expansion terms with the
 code-point stub.  A difference is recorded as reference-side

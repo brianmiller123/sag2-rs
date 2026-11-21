@@ -175,6 +175,16 @@ class HarnessError(RuntimeError):
     """The harness itself cannot proceed (missing CLI, reference build fails)."""
 
 
+#: The failures `__main__` reports as exit 3: the run could not proceed (a
+#: missing side, an unparsable dump, or a reference driver bug).
+HARNESS_ERRORS = (
+    HarnessError,
+    query_port.PortError,
+    judge_port.PortError,
+    judge_reference.DriverBug,
+)
+
+
 def table_item(family: str) -> str:
     for prefix in MAP_PREFIXES:
         if family.startswith(prefix):
@@ -1448,11 +1458,6 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (
-        HarnessError,
-        query_port.PortError,
-        judge_port.PortError,
-        judge_reference.DriverBug,
-    ) as error:
+    except HARNESS_ERRORS as error:
         print(f"differential: {error}", file=sys.stderr)
         raise SystemExit(3) from error
