@@ -1,0 +1,111 @@
+{
+  "corpus_bytes": 7144,
+  "corpus_documents": 24,
+  "corpus_fingerprint": "62c570784705ea898fe0086ff6bcedc75cde893146da4d4d29aff83cfd0bb2a7",
+  "environment": {
+    "jieba": "0.42.1",
+    "python": "3.10.18",
+    "pyuca": "stub(code-point)",
+    "query_workers": 1,
+    "reference": {
+      "chunking_py_sha256": "92f21e430fbdcf4c590129ad99a77a79060b56a758e057c8ee0a1b12229702cf",
+      "sag2_py_sha256": "28cbaf87278412ee1bd9baf9613a07de7f1b908b8de9aaad9903c5a96d29877a",
+      "sag2_rank_py_sha256": "b8cd1d497f8be697cf0880348e3f06ae9f93d59b464965f1ecf2e2307d871cbd"
+    },
+    "regex": "2026.9.3",
+    "sag_rank_sha256": "1dc26b3304caefa0cfb78a42a050802d882e5337dbe5c7848fe8deaef77d081e",
+    "sag_rank_source_sha256": "a87ab48d4c6fecd57f9d9b4b86109a20917451766942a88d1a040f593025726b",
+    "sqlite": "3.50.2",
+    "sum": "cpython312-compat",
+    "unicode": "13.0.0"
+  },
+  "files": [
+    {
+      "bytes": 7144,
+      "path": "corpus.jsonl",
+      "sha256": "62c570784705ea898fe0086ff6bcedc75cde893146da4d4d29aff83cfd0bb2a7"
+    },
+    {
+      "bytes": 834,
+      "path": "queries.tsv",
+      "sha256": "3d4511503a922f84bb05bac15e8a0a986ab52020d600aacff52055c6fd98f355"
+    },
+    {
+      "bytes": 30248,
+      "path": "reference/build.json",
+      "sha256": "3cbed8f9cff3f85ceb4d593ef2edf689788791737e7d3f22fc17d132a5333a4c"
+    },
+    {
+      "bytes": 124764,
+      "path": "reference/query.json",
+      "sha256": "b831291845097ef977a8b3e645dffa60c564fca42df075c6b943628ac908869c"
+    },
+    {
+      "bytes": 88571,
+      "path": "reference/judge.json",
+      "sha256": "b5eadaace849659061e38eafeb4288c36843c064aff17311db784e8e827b8cd9"
+    }
+  ],
+  "format": 1,
+  "generator": "tools/differential/export_golden.py",
+  "parameters": {
+    "index_workers": 4,
+    "judge_config": {
+      "candidate_k": 7,
+      "expansion_term_limit": 5,
+      "seed_k": 3
+    },
+    "judge_max_hops": [
+      0,
+      1,
+      2
+    ],
+    "query_limits": [
+      100,
+      1
+    ],
+    "query_max_hops": 1,
+    "result_qids": [
+      "q0",
+      "q1",
+      "q2",
+      "q6",
+      "q8",
+      "q9",
+      "q10"
+    ]
+  },
+  "rejections": {
+    "message": "needs non-empty title and text",
+    "rows": [
+      {
+        "name": "empty-title",
+        "row": {
+          "text": "body",
+          "title": ""
+        }
+      },
+      {
+        "name": "whitespace-title",
+        "row": {
+          "text": "body",
+          "title": " \t\u001c "
+        }
+      },
+      {
+        "name": "empty-text",
+        "row": {
+          "text": "",
+          "title": "title"
+        }
+      },
+      {
+        "name": "whitespace-text",
+        "row": {
+          "text": " \n\t\u001c ",
+          "title": "title"
+        }
+      }
+    ]
+  }
+}

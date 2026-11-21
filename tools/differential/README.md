@@ -308,6 +308,76 @@ Likewise a query that errors on both sides is only agreement when the port's
 exit is `3`; a panicking or usage-erroring port is a divergence even when the
 reference raised too.
 
+## CI golden (`ci_check.py`)
+
+The seeded harness above is a developer tool: it needs the Python reference,
+`jieba`, `regex` and the compiled `sag_rank` extension.  CI has none of those,
+so the shapes that found real bugs are frozen in `golden/` and re-checked by a
+compare-only checker:
+
+```sh
+python3 tools/differential/ci_check.py --golden tools/differential/golden
+```
+
+`golden/` holds a 24-document `corpus.jsonl` (pure CJK, CJK+Latin, astral,
+combining marks, duplicate documents, empty/null/absent `path`, `null`/empty
+`idx`, trailing-slash `path`, `.md`/`.markdown`/`.MD`, an over-long line, CRLF,
+alias anchors), a 12-row `queries.tsv` (quote, `NEAR`, `*`, CJK, combining,
+mixed case, the 80-term cap and the empty expression), and the reference's
+three stages — `reference/build.json`, `reference/query.json`,
+`reference/judge.json`.  `manifest.json` records every file's sha256 and byte
+count, the corpus fingerprint, the pinned parameters (`--index-workers 4`,
+query limits `100` and `1`, judge `max_hops 0,1,2`, judge
+`candidate_k 7`/`seed_k 3`/`expansion_term_limit 5`) and the reference
+environment (CPython, Unicode, `regex`, `jieba`, SQLite, the `sag_rank`
+extension's sha256 and the reference sources).  JSON is canonical compact
+(sorted keys); `jq . golden/reference/judge.json` renders it.
+
+The result stages replay the manifest's `result_qids` subset, not all 12
+queries: the quote/`NEAR`/`*` expressions are build-stage checks (the
+reference's `retrieve_expansion` raises on them), and the combining/alias
+queries tie on expansion score, where the reference's absent `pyuca` orders by
+code point.  The judge stage accepts that tie per term
+(`judge.reference_collation`); `query.term.meta` is positional, so those
+queries stay out of the query stage.  Every shape remains in `queries.tsv` and
+the build-stage `match_query` comparison.
+
+`ci_check.py` validates the manifest and every sha256 first (missing, corrupt
+or unlisted item → exit 3), builds the corpus with
+`sag2-cli build --index-workers 4`, runs `sag2-bench dump` and
+`search-dump`, and replays the comparators' comparison functions
+(`compare.compare`, `compare_query.compare`, `compare_judge.compare`) plus the
+documented rejection of empty/whitespace title/text (exit 3 and no `chunks`
+table; that shape cannot live in a corpus that must build).  It refuses a
+vacuous comparison using the comparators' coverage tables and imports neither
+`jieba`, `regex`, the `sag_rank` extension nor the reference itself.  Any
+port-side divergence prints its named item and exits 1; a recorded
+reference-side item (the code-point collation substitution) is printed but does
+not fail.
+
+The golden is regenerated only by a developer, against the reference checkout:
+
+```sh
+python3 tools/differential/export_golden.py            # writes tools/differential/golden/
+python3 tools/differential/export_golden.py --reference ../SAG-Benchmark/sag2/scripts
+```
+
+`export_golden.py` pins `PYTHONHASHSEED=0` and writes canonical bytes, so the
+same reference checkout produces the same golden (verify by re-running it and
+comparing sha256).  A reference/version upgrade that changes a surface must
+refresh the golden and the manifest in the same commit; never edit a reference
+dump by hand.  `test_ci_check.py` is the checker's own regression suite
+(mutation per stage, exit 3 for a corrupt sha256 and a missing item); it needs
+no binary:
+
+```sh
+python3 tools/differential/test_ci_check.py
+```
+
+The `differential-golden` CI job builds both release binaries on
+`ubuntu-latest` and runs the checker command above.  Total golden size and the
+checker's runtime are bounded by the plan (500 KB / 5 minutes).
+
 ## Reference environment
 
 For the build stage `pyuca` and `tiktoken` are stubbed in `sys.modules` and

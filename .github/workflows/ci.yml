@@ -294,3 +294,24 @@ jobs:
             ${{ runner.temp }}/bench-determinism/build.tsv
             ${{ runner.temp }}/bench-determinism/build.err
           if-no-files-found: warn
+
+  differential-golden:
+    name: differential golden (compare-only)
+    # Ubuntu-only on purpose: the golden's reference surfaces were exported
+    # under the Linux reference environment recorded in
+    # tools/differential/golden/manifest.json, and the index bytes compared
+    # here are measured on Linux (crates/sag2-bench/README.md).  The checker
+    # runs no reference implementation: it validates the committed golden and
+    # compares a fresh `sag2-cli build` against it.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build the port entry points (release)
+        run: cargo build --release --locked -p sag2-cli -p sag2-bench
+      # `ci_check.py` exit 0 = every recorded item agrees; 1 = a named
+      # divergence; 3 = missing/corrupt golden, missing binary, or a vacuous
+      # comparison.  The command is the same one run locally.
+      - name: compare against the committed golden
+        run: python3 tools/differential/ci_check.py --golden tools/differential/golden

@@ -34,12 +34,13 @@ REJECTION_EXIT = 3
 PANIC_EXIT = 101
 
 
-def run_build(cli: Path, corpus: Path, index: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [str(cli), "build", "--input", str(corpus), "--output", str(index)],
-        capture_output=True,
-        text=True,
-    )
+def run_build(
+    cli: Path, corpus: Path, index: Path, index_workers: int | None = None
+) -> subprocess.CompletedProcess:
+    command = [str(cli), "build", "--input", str(corpus), "--output", str(index)]
+    if index_workers is not None:
+        command.extend(["--index-workers", str(index_workers)])
+    return subprocess.run(command, capture_output=True, text=True)
 
 
 def expression(cli: Path, index: Path, query: str) -> dict:
