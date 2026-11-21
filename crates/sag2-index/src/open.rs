@@ -180,8 +180,9 @@ pub enum RebuildPolicy {
 /// eight (median of two measured samples, 16 CPUs), and 24 / 32 workers regress
 /// to 2,444 ms / 2,453 ms as the oversubscribed threads contend.  The serial
 /// insert, `CREATE INDEX`, `optimize` and statistics phases bound what the
-/// preparation threads can recover, and every extra worker costs about
-/// 1.0 MiB of peak RSS (0.83 MiB per worker over the 8→16 margin), so the clamp
+/// preparation threads can recover, and every extra worker costs peak RSS —
+/// about 1.0 MiB per worker over the 1→8 range, and 0.83 MiB per worker over
+/// 8→32 — so the clamp
 /// stops at the measured knee — 16 is the logical CPU count that knee sits on —
 /// instead of with the parallelism the machine reports.  An explicit count
 /// still overrides.
