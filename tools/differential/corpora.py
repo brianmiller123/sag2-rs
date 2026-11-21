@@ -99,8 +99,6 @@ QUERIES = [
 EMPTY_QUERY = ""
 SINGLE_TOKEN_QUERY = "Rust"
 CAP_QUERY = "Rust ownership " + " ".join(f"tok{index}" for index in range(100))
-CAP_QUERY_TOKENS = len(CAP_QUERY.split())
-CAP_QUERY_TERMS = 80
 
 # The queries the query-result differential replays on every seed corpus.  They
 # are anchored in the shared anchor rows (`_anchors`), so every seed answers

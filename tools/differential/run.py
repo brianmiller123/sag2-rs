@@ -94,6 +94,10 @@ DEFAULT_SEEDS = (1, 2, 3, 4, 5)
 # compared.
 QUERY_LIMITS = (100, 1)
 QUERY_MAX_HOPS = 1
+# The pruning branch runs only at `limit >= 100` (`sag2.py:502`); the prune
+# corpus reads this limit's table to assert the decision.  It must stay in
+# `QUERY_LIMITS` — `run_prune` checks that instead of keying on a literal.
+PRUNING_LIMIT = 100
 
 # `main` returns this when the run compared something and found a difference —
 # a divergence or a failed build on either side.  `0` means every compared item
@@ -476,12 +480,11 @@ def run_seed(
         # "port error is one divergence" contract is not acceptance evidence.
         # The refusal is limit-dependent (the alias only enters the expansion
         # walk at `--limit 100`), so requiring it at every limit would be wrong.
-        ran = [
-            entry["probe"]
-            for entry in result["query"]["limits"].values()
-            if entry["probe"].get("ran")
-        ]
-        if not ran:
+        # A probe blocked by an already-recorded port error (or a missing port
+        # record) has also exercised the refusal clause; that divergence is
+        # reported, not swallowed.
+        probes = [entry["probe"] for entry in result["query"]["limits"].values()]
+        if not any(probe.get("ran") or probe.get("blocked") for probe in probes):
             raise HarnessError(
                 f"seed {seed}: the port-error probe did not run at any limit; "
                 "the query set must contain the documented reference refusal"
@@ -508,7 +511,7 @@ def assert_coverage(results: list[dict]) -> None:
 
     An item may be 0 because both sides produced nothing, which is not
     evidence.  Every content-bearing item must have compared content at least
-    once across the run (or be declared `may_be_empty`).
+    once across the run (or be listed in `compare_query.MAY_BE_EMPTY`).
     """
     coverage = compare_query.Coverage()
     for result in results:
@@ -541,9 +544,14 @@ def run_prune(sag2, cli: Path, bench: Path, root: Path) -> dict:
                 f"prune corpus: the {side.removesuffix('_error')} build failed: "
                 f"{result[side]}"
             )
+    if PRUNING_LIMIT not in QUERY_LIMITS:
+        raise HarnessError(
+            f"QUERY_LIMITS {QUERY_LIMITS} no longer contains the pruning limit "
+            f"{PRUNING_LIMIT}; the prune corpus cannot assert the branch"
+        )
     decisions = {
         qid: record["pruning"]["decision"] if record["pruning"] else None
-        for qid, record in result["query"]["records"]["100"].items()
+        for qid, record in result["query"]["records"][str(PRUNING_LIMIT)].items()
     }
     if "accepted" not in decisions.values():
         raise HarnessError(
@@ -979,7 +987,8 @@ def main(argv=None) -> int:
 
     # Non-vacuity: an item may be 0 because both sides produced nothing, which
     # is not evidence.  Every content-bearing item must have compared content
-    # at least once across the run (or be declared `may_be_empty`).
+    # at least once across the run (or be listed in
+    # `compare_query.MAY_BE_EMPTY`).
     assert_coverage(results)
 
     summary = {

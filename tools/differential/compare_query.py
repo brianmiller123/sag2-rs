@@ -35,14 +35,15 @@ which surfaces the reference never produced.
 A run where an item only ever compared two empty sequences is vacuous.  Every
 content-bearing item therefore records whether at least one comparison had
 content; `Coverage.missing()` names the items that never did, and the harness
-refuses such a run.  An item may be declared `may_be_empty` when emptiness is
-itself the contract.
+refuses such a run.  An item whose emptiness is itself the contract belongs in
+`MAY_BE_EMPTY`.
 """
 
 from __future__ import annotations
 
 import copy
 import struct
+from collections import Counter
 
 # The expansion record's exact fields (ids, kinds, counts, strings).
 EXPANSION_EXACT = (
@@ -101,6 +102,10 @@ REFERENCE_COLLATION_MECHANISM = (
 # The environment value `reference.py` reports for the code-point stub.
 COLLATOR_STUB = "stub(code-point)"
 
+# The comparator's item names: 19 independent comparisons plus three length
+# diagnostics (`query.hop0.count`, `query.expansion.count`,
+# `query.interleave.count`) whose values the corresponding id/order sequences
+# already compare.  `item` carries the aggregate name the summary counts.
 TABLE_ITEMS = (
     "query.expression",
     "query.error",
@@ -126,8 +131,8 @@ TABLE_ITEMS = (
     INTERLEAVE_SCORES,
 )
 
-# Items whose emptiness must not be the whole evidence; `may_be_empty` exempts
-# one whose emptiness is the contract.
+# Items whose emptiness must not be the whole evidence; `MAY_BE_EMPTY` is the
+# exemption for an item whose emptiness is the contract (currently none).
 COVERAGE_ITEMS = (
     "query.frequency",
     HOP0_IDS,
@@ -152,9 +157,7 @@ class Coverage:
         self.content: dict[str, int] = {}
         self.empty: dict[str, int] = {}
 
-    def record(self, item: str, has_content: bool, may_be_empty: bool = False) -> None:
-        if may_be_empty:
-            return
+    def record(self, item: str, has_content: bool) -> None:
         bucket = self.content if has_content else self.empty
         bucket[item] = bucket.get(item, 0) + 1
 
@@ -316,9 +319,8 @@ def _compare_sequence(
     expected: list,
     actual: list,
     context: str,
-    may_be_empty: bool = False,
 ) -> None:
-    coverage.record(item, bool(expected) or bool(actual), may_be_empty)
+    coverage.record(item, bool(expected) or bool(actual))
     if expected == actual:
         return
     for position, (left, right) in enumerate(zip(expected, actual)):
@@ -347,6 +349,20 @@ def _errors_agree(expected: dict | None, actual: dict | None) -> bool:
         expected is not None
         and actual is not None
         and error_identity(expected) == error_identity(actual)
+    )
+
+
+def _one_sided_item(expected: dict | None, actual: dict | None) -> str:
+    """The item for a disagreeing error pair.
+
+    A failure only the reference raised is the reference's, not a port
+    divergence: it is `query.reference_error`, which still fails the run.  Any
+    pair involving a port error is the port's.
+    """
+    return (
+        "query.reference_error"
+        if expected is not None and actual is None
+        else "query.error"
     )
 
 
@@ -468,7 +484,7 @@ def _compare_record(
         if not _errors_agree(expected["expression_error"], actual["expression_error"]):
             _add_error(
                 divergences,
-                "query.expression",
+                _one_sided_item(expected["expression_error"], actual["expression_error"]),
                 query,
                 qid,
                 expected["expression_error"],
@@ -489,7 +505,7 @@ def _compare_record(
         if not _errors_agree(expected["terms_error"], actual["terms_error"]):
             _add_error(
                 divergences,
-                "query.error",
+                _one_sided_item(expected["terms_error"], actual["terms_error"]),
                 query,
                 f"{qid}:terms",
                 expected["terms_error"],
@@ -523,11 +539,7 @@ def _compare_record(
             continue
         if _errors_agree(left_error, right_error):
             continue
-        item = (
-            "query.reference_error"
-            if left_error is not None and right_error is None
-            else "query.error"
-        )
+        item = _one_sided_item(left_error, right_error)
         _add_error(
             divergences,
             item,
@@ -541,7 +553,7 @@ def _compare_record(
         if not _errors_agree(expected["retrieve_error"], actual["retrieve_error"]):
             _add_error(
                 divergences,
-                "query.error",
+                _one_sided_item(expected["retrieve_error"], actual["retrieve_error"]),
                 query,
                 f"{qid}:retrieve",
                 expected["retrieve_error"],
@@ -638,11 +650,7 @@ def _compare_expansion(
     right_terms_error = actual["expansion_terms_error"]
     if left_terms_error or right_terms_error:
         if not _errors_agree(left_terms_error, right_terms_error):
-            item = (
-                "query.reference_error"
-                if left_terms_error and not right_terms_error
-                else "query.error"
-            )
+            item = _one_sided_item(left_terms_error, right_terms_error)
             _add_error(
                 divergences,
                 item,
@@ -776,11 +784,7 @@ def _compare_expansion(
         return
     if left_retrieve_error or right_retrieve_error:
         if not _errors_agree(left_retrieve_error, right_retrieve_error):
-            item = (
-                "query.reference_error"
-                if left_retrieve_error and not right_retrieve_error
-                else "query.error"
-            )
+            item = _one_sided_item(left_retrieve_error, right_retrieve_error)
             _add_error(
                 divergences,
                 item,
@@ -831,11 +835,7 @@ def _compare_expansion(
         right_error = actual_query["error"]
         if left_error or right_error:
             if not _errors_agree(left_error, right_error):
-                item = (
-                    "query.reference_error"
-                    if left_error and not right_error
-                    else "query.error"
-                )
+                item = _one_sided_item(left_error, right_error)
                 _add_error(
                     divergences,
                     item,
@@ -928,43 +928,75 @@ def _compare_expansion(
 def probe_port_error(
     reference: dict, port: dict, reference_collator: str | None = None
 ) -> dict:
-    """Inject a port error on the documented refusal; it must be one divergence.
+    """Inject a port error on the documented refusal; it must add one divergence.
 
     The refused query is exactly the shape where a port error used to be read
     as agreement: the reference failed at `retrieve_expansion` while the port
     succeeded.  The probe mutates a copy of the port record and re-runs the
-    comparator, so its evidence is the comparator's own result on this run's
-    records.
+    comparator on the same records, so its evidence is the comparator's own
+    result on this run.  The check is a **delta** against the unmutated run's
+    items: the injection may add exactly one `query.error` and change nothing
+    else.  A run that already diverges elsewhere (that is what this harness
+    exists to report) therefore keeps its diagnostics instead of aborting.
     """
     for qid, expected in reference.items():
         refusal = expected["expansion_retrieve_error"]
         if not is_documented_refusal(refusal):
             continue
+        if qid not in port:
+            return {
+                "ran": False,
+                "blocked": True,
+                "reason": f"the refused query {qid} has no port record to mutate",
+            }
+        if port[qid]["expansion_retrieve_error"] is not None:
+            return {
+                "ran": False,
+                "blocked": True,
+                "reason": f"the port already errors on the refused query {qid}",
+            }
         mutated = copy.deepcopy(port)
         mutated[qid]["expansion_retrieve_error"] = {
             "class": "injected_probe",
             "detail": "probe: port error injected on the refused query",
         }
+        baseline, _ = compare(reference, port, reference_collator)
+        baseline_port, baseline_reference = split_reference_side(baseline)
         divergences, _ = compare(reference, mutated, reference_collator)
         port_side, reference_side = split_reference_side(divergences)
-        items = [divergence["item"] for divergence in port_side]
+        baseline_items = Counter(divergence["item"] for divergence in baseline_port)
+        mutated_items = Counter(divergence["item"] for divergence in port_side)
+        added = mutated_items - baseline_items
+        removed = baseline_items - mutated_items
+        reference_delta = Counter(
+            divergence["item"] for divergence in reference_side
+        ) - Counter(divergence["item"] for divergence in baseline_reference)
+        if added != Counter({"query.error": 1}) or removed or reference_delta:
+            raise AssertionError(
+                "port-error probe must add exactly one `query.error` divergence "
+                "and change nothing else; got "
+                f"added={dict(added)}, removed={dict(removed)}, "
+                f"reference_change={dict(reference_delta)}"
+            )
         refusals = [
             divergence
             for divergence in reference_side
             if divergence["item"] == "query.reference_refusal"
         ]
-        if len(port_side) != 1 or items != ["query.error"] or len(refusals) != 1:
+        if not refusals:
             raise AssertionError(
-                "port-error probe must produce exactly one port divergence "
-                f"(`query.error`) and keep the reference refusal; got "
-                f"port={items}, reference_side={[d['item'] for d in reference_side]}"
+                "port-error probe lost the reference refusal row; "
+                f"reference_side={[d['item'] for d in reference_side]}"
             )
         return {
             "ran": True,
             "qid": qid,
             "query": expected["query"],
-            "port_divergences": 1,
-            "item": items[0],
+            "baseline_port_divergences": len(baseline_port),
+            "port_divergences": len(port_side),
+            "items": sorted(mutated_items),
+            "added": {"query.error": 1},
+            "item": "query.error",
             "reference_refusal_recorded": True,
             "anchor": REFUSAL_PATH,
         }

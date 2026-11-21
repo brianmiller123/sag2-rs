@@ -34,6 +34,7 @@ The query-result stage is opt-in:
 ```sh
 cargo build -p sag2-bench
 python3 tools/differential/run.py --with-queries --seeds 1,2,3,4,5 --prune-corpus --out <dir>
+python3 tools/differential/test_query_comparator.py   # comparator regressions, no build needed
 ```
 
 `--with-queries` compares the actual retrieval results (`sag2-bench dump`
@@ -47,6 +48,12 @@ order, counts and strings are exact; every float is compared by `f64` bits and
 a mismatch reports its ULP distance (`compare_query.py`).  `--prune-corpus`
 adds a corpus built so the pruning branch accepts, and asserts that decision.
 `--bench` defaults to `target/debug/sag2-bench`.
+
+The comparator's table is 19 independent comparisons plus three length
+diagnostics (`query.hop0.count`, `query.expansion.count`,
+`query.interleave.count`): each count is the length of a sequence the
+comparator already compares element by element, so it narrows a difference to
+a size rather than adding an independent check.
 
 The comparison's query-shaped boundaries are deliberate and measured:
 
@@ -77,9 +84,12 @@ replace` and the key is a quoted string; any other reference `KeyError` (for
 example the int-keyed materialisation one) is `query.reference_error` and fails
 the run.  The refusal row names the anchor and the surfaces the reference never
 produced, and the expansion list it did produce is still compared.  A probe
-that injects a port error on that refused query must yield exactly one
-divergence; the harness runs it and records the result in
-`summary.json`'s `query_probes`.
+injects a port error on that refused query and re-runs the comparator: the
+injection must add exactly one `query.error` over that run's own baseline items
+and change nothing else, so a run that already diverges elsewhere keeps its
+diagnostics instead of aborting.  The harness records the probe result in
+`summary.json`'s `query_probes` (`ran`, `added`, `items`, the baseline and
+mutated port-divergence counts).
 
 A reference-side collation difference is recorded as
 `query.reference_collation`: the reference's `pyuca` dependency is absent, so
@@ -92,9 +102,9 @@ does **not** evidence collation parity — Gate B's `sortkeys` fixtures
 from pyuca 1.2 / UCA 9.0.0 per `golden/manifest.json`) do.
 
 A run also fails when a content-bearing item only ever compared two empty
-sequences (unless the item is declared `may_be_empty`): a zero must be a
-measured comparison, not an empty one.  The per-item coverage counts are
-persisted in `summary.json`'s `query_coverage`.
+sequences (unless the item is listed in `compare_query.MAY_BE_EMPTY`): a zero
+must be a measured comparison, not an empty one.  The per-item coverage counts
+are persisted in `summary.json`'s `query_coverage`.
 
 `--reference` and `--cli` default to `../SAG-Benchmark/sag2/scripts` and
 `target/debug/sag2-cli` relative to this repository.  The output directory

@@ -115,7 +115,7 @@ def _error(payload: list[str]) -> dict:
 
 
 def parse(text: str, queries: dict[str, str] | None = None) -> dict:
-    """Parse the dump TSV into `({qid: record}, header)`."""
+    """Parse the dump TSV into `{"queries": {qid: record}, "meta": header}`."""
     records: dict[str, dict] = {}
     meta: dict[str, str] = {}
     queries = queries or {}
