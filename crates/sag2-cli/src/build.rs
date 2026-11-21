@@ -16,7 +16,9 @@ use crate::options;
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-[--index-workers <n>]";
+[--index-workers <n>]\n\n\
+--index-workers defaults to the machine's available parallelism, capped at 8.  It \
+changes build throughput only, never the inserted rows.";
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.

@@ -409,7 +409,8 @@ object per line) or a directory of UTF-8 files (title = file stem, `path` =
 relative path), and fingerprints the corpus: `sha256` of the file, or of the
 sorted `relpath\0sha256` list for a directory.  `--profile` defaults to
 `sag2-zh-v1`; the identifier is recorded in the index.  `--index-workers <n>`
-(default 1) sets how many workers chunk and tokenise the corpus; it is
+(default: the machine's available parallelism, capped at 8) sets how many
+workers chunk and tokenise the corpus; it is
 throughput-only, not an analysis option: Gate C builds the same golden corpus at
 `index_workers` 1 and 4 and compares the payload bytes and returned candidates,
 so the parallel build is proven equivalent.  `search` opens the

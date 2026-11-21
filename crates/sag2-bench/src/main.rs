@@ -63,7 +63,8 @@ const BUILD_USAGE: &str =
                 [--index-workers N] [--keep] [--format tsv|md]\n\n\
 Each repeat builds into <output>/r<i> with RebuildPolicy::Always.  Repeat 0 is\n\
 warmup: it is reported but excluded from the summary.  Defaults: --repeat 3,\n\
---profile sag2-zh-v1, --index-workers 1, --format tsv.  TSV lines starting with\n\
+--profile sag2-zh-v1, --index-workers <available parallelism capped at 8>,\n\
+--format tsv.  TSV lines starting with\n\
 `#` are metadata; the body has the columns metric, repeat, value.\n\n\
 Determinism compares documents, chunks, freq_keys and index_bytes against the\n\
 warmup.  --repeat 1 has nothing to compare: it prints\n\
@@ -281,7 +282,7 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
         repeat: repeat.unwrap_or(3),
         profile: profile.unwrap_or(defaults.profile),
         chunk_chars: chunk_chars.unwrap_or(defaults.chunk_chars),
-        index_workers: index_workers.unwrap_or(1),
+        index_workers: index_workers.unwrap_or(defaults.index_workers),
         keep,
         format: format.unwrap_or(Format::Tsv),
     }))
