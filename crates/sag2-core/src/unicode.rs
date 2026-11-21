@@ -54,6 +54,14 @@ static NFKD: &[u8] = table!("nfkd.bin");
 static NFD: &[u8] = table!("nfd.bin");
 static COMPOSE: &[u8] = table!("compose.bin");
 
+/// `alnum.bin` holds exactly one bit per Unicode scalar value.
+///
+/// `bit_is_set` answers `false` past the end of a slice, so a truncated or
+/// padded table would compile and silently drop the tail at run time.  Pinning
+/// the length next to the include makes a wrong-size artifact a build error
+/// instead of a Gate D failure.
+const _: () = assert!(ALNUM.len() == 0x110000 / 8);
+
 const MAPPING_RECORD: usize = 17;
 const COMBINING_RECORD: usize = 5;
 const COMPOSE_RECORD: usize = 12;

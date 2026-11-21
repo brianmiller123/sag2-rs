@@ -539,9 +539,17 @@ fn source_content_from(characters: &[char], spans: &[(usize, usize)]) -> String 
     result
 }
 
-/// The final path component, as `Path.name` on Linux.
+/// The final path component, as `PurePath.name` on Linux.
+///
+/// `Path` drops trailing separators and skips empty and `.` segments, so
+/// `PurePath("x.md/").name` is `"x.md"`, not `""`: a trailing separator is not
+/// a component and does not hide the one before it.  `PurePath("/").name` is
+/// `""`, `PurePath(".md/").name` is `.md` (no suffix, as for `.md`), and
+/// `PurePath("x.md/ ").name` is `" "` (the space is a component).
 fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or("")
+    path.split('/')
+        .rfind(|part| !part.is_empty() && *part != ".")
+        .unwrap_or("")
 }
 
 /// `PurePath.suffix.lower()` on Linux.
@@ -680,6 +688,29 @@ mod tests {
         assert_eq!(empty, absent);
         assert_eq!(empty[0].heading, "heading");
         assert_eq!(empty[0].content, "body");
+    }
+
+    #[test]
+    fn trailing_separator_normalizes_like_pure_path() {
+        // `chunking.py:67` resolves the suffix through `Path(path)`, and
+        // `PurePath` drops trailing separators and skips `.` segments:
+        // `PurePath("x.md/").name == "x.md"` → suffix `.md` → Markdown.
+        let source = "# heading\n\nbody text.";
+        let markdown = chunk_document(source, 512, None).expect("a valid target");
+        for path in ["x.md/", "./x.md/", "x.md///", "x.md/.", "a//x.md/"] {
+            assert_eq!(
+                chunk_document(source, 512, Some(path)).expect("a valid target"),
+                markdown,
+                "{path}"
+            );
+        }
+        // A trailing separator alone has no suffix, and the last component of
+        // `.md/`/`.markdown//`/`/` is a dot-file name or nothing at all.
+        for path in [".md/", ".markdown//", "/", "//", "./", "x.md/ ", "a/.md/"] {
+            let chunks = chunk_document(source, 512, Some(path)).expect("a valid target");
+            assert_eq!(chunks[0].heading, "", "{path}");
+            assert_eq!(chunks[0].content, source, "{path}");
+        }
     }
 
     #[test]

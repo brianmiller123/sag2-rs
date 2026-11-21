@@ -27,6 +27,12 @@ CHUNK_COLUMNS = (
 )
 EXPRESSION_PREFIX = "expression: "
 
+# `sag2-cli` exit codes (`main.rs`): 0 success, 2 gate comparison failure
+# (`verify` only), 3 usage/open/build failure — the documented rejection.
+# 101 is Rust's panic exit: a crash is never a rejection.
+REJECTION_EXIT = 3
+PANIC_EXIT = 101
+
 
 def run_build(cli: Path, corpus: Path, index: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -47,7 +53,8 @@ def expression(cli: Path, index: Path, query: str) -> dict:
         if line.startswith(EXPRESSION_PREFIX):
             return {"expression": line[len(EXPRESSION_PREFIX) :]}
     return {
-        "error": f"{completed.returncode}: {(completed.stderr or completed.stdout).strip()}"
+        "error": f"{completed.returncode}: {(completed.stderr or completed.stdout).strip()}",
+        "returncode": completed.returncode,
     }
 
 

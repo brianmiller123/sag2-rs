@@ -14,7 +14,13 @@ and compares every semantic row the plan names:
   `NEAR`, `*`, CJK, combining marks and mixed case).
 
 Divergences are shrunk to a minimal corpus, written under `<out>/repro/<n>/`
-with the exact rerun command and a `case.json` describing the failure.
+with the exact rerun command and a `case.json` describing the failure; the
+recorded expected/actual pair is re-measured on that shipped corpus, not copied
+from the seed corpus the divergence was first found in.
+
+Exit codes: `0` every compared item agrees, `1` at least one divergence or a
+comparison error (a build that failed on either side), `3` the harness itself
+cannot proceed (missing CLI or reference).
 
 The reference needs `sag2.py`, `chunking.py` and `sag2_rank.py`; `pyuca` and
 `tiktoken` are stubbed because nothing compared here uses them.  Run with
@@ -51,6 +57,17 @@ DEFAULT_REFERENCE = REPO_ROOT.parent / "SAG-Benchmark" / "sag2" / "scripts"
 DEFAULT_CLI = REPO_ROOT / "target" / "debug" / "sag2-cli"
 DEFAULT_OUT = REPO_ROOT / "target" / "differential"
 DEFAULT_SEEDS = (1, 2, 3, 4, 5)
+
+# `main` returns this when the run compared something and found a difference —
+# a divergence or a failed build on either side.  `0` means every compared item
+# agrees, so a wrapper can gate on the exit status alone.
+EXIT_DIVERGENCE = 1
+
+# The port's documented invalid-corpus rejection (`build.rs`
+# `BuildError::EmptyDocument`), printed by `main.rs` with exit code 3.  Any
+# other non-zero exit — a panic (101) or a usage error (2) — is a failure, not
+# a rejection.
+DOCUMENTED_BUILD_REJECTION = "needs non-empty title and text"
 
 TABLE_ITEMS = (
     "chunks.row_count",
@@ -181,21 +198,36 @@ def evaluate(
     return result
 
 
-def chunk_count(path: Path) -> int:
+SAG2_TABLES = (
+    "chunks",
+    "chunk_fts",
+    "metadata",
+    "index_statistics",
+    "rust_index_metadata",
+    "source_files",
+)
+
+
+def inspect_index(path: Path) -> dict:
+    """The sag2 tables and chunk rows a build left behind."""
+    state = {"tables": [], "chunks": 0}
     if not path.exists():
-        return 0
+        return state
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
-        present = db.execute(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks')"
-        ).fetchone()[0]
-        return db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] if present else 0
+        names = [
+            row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        ]
+        state["tables"] = sorted(name for name in names if name in SAG2_TABLES)
+        if "chunks" in names:
+            state["chunks"] = db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+        return state
     finally:
         db.close()
 
 
 def evaluate_invalid(sag2, cli: Path, rows: list[dict], work: Path, name: str) -> dict:
-    """Both builds must reject the corpus and commit no chunk rows."""
+    """Both builds must reject the corpus on their documented path."""
     corpus_path = work / f"invalid-{name}.jsonl"
     corpus_bytes = corpora.write(corpus_path, rows)
     port_index = work / f"invalid-{name}-port.sqlite"
@@ -209,46 +241,80 @@ def evaluate_invalid(sag2, cli: Path, rows: list[dict], work: Path, name: str) -
     def clean(message):
         return None if message is None else message.replace(str(work), "<work>")
 
+    port_text = None if completed.returncode == 0 else (
+        completed.stderr or completed.stdout
+    ).strip()
+    port_content = inspect_index(port_index)
+    reference_content = inspect_index(reference_index)
     return {
         "name": name,
         "reference_error": clean(reference_error),
-        "port_error": clean(
-            None
-            if completed.returncode == 0
-            else f"{completed.returncode}: {(completed.stderr or completed.stdout).strip()}"
-        ),
-        "reference_chunks": chunk_count(reference_index),
-        "port_chunks": chunk_count(port_index),
+        "reference_tables": reference_content["tables"],
+        "reference_chunks": reference_content["chunks"],
+        "port_error": clean(port_text),
+        "port_exit": completed.returncode,
+        # A panic prints `thread 'main' panicked at ...`; either signal is a crash.
+        "port_panic": completed.returncode == port.PANIC_EXIT
+        or "panicked at" in (completed.stderr or ""),
+        # Both sides open the output path before validating, so a rejection
+        # leaves a file behind: the reference writes its whole schema (with
+        # zero chunk rows), the port only the empty `metadata` table.  The
+        # reference is the behavioural oracle, not the cleanup one; the port's
+        # rejection must not reach the insert pass, so no `chunks` table.
+        "port_tables": port_content["tables"],
+        "port_chunks": port_content["chunks"],
     }
 
 
 def invalid_divergences(probes: list[dict]) -> list[dict]:
+    """Every invalid corpus both sides failed to refuse on the documented path."""
     divergences = []
     for probe in probes:
         item = f"invalid.{probe['name']}"
-        expected = "reject, 0 chunks"
-        actual = (
-            f"{'reject' if probe['reference_error'] else 'accept'} "
-            f"({probe['reference_chunks']} chunks), "
-            f"{'reject' if probe['port_error'] else 'accept'} "
-            f"({probe['port_chunks']} chunks)"
+        reference_rejected = (
+            (probe["reference_error"] or "").startswith("ValueError:")
+            and probe["reference_chunks"] == 0
         )
-        if probe["reference_error"] and probe["port_error"]:
-            if probe["reference_chunks"] == 0 and probe["port_chunks"] == 0:
-                continue
+        # The port's rejection is exit 3 with `BuildError::EmptyDocument` and
+        # no index written.  A panic, a usage error and a corpus that "fails"
+        # before the output is even opened are all failures.
+        port_rejected = (
+            probe["port_exit"] == port.REJECTION_EXIT
+            and not probe["port_panic"]
+            and DOCUMENTED_BUILD_REJECTION in (probe["port_error"] or "")
+            and "chunks" not in probe["port_tables"]
+            and probe["port_chunks"] == 0
+        )
+        if reference_rejected and port_rejected:
+            continue
         divergences.append(
             {
                 "item": item,
                 "family": item,
-                "expected": expected,
-                "actual": actual,
+                "expected": (
+                    "documented rejection on both sides (reference ValueError, "
+                    f"port exit {port.REJECTION_EXIT} with "
+                    f"{DOCUMENTED_BUILD_REJECTION!r}), no chunks table, no rows"
+                ),
+                "actual": (
+                    f"reference: {probe['reference_error'] or 'accept'} "
+                    f"(tables: {probe['reference_tables'] or 'none'}, "
+                    f"{probe['reference_chunks']} chunks); "
+                    f"port: exit {probe['port_exit']}"
+                    f"{' panic' if probe['port_panic'] else ''} "
+                    f"{(probe['port_error'] or 'accept')!r} "
+                    f"(tables: {probe['port_tables'] or 'none'}, "
+                    f"{probe['port_chunks']} chunks)"
+                ),
             }
         )
     return divergences
 
 
-def run_seed(sag2, cli: Path, seed: int, root: Path) -> dict:
-    rows = corpora.corpus(seed)
+def run_seed(
+    sag2, cli: Path, seed: int, root: Path, documents: int = corpora.DOCUMENTS_PER_SEED
+) -> dict:
+    rows = corpora.corpus(seed, documents)
     result = evaluate(sag2, cli, rows, root, corpora.QUERIES)
     for side in ("reference_error", "port_error"):
         if result[side]:
@@ -345,10 +411,46 @@ def minimize(sag2, cli: Path, seed: int, rows: list[dict], divergence: dict, roo
         "seed": seed,
         "family": family,
         "item": divergence["item"],
+        "query": divergence.get("query"),
         "expected": divergence["expected"],
         "actual": divergence["actual"],
         "rows": reduced,
         "budget_calls": 160 - budget[0],
+    }
+
+
+def remeasure(sag2, cli: Path, case: dict, root: Path) -> dict:
+    """Re-measure `case`'s family on the minimised corpus it ships.
+
+    `minimize` shrinks the corpus and returns the seed-level pair unchanged, so
+    writing that pair next to the reduced corpus would describe documents the
+    directory does not contain.  This re-runs the comparison on the shipped
+    bytes and records what they measure.
+    """
+    family = case["family"]
+    if family.startswith("invalid."):
+        name = family.removeprefix("invalid.")
+        divergences = invalid_divergences(
+            [evaluate_invalid(sag2, cli, case["rows"], root, name)]
+        )
+    else:
+        queries = [case["query"]] if case["query"] is not None else []
+        divergences = evaluate(sag2, cli, case["rows"], root, queries)["divergences"]
+    matched = [
+        divergence
+        for divergence in divergences
+        if divergence["family"] == family and divergence.get("query") == case["query"]
+    ]
+    if not matched:
+        raise HarnessError(
+            f"seed {case['seed']}: the minimised corpus no longer shows the "
+            f"{family!r} divergence, so the repro cannot be recorded"
+        )
+    return {
+        "item": matched[0]["item"],
+        "expected": matched[0]["expected"],
+        "actual": matched[0]["actual"],
+        "measured_divergences": len(divergences),
     }
 
 
@@ -372,7 +474,12 @@ def write_repro(directory: Path, case: dict) -> None:
         f"* seed: {case['seed']}",
         f"* divergence family: `{case['family']}`",
         f"* documents: {case['documents']} (minimised from {case['seed']}'s corpus)",
+        f"* divergences on this corpus: {case['measured_divergences']}",
         f"* corpus sha256: `{case['corpus_sha256']}`",
+        "",
+        "`expected` and `actual` below are measured on the shipped",
+        "`corpus.jsonl`, not copied from the seed corpus the divergence was",
+        "first found in.",
         "",
         "Reference:",
         "",
@@ -439,6 +546,15 @@ def main(argv=None) -> int:
     parser.add_argument("--reference", type=Path, default=DEFAULT_REFERENCE)
     parser.add_argument("--cli", type=Path, default=DEFAULT_CLI)
     parser.add_argument("--corpus", type=Path, help="evaluate one corpus JSONL instead of the seeds")
+    parser.add_argument(
+        "--documents",
+        type=int,
+        default=corpora.DOCUMENTS_PER_SEED,
+        help=(
+            "documents per seed; above 256 the corpus crosses the prepare "
+            "batch both builds use, below it stays in one batch"
+        ),
+    )
     parser.add_argument("--no-minimize", action="store_true")
     parser.add_argument("--keep", action="store_true", help="keep the per-case build directories")
     args = parser.parse_args(argv)
@@ -471,14 +587,17 @@ def main(argv=None) -> int:
             encoding="utf-8",
         )
         print(json.dumps(result["divergences"], ensure_ascii=False, indent=2))
+        failed = bool(
+            result["divergences"] or result["port_error"] or result["reference_error"]
+        )
         if not args.keep:
             shutil.rmtree(build_root, ignore_errors=True)
-        return 0
+        return EXIT_DIVERGENCE if failed else 0
 
     seeds = [int(value) for value in args.seeds.split(",") if value.strip()]
     results = []
     for seed in seeds:
-        result = run_seed(sag2, args.cli, seed, build_root)
+        result = run_seed(sag2, args.cli, seed, build_root, args.documents)
         results.append(result)
         (args.out / f"seed-{seed}.json").write_text(
             json.dumps(strip_internal(result), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -499,6 +618,7 @@ def main(argv=None) -> int:
                         "seed": result["seed"],
                         "family": divergence["family"],
                         "item": divergence["item"],
+                        "query": None,
                         "expected": divergence["expected"],
                         "actual": divergence["actual"],
                         "rows": corpora.invalid_corpora()[name],
@@ -516,6 +636,7 @@ def main(argv=None) -> int:
                 cases.append(case)
 
     for position, case in enumerate(cases, start=1):
+        case.update(remeasure(sag2, args.cli, case, build_root))
         write_repro(repro_root / f"{position:02d}", case)
 
     summary = {
@@ -536,6 +657,7 @@ def main(argv=None) -> int:
                 "seed": case["seed"],
                 "family": case["family"],
                 "documents": len(case["rows"]),
+                "measured_divergences": case["measured_divergences"],
             }
             for position, case in enumerate(cases, start=1)
         ],
@@ -550,6 +672,12 @@ def main(argv=None) -> int:
     print(f"divergences: {total} across {len(results)} seeds; repros: {len(cases)}")
     if not args.keep:
         shutil.rmtree(build_root, ignore_errors=True)
+    if total:
+        print(
+            f"differential: {total} divergence(s) across {len(results)} seeds",
+            file=sys.stderr,
+        )
+        return EXIT_DIVERGENCE
     return 0
 
 

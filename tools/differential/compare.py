@@ -8,6 +8,8 @@ statistics are compared as raw `f64` bit patterns, matching Gate D
 
 from __future__ import annotations
 
+from port import REJECTION_EXIT
+
 CHUNK_FIELDS = (
     "id",
     "document_id",
@@ -100,8 +102,13 @@ def compare(reference: dict, port: dict) -> list[dict]:
         ref_error = "error" in ref
         port_error = "error" in port_value
         if ref_error and port_error:
-            # Both reject the query; the two error texts are not comparable.
-            continue
+            # Both sides refused the query.  The reference raises inside
+            # `match_query`; the port must reach its own rejection (exit 3).
+            # `port.expression` also reports a panic (101) and a usage error (2)
+            # as `error`, so "both raised" alone would count a crash as
+            # agreement.  The two error texts are not comparable.
+            if port_value.get("returncode") == REJECTION_EXIT:
+                continue
         _add(divergences, f"match_query[{query!r}]", ref, port_value, query=query)
 
     return divergences

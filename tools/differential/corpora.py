@@ -19,7 +19,10 @@ import json
 import random
 from pathlib import Path
 
-# Documents per seed.  The plan asks for at least 200.
+# Documents per seed.  The plan asks for at least 200.  210 stays below the
+# 256-document prepare batch both builds use (`build.rs`
+# `PREPARE_BATCH_DOCUMENTS`, `sag2.py`'s `islice(inputs, 256)`), so a seed only
+# crosses that boundary when `run.py --documents` asks for it.
 DOCUMENTS_PER_SEED = 210
 
 # The plan's `idx` dimension: key absent, present JSON null, present text.
@@ -172,6 +175,37 @@ def _anchors() -> list[dict]:
         },
         {"title": "Null path markdown-shaped", "text": "# Heading one\n\nbody text here.", "path": None},
         {"title": "Absent path markdown-shaped", "text": "# Heading one\n\nbody text here."},
+        # `chunking.py:67` resolves the suffix through `Path(path)`, which
+        # drops trailing separators and skips `.` segments: `PurePath("x.md/")
+        # .name == "x.md"`, so the Markdown branch is taken.  A trailing
+        # separator is not a suffix, and `/`, `.md/`, `.markdown//` have none.
+        {
+            "title": "Trailing slash md",
+            "text": "# Heading one\n\nbody text here.\n\n## Sub\n\nmore body.",
+            "path": "x.md/",
+        },
+        {
+            "title": "Trailing slash dot slash md",
+            "text": "# Nested heading\n\nnested body.",
+            "path": "./x.md/",
+        },
+        {
+            "title": "Trailing dot segment md",
+            "text": "# Collapsed heading\n\ncollapsed body.",
+            "path": "x.md/.",
+        },
+        {"title": "Trailing slash dotfile", "text": "# not a heading\n\nplain text.", "path": ".md/"},
+        {
+            "title": "Double trailing slash dotfile",
+            "text": "# not a heading\n\nplain text.",
+            "path": ".markdown//",
+        },
+        {"title": "Root path", "text": "# not a heading\n\nplain text.", "path": "/"},
+        {
+            "title": "Trailing space after slash",
+            "text": "# not a heading\n\nplain text.",
+            "path": "x.md/ ",
+        },
         {"title": "无路径 long line", "text": "x" * 3000},
         {"title": "Minified", "text": ("word " * 900).strip()},
         {"title": "CRLF doc", "text": "first line.\r\nsecond line!\r\nthird?"},

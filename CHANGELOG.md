@@ -316,6 +316,18 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   before retrieving when `match_query` produced nothing (`sag2.py:956`), so "no
   candidates" is its answer and the guard belongs at the CLI's retrieval call
   (`ee9f49a` added the unchecked path, audit 2026-11-21 U2).
+- `chunk_document` resolves a trailing separator the way `PurePath` does. The
+  last component came from `rsplit('/')`, so `"x.md/"` ended in an empty
+  component: its suffix was `""` and the row took the plain-text branch, while
+  the reference's `Path("x.md/")` drops the separator, sees `.md` and parses
+  Markdown headings (`chunking.py:67`). That row produced one fewer chunk, a
+  `""` heading, a whole-document span and different statistics than the
+  reference. `file_name` now skips empty and `.` components like `PurePath`, so
+  `x.md/`, `./x.md/` and `x.md/.` are Markdown while `.md/`, `.markdown//` and
+  `/` stay suffix-less and `x.md/ ` still ends in a space component. Found by
+  the seeded differential harness's trailing-slash anchors (B2-n H1: 19
+  divergences on the old resolver, 0 after,
+  `reviews/b2n-differential-fuzz/n1-fix.md`).
 
 ### Reference divergences
 
