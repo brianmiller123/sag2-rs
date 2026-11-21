@@ -24,6 +24,7 @@ numbers are compared by the bits of their value.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import os
@@ -97,6 +98,28 @@ def judge_record() -> dict:
     }
 
 
+#: One `--context` payload: a compact state and one question, as both drivers
+#: record them (`plans/context-parity.md` §2).
+PAYLOAD_STATE = (
+    '{"original_question":"query","previously_retrieved_evidence":[],'
+    '"current_search_query": "query"}'
+)
+PAYLOAD_QUESTIONS = (
+    '{"candidate_2":{"type":"noul","instructions":{"question":"criterion",'
+    '"candidate_title":"two","candidate_passage":"two\nbody"}}}'
+)
+
+
+def payload_record(state: str = PAYLOAD_STATE, questions: str = PAYLOAD_QUESTIONS) -> dict:
+    return {
+        "state": state,
+        "state_sha256": hashlib.sha256(state.encode("utf-8")).hexdigest(),
+        "questions": questions,
+        "heading": [False],
+        "batches": [1],
+    }
+
+
 def reference_record() -> dict:
     return {
         "qid": "q0",
@@ -142,6 +165,7 @@ def reference_record() -> dict:
                 }
             ]
         ],
+        "payloads": [],
         "usage": {
             "requests": 2,
             "judgments": 4,
@@ -157,6 +181,14 @@ def surfaces() -> tuple[dict, dict]:
     """A reference surface and a port surface that agree on every item."""
     reference = {"q0": reference_record()}
     port = copy.deepcopy(reference)
+    return reference, port
+
+
+def payload_surfaces() -> tuple[dict, dict]:
+    """Two surfaces that agree, with one recorded `--context` payload."""
+    reference, port = surfaces()
+    reference["q0"]["payloads"] = [payload_record()]
+    port["q0"]["payloads"] = [payload_record()]
     return reference, port
 
 
@@ -329,6 +361,89 @@ class MutationTest(unittest.TestCase):
             [compare_judge.judge_item("new_field")],
             [divergence["item"] for divergence in compared],
         )
+
+
+    # -- the `--context` payload rows --------------------------------------
+
+    def test_a_state_byte_change_names_the_row_and_the_offset(self):
+        reference, port = payload_surfaces()
+        port["q0"]["payloads"][0]["state"] = port["q0"]["payloads"][0]["state"][:-1]
+
+        compared = divergences(reference, port)
+
+        items = [divergence["item"] for divergence in compared]
+        self.assertEqual([compare_judge.PAYLOAD_STATE], items)
+        state = next(
+            divergence
+            for divergence in compared
+            if divergence["item"] == compare_judge.PAYLOAD_STATE
+        )
+        self.assertIn("payload[0].state offset", state["context"])
+        self.assertIn("\"query\"}".strip("\\"), state["expected"])
+
+    def test_a_state_hash_change_is_named_on_its_own_row(self):
+        reference, port = payload_surfaces()
+        port["q0"]["payloads"][0]["state_sha256"] = "0" * 64
+
+        compared = divergences(reference, port)
+
+        self.assertEqual(
+            [compare_judge.PAYLOAD_STATE_SHA256],
+            [divergence["item"] for divergence in compared],
+        )
+
+    def test_a_question_key_reorder_names_the_row(self):
+        reference, port = payload_surfaces()
+        reordered = (
+            '{"candidate_2":{"instructions":{"question":"criterion",'
+            '"candidate_title":"two","candidate_passage":"two\\nbody"},"type":"noul"}}'
+        )
+        port["q0"]["payloads"][0]["questions"] = reordered
+
+        compared = divergences(reference, port)
+
+        items = [divergence["item"] for divergence in compared]
+        self.assertEqual([compare_judge.PAYLOAD_QUESTIONS], items)
+        self.assertIn("payload[0].questions offset", compared[0]["context"])
+
+    def test_a_heading_flag_change_names_the_row(self):
+        reference, port = payload_surfaces()
+        port["q0"]["payloads"][0]["heading"] = [True]
+
+        compared = divergences(reference, port)
+
+        self.assertEqual(
+            [compare_judge.PAYLOAD_HEADING],
+            [divergence["item"] for divergence in compared],
+        )
+        self.assertIn("payload[0].heading", compared[0]["context"])
+
+    def test_a_batch_boundary_change_is_not_compared(self):
+        reference, port = payload_surfaces()
+        port["q0"]["payloads"][0]["batches"] = [2]
+
+        self.assertEqual([], divergences(reference, port))
+
+    def test_a_dropped_payload_is_named(self):
+        reference, port = payload_surfaces()
+        port["q0"]["payloads"].append(copy.deepcopy(port["q0"]["payloads"][0]))
+
+        compared = divergences(reference, port)
+
+        self.assertEqual(
+            [compare_judge.PAYLOAD_COUNT],
+            [divergence["item"] for divergence in compared],
+        )
+
+    def test_payload_rows_are_in_the_table(self):
+        for item in (
+            compare_judge.PAYLOAD_COUNT,
+            compare_judge.PAYLOAD_STATE,
+            compare_judge.PAYLOAD_STATE_SHA256,
+            compare_judge.PAYLOAD_QUESTIONS,
+            compare_judge.PAYLOAD_HEADING,
+        ):
+            self.assertIn(item, compare_judge.TABLE_ITEMS)
 
     def test_each_mutation_exits_one(self):
         mutations = (
@@ -852,7 +967,14 @@ class ErrorClassificationTest(unittest.TestCase):
     """
 
     def record_for(self, error: BaseException) -> dict:
+        class FakeJevClient:
+            """The class `object.__new__` needs; `score` is never reached."""
+
+            async def score(self, *args, **kwargs):  # pragma: no cover
+                raise AssertionError("the failing search never scores")
+
         sag2 = mock.Mock()
+        sag2.JevClient = FakeJevClient
         sag2.search_sag2.side_effect = error
         return judge_reference._record(
             sag2,
@@ -974,6 +1096,7 @@ class ParseTest(unittest.TestCase):
         text = "\n".join(
             [
                 "# judge parity",
+                "# context none",
                 "# corpus_fingerprint " + "0" * 64,
                 "# max_hops 0",
                 "# candidate_k 100",
@@ -989,6 +1112,7 @@ class ParseTest(unittest.TestCase):
         text = "\n".join(
             [
                 "# judge parity",
+                "# context none",
                 "# corpus_fingerprint " + "0" * 64,
                 "# max_hops 0",
                 "# candidate_k 100",
@@ -1008,6 +1132,7 @@ class ParseTest(unittest.TestCase):
         record = reference_record()
         lines = [
             "# judge parity",
+            "# context none",
             "# corpus_fingerprint " + "0" * 64,
             "# max_hops 1",
             "# candidate_k 100",

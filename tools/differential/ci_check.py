@@ -67,6 +67,7 @@ sys.path.insert(0, str(HERE))
 import compare  # noqa: E402  - local modules after the path insert
 import compare_judge  # noqa: E402
 import compare_query  # noqa: E402
+import contexts  # noqa: E402
 import judge_port  # noqa: E402
 import port  # noqa: E402
 import query_port  # noqa: E402
@@ -84,6 +85,7 @@ REQUIRED_FILES = (
     "reference/build.json",
     "reference/query.json",
     "reference/judge.json",
+    "reference/context.json",
 )
 MANIFEST = "manifest.json"
 REPORT = "report.txt"
@@ -215,6 +217,11 @@ def expected_selectors() -> dict:
         "coverage": {
             "isalnum_codepoints": list(EXPECTED_ISALNUM_CODEPOINTS),
             "requires_null_path": EXPECTED_REQUIRES_NULL_PATH,
+        },
+        "context": {
+            "config": dict(contexts.CONTEXT_CONFIG),
+            "qid": contexts.GOLDEN_QID,
+            "cells": contexts.selector_cells(),
         },
     }
 
@@ -594,6 +601,200 @@ def load_judge_stage(judge, selectors: dict, fingerprint: str) -> list[dict]:
     return ordered
 
 
+def load_context_stage(context, selectors: dict, fingerprint: str) -> dict:
+    """Validate `reference/context.json` against the pinned cell matrix.
+
+    The cell list and every cell's `max_hops`/branch expectation must equal
+    `contexts.selector_cells()` in both directions (a dropped, added or
+    re-specified cell is exit 3), the document must certify the golden corpus,
+    and every payload's `state_sha256` must be the sha256 of its `state` — the
+    committed strings are re-hashed here, so an edited dump is caught before a
+    single comparison runs.
+    """
+    import hashlib
+
+    if not isinstance(context, dict):
+        raise GoldenError(
+            f"reference/context.json is {type(context).__name__}, not a JSON object"
+        )
+    if context.get("corpus_fingerprint") != fingerprint:
+        raise GoldenError(
+            "reference/context.json certifies another corpus: "
+            f"{context.get('corpus_fingerprint')} != {fingerprint}"
+        )
+    expected = selectors["context"]
+    if context.get("config") != expected["config"]:
+        raise GoldenError(
+            f"reference/context.json config is {display(context.get('config'))}, "
+            f"the selectors replay {display(expected['config'])}"
+        )
+    if context.get("qid") != expected["qid"]:
+        raise GoldenError(
+            f"reference/context.json qid is {display(context.get('qid'))}, the "
+            f"selectors replay {display(expected['qid'])}"
+        )
+    require_text(context.get("query"), "reference/context.json query")
+    require_text(context.get("collator"), "reference/context.json collator")
+    cells = context.get("cells")
+    if not isinstance(cells, list):
+        raise GoldenError("reference/context.json's `cells` is not a list")
+    names = [cell.get("name") if isinstance(cell, dict) else None for cell in cells]
+    expected_cells = expected["cells"]
+    if names != [cell["name"] for cell in expected_cells]:
+        raise GoldenError(
+            f"reference/context.json records cells {names}, the selectors replay "
+            f"{[cell['name'] for cell in expected_cells]}"
+        )
+    records: dict[str, dict] = {}
+    guard_cells: list[dict] = []
+    for cell, spec in zip(cells, expected_cells):
+        if not isinstance(cell, dict) or not {
+            "name",
+            "qid",
+            "max_hops",
+            "branch",
+            "context",
+            "queries",
+        } <= set(cell):
+            raise GoldenError(f"a context cell is malformed: {display(cell)}")
+        if cell["qid"] != expected["qid"]:
+            raise GoldenError(
+                f"context cell {cell['name']!r} replays {cell['qid']!r}, not "
+                f"{expected['qid']!r}"
+            )
+        if cell["max_hops"] != spec["max_hops"]:
+            raise GoldenError(
+                f"context cell {cell['name']!r} runs at max_hops "
+                f"{cell['max_hops']!r}, the selectors say {spec['max_hops']!r}"
+            )
+        if cell["branch"] != spec["branch"]:
+            raise GoldenError(
+                f"context cell {cell['name']!r} branch is "
+                f"{display(cell['branch'])}, the selectors say "
+                f"{display(spec['branch'])}"
+            )
+        if cell["context"] is None and cell["name"] != "none":
+            raise GoldenError(f"context cell {cell['name']!r} has no context")
+        assertions = cell.get("assertions")
+        if not isinstance(assertions, dict):
+            raise GoldenError(
+                f"context cell {cell['name']!r}'s assertions are malformed"
+            )
+        branch = dict(spec["branch"])
+        if "merge" in assertions:
+            merge = assertions["merge"]
+            if not isinstance(merge, dict) or not {"hop", "passage_ids"} <= set(merge):
+                raise GoldenError(
+                    f"context cell {cell['name']!r}'s merge assertions are malformed"
+                )
+            branch["merge"] = merge
+        guard_cells.append(
+            {
+                "name": cell["name"],
+                "max_hops": cell["max_hops"],
+                "branch": branch,
+                "context": cell["context"],
+            }
+        )
+        queries = cell["queries"]
+        if not isinstance(queries, dict) or set(queries) != {expected["qid"]}:
+            raise GoldenError(
+                f"context cell {cell['name']!r} records queries "
+                f"{sorted(queries) if isinstance(queries, dict) else queries}, "
+                f"expected [{expected['qid']!r}]"
+            )
+        record = queries[expected["qid"]]
+        if not isinstance(record, dict) or not {
+            "qid",
+            "query",
+            "error",
+            "payloads",
+            "baseline",
+            "candidates",
+            "trace",
+            "pool_ids",
+            "pool_values",
+            "evidence",
+            "usage",
+            "algorithm",
+        } <= set(record):
+            raise GoldenError(
+                f"context cell {cell['name']!r}'s record is malformed"
+            )
+        if record["qid"] != expected["qid"] or record["query"] != context["query"]:
+            raise GoldenError(
+                f"context cell {cell['name']!r}'s record names "
+                f"{record['qid']!r}/{record['query']!r}"
+            )
+        if not isinstance(record["payloads"], list):
+            raise GoldenError(
+                f"context cell {cell['name']!r}'s payloads are not a list"
+            )
+        for hop, payload in enumerate(record["payloads"]):
+            if not isinstance(payload, dict) or not {
+                "state",
+                "state_sha256",
+                "questions",
+                "heading",
+                "batches",
+            } <= set(payload):
+                raise GoldenError(
+                    f"context cell {cell['name']!r} hop {hop}'s payload is malformed"
+                )
+            require_text(payload["state"], "a payload state")
+            require_text(payload["questions"], "a payload question set")
+            digest = hashlib.sha256(payload["state"].encode("utf-8")).hexdigest()
+            if payload["state_sha256"] != digest:
+                raise GoldenError(
+                    f"context cell {cell['name']!r} hop {hop}'s state_sha256 is "
+                    f"{payload['state_sha256']!r}, the state hashes to {digest!r}"
+                )
+            try:
+                questions = json.loads(payload["questions"])
+            except json.JSONDecodeError as error:
+                raise GoldenError(
+                    f"context cell {cell['name']!r} hop {hop}'s questions are not "
+                    f"JSON: {error}"
+                ) from error
+            if not isinstance(questions, dict) or not questions:
+                raise GoldenError(
+                    f"context cell {cell['name']!r} hop {hop} carries no question"
+                )
+            if not isinstance(payload["heading"], list) or len(payload["heading"]) != len(
+                questions
+            ):
+                raise GoldenError(
+                    f"context cell {cell['name']!r} hop {hop}'s heading flags do "
+                    "not match its questions"
+                )
+        if record["payloads"] and len(record["payloads"]) != len(record["pool_ids"]):
+            raise GoldenError(
+                f"context cell {cell['name']!r} records "
+                f"{len(record['payloads'])} payload(s) for "
+                f"{len(record['pool_ids'])} judge round(s)"
+            )
+        records[cell["name"]] = record
+    try:
+        branches = contexts.check_branches(guard_cells, records)
+    except contexts.BranchError as error:
+        raise GoldenError(
+            f"the committed context matrix no longer exercises its branches: {error}"
+        ) from error
+    if context.get("branches") != branches:
+        raise GoldenError(
+            "reference/context.json records different branch measurements than "
+            f"the matrix produces: {display(context.get('branches'))} != "
+            f"{display(branches)}"
+        )
+    return {
+        "document": context,
+        "cells": cells,
+        "guard_cells": guard_cells,
+        "records": records,
+        "branches": branches,
+    }
+
+
 def load_golden(root: Path) -> dict:
     manifest = load_manifest(root)
     payloads = validate_files(root, manifest)
@@ -651,6 +852,11 @@ def load_golden(root: Path) -> dict:
     judge = parse_payload("reference/judge.json", payloads["reference/judge.json"])
     judge_configs = load_judge_stage(judge, selectors, fingerprint)
 
+    context = parse_payload(
+        "reference/context.json", payloads["reference/context.json"]
+    )
+    context_stage = load_context_stage(context, selectors, fingerprint)
+
     rejections = manifest["rejections"]
     if not isinstance(rejections, dict) or not isinstance(rejections.get("rows"), list):
         raise GoldenError("the manifest's rejection probes are malformed")
@@ -684,6 +890,7 @@ def load_golden(root: Path) -> dict:
         "query": query,
         "judge": judge,
         "judge_configs": judge_configs,
+        "context": context_stage,
         "rejections": rejections,
     }
 
@@ -714,9 +921,17 @@ def judge_surface(
     config: dict,
     texts: dict,
     explicit_flags: bool,
+    context: Path | None = None,
 ) -> dict:
     return judge_port.dump(
-        bench, index, queries, max_hops, config, texts, explicit_flags=explicit_flags
+        bench,
+        index,
+        queries,
+        max_hops,
+        config,
+        texts,
+        explicit_flags=explicit_flags,
+        context=context,
     )
 
 
@@ -898,6 +1113,24 @@ def check_bindings(golden: dict) -> dict:
     return counts
 
 
+def run_all(jobs: list) -> list:
+    """Run independent port dumps concurrently, results in submission order.
+
+    Each dump is a separate process reading the same built index; running them
+    at once changes nothing about their bytes, and the comparisons below stay
+    serial and in the declared order, so the report is deterministic.
+    """
+    import concurrent.futures
+
+    if len(jobs) <= 1:
+        return [job() for job in jobs]
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(8, len(jobs))
+    ) as pool:
+        futures = [pool.submit(job) for job in jobs]
+        return [future.result() for future in futures]
+
+
 def write_surface(work: Path, name: str, surface) -> None:
     path = work / "port" / name
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -909,6 +1142,158 @@ def write_surface(work: Path, name: str, surface) -> None:
 
 def write_queries(path: Path, queries: list[tuple[str, str]]) -> None:
     path.write_text("".join(f"{qid}\t{query}\n" for qid, query in queries), encoding="utf-8")
+
+
+def check_context(golden: dict, bench: Path, index: Path, work: Path) -> dict:
+    """Compare every context cell against the port's real payload builder.
+
+    The cells run in the committed order, with `none` first.  The `chain` cell
+    is the real turn-1 -> turn-2 link: its context is re-derived from the
+    port's own `none` record (`contexts.chain_context`), compared with the
+    committed one as a named `context.chain` row, and then used for the run —
+    so a port whose turn 1 drifted is named instead of being fed a context it
+    would never have produced.
+    """
+    stage = golden["context"]
+    document = stage["document"]
+    qid, query = document["qid"], document["query"]
+    queries_path = work / "queries-context.tsv"
+    write_queries(queries_path, [(qid, query)])
+    divs: list[dict] = []
+    coverage = compare_judge.Coverage()
+    cells = stage["cells"]
+
+    def write_cell_context(cell, context_object):
+        if context_object is None:
+            return None
+        path = work / f"context-{cell['name']}.json"
+        contexts.write(path, context_object)
+        return path
+
+    def dump_job(cell, context_path):
+        def run():
+            return judge_surface(
+                bench,
+                index,
+                queries_path,
+                cell["max_hops"],
+                document["config"],
+                {qid: query},
+                True,
+                context=context_path,
+            )
+
+        return run
+
+    planned: dict[str, Path | None] = {}
+    surfaces: dict[str, dict] = {}
+    # `none` is turn 1 of the chain, so it runs first; the rest then run
+    # concurrently (independent processes over the same index).
+    none_cell = next(cell for cell in cells if cell["name"] == "none")
+    planned["none"] = write_cell_context(none_cell, none_cell["context"])
+    surfaces["none"] = dump_job(none_cell, planned["none"])()
+
+    lookup = None
+    chain_row = None
+    jobs = []
+    for cell in cells:
+        if cell["name"] == "none":
+            continue
+        context_object = cell["context"]
+        if cell["name"] == "chain":
+            if lookup is None:
+                lookup = contexts.lookup_from_index(index)
+            none_record = (surfaces["none"]["queries"]).get(qid)
+            if none_record is not None and not none_record.get("error"):
+                try:
+                    derived = contexts.chain_context(none_record, lookup, query)
+                except ValueError as error:
+                    raise GoldenError(
+                        f"the chain cannot be re-derived from the port's turn 1: {error}"
+                    ) from error
+                if contexts.serialise(derived) != contexts.serialise(context_object):
+                    chain_row = {
+                        "item": "context.chain",
+                        "family": "context.chain",
+                        "query": query,
+                        "context": f"{qid} chain",
+                        "expected": display(
+                            sorted((context_object or {}).get("evidence") or [])
+                        ),
+                        "actual": display(
+                            sorted(derived.get("evidence") or [])
+                        ),
+                        "detail": (
+                            "the port's turn 1 does not reproduce the committed "
+                            "chain context"
+                        ),
+                    }
+                # Run the chain with the context this port's own turn 1
+                # produces: that is the real multi-turn link.
+                context_object = derived
+        planned[cell["name"]] = write_cell_context(cell, context_object)
+        jobs.append((cell, planned[cell["name"]]))
+    for (cell, _), surface in zip(
+        jobs, run_all([dump_job(cell, path) for cell, path in jobs])
+    ):
+        surfaces[cell["name"]] = surface
+    if chain_row is not None:
+        divs.append(chain_row)
+
+    ran: list[str] = []
+    for cell in cells:
+        name = cell["name"]
+        ran.append(name)
+        port_surface = surfaces[name]
+        write_surface(work, f"context-{name}.json", port_surface)
+        header = {
+            "judge": "parity",
+            "context": (
+                str(planned[name]) if planned[name] is not None else "none"
+            ),
+            "max_hops": str(cell["max_hops"]),
+            **document["config"],
+        }
+        premises = compare_judge.compare_parameters(port_surface["meta"], header)
+        premises += compare_judge.fingerprint_divergences(
+            golden["fingerprint"], port_surface["meta"].get("corpus_fingerprint"), "port"
+        )
+        if premises:
+            divs.extend(_label(premises, name))
+            continue
+        port_record = port_surface["queries"].get(qid)
+        if port_record is None:
+            divs.append(
+                {
+                    "item": "context.missing",
+                    "family": "context.missing",
+                    "query": query,
+                    "context": f"{qid} {name}",
+                    "expected": "present",
+                    "actual": "<missing>",
+                }
+            )
+            continue
+        compared, cell_coverage = compare_judge.compare(
+            {qid: stage["records"][name]},
+            {qid: port_record},
+            document["collator"],
+        )
+        port_side, reference_side = compare_query.split_reference_side(compared)
+        divs.extend(_label(port_side, name))
+        divs.extend(_label(reference_side, name))
+        coverage.merge(cell_coverage)
+    if ran != [cell["name"] for cell in cells]:
+        raise GoldenError(f"the context cells that ran are {ran}")
+    refuse_vacuous("context", coverage.missing())
+    return {"divergences": divs, "branches": stage["branches"], "ran": ran}
+
+
+def _label(divergences: list[dict], name: str) -> list[dict]:
+    """Prefix each divergence's context with the cell it came from."""
+    for divergence in divergences:
+        divergence["context"] = f"{name}: {divergence.get('context', '')}"
+    return divergences
 
 
 def check(golden: dict, cli: Path, bench: Path, work: Path) -> int:
@@ -979,43 +1364,57 @@ def check(golden: dict, cli: Path, bench: Path, work: Path) -> int:
     # `defaults` configuration is run without the parameter flags, so the port's
     # own default constants are what the header has to report.
     judge_coverage = compare_judge.Coverage()
+    judge_jobs = []
     for record in golden["judge_configs"]:
         judge_path = work / f"queries-{record['name']}.tsv"
         write_queries(judge_path, [(qid, texts[qid]) for qid in record["qids"]])
         for hop in selectors["judge_max_hops"]:
-            entry = record["hops"][str(hop)]
-            port_surface = judge_surface(
-                bench,
-                index,
-                judge_path,
-                hop,
-                record["config"],
-                texts,
-                record["explicit_flags"],
+            judge_jobs.append(
+                (
+                    record,
+                    hop,
+                    judge_path,
+                    lambda record=record, hop=hop, judge_path=judge_path: judge_surface(
+                        bench,
+                        index,
+                        judge_path,
+                        hop,
+                        record["config"],
+                        texts,
+                        record["explicit_flags"],
+                    ),
+                )
             )
-            write_surface(work, f"judge-{record['name']}-{hop}.json", port_surface)
-            header = {"judge": "parity", "max_hops": hop, **record["config"]}
-            premises = compare_judge.compare_parameters(port_surface["meta"], header)
-            premises += compare_judge.fingerprint_divergences(
-                golden["fingerprint"], port_surface["meta"].get("corpus_fingerprint"), "port"
-            )
-            if premises:
-                divergences.extend(premises)
-                continue
-            compared, coverage = compare_judge.compare(
-                entry["queries"], port_surface["queries"], entry["environment"].get("collator")
-            )
-            port_side, reference_side = compare_query.split_reference_side(compared)
-            divergences.extend(port_side)
-            recorded.extend(reference_side)
-            judge_coverage.merge(coverage)
+    judge_surfaces = run_all([job for *_, job in judge_jobs])
+    for (record, hop, _judge_path, _), port_surface in zip(judge_jobs, judge_surfaces):
+        entry = record["hops"][str(hop)]
+        write_surface(work, f"judge-{record['name']}-{hop}.json", port_surface)
+        header = {"judge": "parity", "max_hops": hop, **record["config"]}
+        premises = compare_judge.compare_parameters(port_surface["meta"], header)
+        premises += compare_judge.fingerprint_divergences(
+            golden["fingerprint"], port_surface["meta"].get("corpus_fingerprint"), "port"
+        )
+        if premises:
+            divergences.extend(premises)
+            continue
+        compared, coverage = compare_judge.compare(
+            entry["queries"], port_surface["queries"], entry["environment"].get("collator")
+        )
+        port_side, reference_side = compare_query.split_reference_side(compared)
+        divergences.extend(port_side)
+        recorded.extend(reference_side)
+        judge_coverage.merge(coverage)
     hops = [int(key) for record in golden["judge_configs"] for key in record["hops"]]
     refuse_vacuous("judge", judge_coverage.missing(exemption_set(set(hops))))
 
-    # Stage 4: the rejection shapes that cannot be part of a buildable corpus.
+    # Stage 4: the multi-turn context matrix (`plans/context-parity.md` §4).
+    context_result = check_context(golden, bench, index, work)
+    divergences.extend(context_result["divergences"])
+
+    # Stage 5: the rejection shapes that cannot be part of a buildable corpus.
     divergences.extend(check_rejections(golden, cli, work))
 
-    # Stage 5: the wide record must still exercise the loop's cap boundaries.
+    # Stage 6: the wide record must still exercise the loop's cap boundaries.
     bindings = check_bindings(golden)
 
     for divergence in recorded:
@@ -1035,6 +1434,7 @@ def check(golden: dict, cli: Path, bench: Path, work: Path) -> int:
         f"differential-golden: OK - build, {len(selectors['query_limits'])} "
         f"query limit(s), {len(golden['judge_configs'])} judge configuration(s) x "
         f"{len(selectors['judge_max_hops'])} hop(s), "
+        f"{len(context_result['ran'])} context cell(s), "
         f"{len(golden['rejections']['rows'])} rejection probe(s), "
         f"{BINDING_QID} bindings hop0={bindings['hop0']} "
         f"hop2={bindings['hop2']}->kept {bindings['kept']} final={bindings['final']}; "

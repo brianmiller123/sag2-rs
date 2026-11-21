@@ -34,6 +34,21 @@ id's carried `jev_score`, plus the evidence list with its hop-2
 `JudgeTrace.scores` is the *ranked* view, so this is the only place the pool
 order and the duplicate-replace value can be observed.
 
+The judge is the reference's **real** `JevClient.score`: `object.__new__` skips
+`__init__` (which would build a tiktoken encoding and need a session), a stub
+`encoding` replaces the tokenizer, and only `request` is overridden to record
+the payload and answer from its own question bytes.  The state construction,
+the history branches, `compact_json`, the per-candidate questions, the token
+budget and the `asyncio.gather` batch loop all run as in production
+(`sag2.py:817-927`).  The Rust half runs the real `BatchedJudge` over a
+recording `Transport`, so the observed payloads are the contract on both sides.
+
+The stub `encoding` returns no tokens, so `state_tokens` / `estimated_input_tokens`
+are not comparable (the port counts o200k tokens); both sides therefore report
+the Q-2 usage contract — `requests = 1`, zero tokens, no batches — and the
+trace's judge `batches` are normalised the same way.  Batch boundaries are not
+compared: the question lists are compared as one ordered union.
+
 Only a documented failure — a `RECORDED_ERRORS` class raised from the
 documented `sag2.py` site with the documented shape — becomes the reference's
 error datum.  The decision is anchored to the exception's own traceback, the
@@ -43,13 +58,17 @@ statement that executes `MATCH`.  Anything else is a driver bug and raises
 `DriverBug`, which `run.py` reports as a harness failure (exit 3) instead of
 letting a bug on both sides read as agreement.
 
-`context` is pinned to `None`: the multi-turn branches are a separate plan row
-(`plans/judge-loop-parity.md` §6 B2-p5).
+`context` is passed through to `search_sag2` unchanged
+(`plans/context-parity.md`); when it is not `None` the record also carries one
+`payloads` entry per judge hop: the exact `state` string, its sha256, the
+ordered questions as one compact-JSON object, one `candidate_heading` flag per
+question and the batch sizes (recorded, never compared).
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import sqlite3
@@ -171,18 +190,68 @@ def documented_failure(error: BaseException) -> dict | None:
     return identity if is_documented_failure(identity) else None
 
 
-class ParityJudge:
-    """The shared judge: `score` only, no client construction, no network.
+def _compact_json(value) -> str:
+    """`sag2.compact_json` without importing the reference at module import."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
-    The judge also records what it was handed.  `search_sag2` only exposes the
-    pool through this call, and `JudgeTrace.scores` is the *ranked* view, so the
-    pool order, the value a duplicate kept and the evidence payload can only be
-    observed here.  `jev_score` presence follows the reference's own marker: a
-    candidate a previous round scored carries the key, a raw hit does not.
+
+def _question_score(question: dict) -> float:
+    """The shared deterministic score, from the question's own bytes.
+
+    The Rust transport computes the same function from the same two fields, so
+    a payload difference cannot be masked by a score difference.
+    """
+    instructions = question["instructions"]
+    text = instructions["candidate_title"] + "\n" + instructions["candidate_passage"]
+    return (sum(text.encode("utf-8")) % 997) / 997.0
+
+
+class StubEncoding:
+    """The reference's `tiktoken` encoding, without the token tables.
+
+    `len(encode(...)) == 0` makes `state_tokens` and every question estimate
+    constant, which is what lets the reference run offline; neither value is
+    compared (`plans/context-parity.md` §2).
     """
 
-    def __init__(self) -> None:
+    def encode(self, text, *, disallowed_special=()):  # noqa: ARG002 - the reference's signature
+        return []
+
+
+class ParityJudge:
+    """The real `JevClient.score`, with only `request` replaced.
+
+    `object.__new__` skips `JevClient.__init__`, which would build a tiktoken
+    encoding and require a live session; `score` reads only `model`,
+    `question_type`, `encoding` and `request`, and the last one is this
+    driver's recording stub.  Everything else — the state, the history
+    branches, every question, the packing loop — is the reference's own code.
+    """
+
+    def __init__(self, sag2) -> None:
+        client = object.__new__(sag2.JevClient)
+        client.model = PARITY_MODEL
+        client.question_type = "noul"
+        client.encoding = StubEncoding()
+        self.client = client
+        #: Every request body, in request order.
+        self.payloads: list[dict] = []
+        #: One entry per `score` call: the payloads that call sent, in order.
+        self.payload_rounds: list[list[dict]] = []
+        #: One entry per `score` call: the pool/evidence it was handed.
         self.rounds: list[dict] = []
+        self.client.request = self._request
+
+    async def _request(self, payload: dict) -> dict:
+        self.payloads.append(payload)
+        return {
+            "model": PARITY_MODEL,
+            "answers": {
+                key: {"type": "noul", "noul": _question_score(question)}
+                for key, question in payload["questions"].items()
+            },
+            "usage": {},
+        }
 
     async def score(
         self,
@@ -210,20 +279,44 @@ class ParityJudge:
                 ],
             }
         )
-        scored = []
-        for candidate in candidates:
-            text = candidate["title"] + "\n" + candidate["content"]
-            total = sum(text.encode("utf-8"))
-            scored.append(
-                {**candidate, "jev_score": (total % 997) / 997.0, "jev_model": PARITY_MODEL}
-            )
-        return scored, {
-            "requests": 1,
-            "judgments": len(candidates),
-            "batches": [],
-            "input_tokens": 0,
-            "output_tokens": 0,
-        }
+        start = len(self.payloads)
+        scored, usage = await self.client.score(
+            query, candidates, evidence, context=context
+        )
+        self.payload_rounds.append(list(self.payloads[start:]))
+        return scored, usage
+
+
+def payload_record(payloads: list[dict]) -> dict:
+    """One hop's compared payload surface.
+
+    `state` is the exact string the reference serialised; `questions` is the
+    ordered union of every batch's questions as one compact-JSON object, so the
+    key order and each question's bytes are compared without comparing batch
+    boundaries.  `heading` is one `candidate_heading` flag per question and
+    `batches` the recorded batch sizes (never compared).
+    """
+    if not payloads:
+        raise DriverBug("a judge round sent no request; its payload is unobservable")
+    state = payloads[0]["state"]
+    model = payloads[0]["model"]
+    if any(payload["state"] != state or payload["model"] != model for payload in payloads):
+        raise DriverBug("one judge round sent differing model/state values")
+    questions: dict = {}
+    heading: list[bool] = []
+    batches: list[int] = []
+    for payload in payloads:
+        questions.update(payload["questions"])
+        for question in payload["questions"].values():
+            heading.append("candidate_heading" in question["instructions"])
+        batches.append(len(payload["questions"]))
+    return {
+        "state": state,
+        "state_sha256": hashlib.sha256(state.encode("utf-8")).hexdigest(),
+        "questions": _compact_json(questions),
+        "heading": heading,
+        "batches": batches,
+    }
 
 
 def defaults(sag2) -> tuple[int, int, int]:
@@ -266,7 +359,15 @@ def collator_label() -> str:
     return getattr(collator, "UCA_VERSION", "unknown")
 
 
-def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> dict:
+def _record(
+    sag2,
+    index,
+    qid: str,
+    query: str,
+    config: dict,
+    max_hops: int,
+    context: dict | None = None,
+) -> dict:
     record = {
         "qid": qid,
         "query": query,
@@ -277,10 +378,12 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
         "pool_ids": [],
         "pool_values": [],
         "evidence": [],
+        "payloads": [],
         "usage": None,
         "algorithm": None,
     }
-    judge = ParityJudge()
+    judge = ParityJudge(sag2)
+    options = {"context": context} if context is not None else {}
     try:
         result = asyncio.run(
             sag2.search_sag2(
@@ -291,6 +394,7 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
                 seed_k=config["seed_k"],
                 max_hops=max_hops,
                 expansion_term_limit=config["expansion_term_limit"],
+                **options,
             )
         )
     except Exception as error:  # noqa: BLE001 - classified by documented signature
@@ -327,10 +431,15 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
         }
         for rank, candidate in enumerate(result["candidates"])
     ]
+    # A judge trace record's `batches` is the round's real packing detail.  The
+    # reference's stub encoding makes it incomparable with the port's o200k
+    # counts, so both sides report the Q-2 accounting: no batches.
     record["trace"] = [
         {
             "kind": "judge" if entry["stage"] == "jev" else "retrieval",
-            "record": entry,
+            "record": (
+                {**entry, "batches": []} if entry["stage"] == "jev" else entry
+            ),
         }
         for entry in result["trace"]
     ]
@@ -349,13 +458,23 @@ def _record(sag2, index, qid: str, query: str, config: dict, max_hops: int) -> d
     record["pool_ids"] = [round["ids"] for round in judge.rounds]
     record["pool_values"] = [round["values"] for round in judge.rounds]
     record["evidence"] = [round["evidence"] for round in judge.rounds]
-    usage = result["jev_usage"]
+    if context is not None:
+        if len(judge.payload_rounds) != len(judge_hops):
+            raise DriverBug(
+                f"{qid}: the driver recorded {len(judge.payload_rounds)} "
+                f"payload round(s), the trace holds {len(judge_hops)}"
+            )
+        record["payloads"] = [
+            payload_record(payloads) for payloads in judge.payload_rounds
+        ]
+    # The Q-2 usage contract (`plans/judge-loop-parity.md` §2), the same one
+    # the port reports: one request per judge round, zero tokens, no batches.
     record["usage"] = {
-        "requests": usage["requests"],
-        "judgments": usage["judgments"],
-        "input_tokens": usage["input_tokens"],
-        "output_tokens": usage["output_tokens"],
-        "batches": len(usage["batches"]),
+        "requests": len(judge.rounds),
+        "judgments": result["jev_usage"]["judgments"],
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "batches": 0,
     }
     record["algorithm"] = result["algorithm"]
     return record
@@ -367,16 +486,19 @@ def dump(
     queries: list[tuple[str, str]],
     config: dict,
     max_hops: int,
+    context: dict | None = None,
 ) -> dict:
     """Run `search_sag2` for every query and return the comparable surface.
 
     The returned dict is `{"queries", "corpus_fingerprint", "signature",
     "environment"}`.  `corpus_fingerprint` is read from the index's own
     signature, so it certifies the corpus the run actually searched.
+    `context` is passed to every query; it is the same dict the port is given
+    through `search-dump --context`.
     """
     return {
         "queries": {
-            qid: _record(sag2, index, qid, query, config, max_hops)
+            qid: _record(sag2, index, qid, query, config, max_hops, context)
             for qid, query in queries
         },
         "corpus_fingerprint": corpus_fingerprint(index),

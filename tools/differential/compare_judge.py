@@ -48,6 +48,11 @@ CANDIDATE_PREVIOUS = "judge.candidates.previous_jev_scores"
 POOL_IDS = "judge.pool.ids"
 POOL_VALUES = "judge.pool.values"
 EVIDENCE_RECORDS = "judge.evidence.records"
+PAYLOAD_COUNT = "judge.payload.count"
+PAYLOAD_STATE = "judge.payload.state"
+PAYLOAD_STATE_SHA256 = "judge.payload.state_sha256"
+PAYLOAD_QUESTIONS = "judge.payload.questions"
+PAYLOAD_HEADING = "judge.payload.heading"
 TRACE_COUNT = "judge.trace.count"
 TRACE_ORDER = "judge.trace.order"
 USAGE = "judge.usage"
@@ -148,6 +153,11 @@ TABLE_ITEMS = (
     POOL_IDS,
     POOL_VALUES,
     EVIDENCE_RECORDS,
+    PAYLOAD_COUNT,
+    PAYLOAD_STATE,
+    PAYLOAD_STATE_SHA256,
+    PAYLOAD_QUESTIONS,
+    PAYLOAD_HEADING,
     TRACE_COUNT,
     TRACE_ORDER,
     USAGE,
@@ -556,6 +566,14 @@ def _compare_record(
         actual["evidence"],
         f"{qid} evidence",
     )
+    _compare_payloads(
+        divergences,
+        coverage,
+        query,
+        qid,
+        expected.get("payloads") or [],
+        actual.get("payloads") or [],
+    )
 
     _compare_trace(
         divergences,
@@ -618,6 +636,98 @@ def _evidence_has_previous(rounds) -> bool:
         )
         for evidence in rounds
     )
+
+
+def _excerpt(text: str, offset: int, before: int = 40, after: int = 60) -> str:
+    """A short window around `offset`, marked at both cut ends."""
+    start = max(0, offset - before)
+    end = min(len(text), offset + after)
+    return (
+        ("…" if start else "")
+        + text[start:end]
+        + ("…" if end < len(text) else "")
+    )
+
+
+def _text_difference(expected: str, actual: str) -> tuple[int, str, str]:
+    """The first differing byte offset and both windows around it."""
+    limit = min(len(expected), len(actual))
+    offset = 0
+    while offset < limit and expected[offset] == actual[offset]:
+        offset += 1
+    return offset, _excerpt(expected, offset), _excerpt(actual, offset)
+
+
+def _compare_payloads(
+    divergences: list[dict],
+    coverage: Coverage,
+    query: str,
+    qid: str,
+    expected: list[dict],
+    actual: list[dict],
+) -> None:
+    """Compare each hop's payload: state bytes, its sha256, the questions.
+
+    `state` and `questions` are compared as exact strings, so key order,
+    every escape and every float spelling are part of the contract; a
+    difference reports the first differing offset with both windows.
+    `heading` is compared separately so a `candidate_heading` regression names
+    the field instead of only a byte offset.  The recorded `batches` are not
+    compared: batch boundaries are a documented non-goal
+    (`plans/context-parity.md` §2).
+    """
+    _compare(
+        divergences,
+        coverage,
+        PAYLOAD_COUNT,
+        query,
+        len(expected),
+        len(actual),
+        f"{qid} payloads",
+    )
+    for hop in range(min(len(expected), len(actual))):
+        left, right = expected[hop], actual[hop]
+        for item, field in (
+            (PAYLOAD_STATE, "state"),
+            (PAYLOAD_STATE_SHA256, "state_sha256"),
+            (PAYLOAD_QUESTIONS, "questions"),
+        ):
+            expected_text = left.get(field)
+            actual_text = right.get(field)
+            if not isinstance(expected_text, str) or not isinstance(actual_text, str):
+                _compare(
+                    divergences,
+                    coverage,
+                    item,
+                    query,
+                    expected_text,
+                    actual_text,
+                    f"{qid} payload[{hop}].{field}",
+                )
+                continue
+            if expected_text == actual_text:
+                continue
+            offset, left_window, right_window = _text_difference(
+                expected_text, actual_text
+            )
+            _add(
+                divergences,
+                item,
+                query,
+                left_window,
+                right_window,
+                context=f"{qid} payload[{hop}].{field} offset {offset}",
+                offset=offset,
+            )
+        _compare(
+            divergences,
+            coverage,
+            PAYLOAD_HEADING,
+            query,
+            left.get("heading"),
+            right.get("heading"),
+            f"{qid} payload[{hop}].heading",
+        )
 
 
 def _compare_evidence(

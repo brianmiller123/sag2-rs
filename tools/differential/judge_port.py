@@ -23,6 +23,7 @@ from pathlib import Path
 # driver's parameters and the corpus fingerprint.
 HEADER_KEYS = (
     "judge",
+    "context",
     "corpus_fingerprint",
     "max_hops",
     "candidate_k",
@@ -31,6 +32,14 @@ HEADER_KEYS = (
 )
 
 TRACE_ITEMS = {"trace.retrieval": "retrieval", "trace.judge": "judge"}
+
+#: The payload items `--context` adds.  `state`/`state_sha256` are one row per
+#: hop; `questions`/`heading`/`batch` are one row per request, in request order.
+PAYLOAD_STATE = "judge.payload.state"
+PAYLOAD_STATE_SHA256 = "judge.payload.state_sha256"
+PAYLOAD_QUESTIONS = "judge.payload.questions"
+PAYLOAD_HEADING = "judge.payload.heading"
+PAYLOAD_BATCH = "judge.payload.batch"
 
 #: The dump items that carry one judge round's input, and the record key each
 #: one appends to.  The first field is the hop, so a missing or duplicated row
@@ -79,6 +88,7 @@ def dump(
     config: dict,
     query_text: dict[str, str] | None = None,
     explicit_flags: bool = True,
+    context: Path | None = None,
 ) -> dict:
     """Run `search-dump` and parse it.
 
@@ -98,6 +108,8 @@ def dump(
         "--max-hops",
         str(max_hops),
     ]
+    if context is not None:
+        command.extend(["--context", str(context)])
     if explicit_flags:
         command.extend(
             [
@@ -129,9 +141,60 @@ def _record(qid: str, query: str) -> dict:
         "pool_ids": [],
         "pool_values": [],
         "evidence": [],
+        "payloads": [],
         "usage": None,
         "algorithm": None,
     }
+
+
+def _payload(record: dict, hop: int) -> dict:
+    """The accumulator for one hop's payload rows."""
+    payloads = record["payloads"]
+    while len(payloads) <= hop:
+        payloads.append({"questions": [], "heading": [], "batches": []})
+    return payloads[hop]
+
+
+def _finalise_payloads(qid: str, record: dict) -> None:
+    """Fold the per-request rows into the hop's comparable payload surface.
+
+    `questions` is the ordered union of every batch's questions as one
+    compact-JSON object (batch boundaries are a non-goal), `heading` the
+    concatenated `candidate_heading` flags and `batches` the recorded sizes.
+    """
+    payloads = record["payloads"]
+    if not payloads:
+        return
+    hops = len(record["pool_ids"])
+    if len(payloads) != hops:
+        raise PortError(
+            f"query {qid!r} recorded payloads for {len(payloads)} hop(s), but "
+            f"{hops} judge round(s)"
+        )
+    for hop, entry in enumerate(payloads):
+        if entry.get("state") is None or entry.get("state_sha256") is None:
+            raise PortError(f"query {qid!r} hop {hop} has no payload state row")
+        questions: dict = {}
+        heading: list[bool] = []
+        for raw in entry["questions"]:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise PortError(f"query {qid!r} hop {hop} questions are not an object")
+            questions.update(parsed)
+        for raw in entry["heading"]:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list):
+                raise PortError(f"query {qid!r} hop {hop} heading is not an array")
+            heading.extend(bool(flag) for flag in parsed)
+        record["payloads"][hop] = {
+            "state": entry["state"],
+            "state_sha256": entry["state_sha256"],
+            "questions": json.dumps(
+                questions, ensure_ascii=False, separators=(",", ":")
+            ),
+            "heading": heading,
+            "batches": [int(size) for size in entry["batches"]],
+        }
 
 
 def _error(payload: list[str]) -> dict:
@@ -168,6 +231,7 @@ def parse(text: str, queries: dict[str, str] | None = None) -> dict:
     for qid, record in records.items():
         if record["error"] is not None:
             continue
+        _finalise_payloads(qid, record)
         absent = [
             field
             for field in ("usage", "algorithm")
@@ -231,6 +295,28 @@ def apply(record: dict, item: str, payload: list[str]) -> None:
                 "were already read"
             )
         record[key].append(json.loads(payload[1]))
+    elif item in (PAYLOAD_STATE, PAYLOAD_STATE_SHA256):
+        hop = int(payload[0])
+        entry = _payload(record, hop)
+        key = "state" if item == PAYLOAD_STATE else "state_sha256"
+        if entry.get(key) is not None:
+            raise PortError(f"{item} repeats hop {hop}")
+        entry[key] = payload[1]
+    elif item in (PAYLOAD_QUESTIONS, PAYLOAD_HEADING, PAYLOAD_BATCH):
+        hop = int(payload[0])
+        batch = int(payload[1])
+        entry = _payload(record, hop)
+        key = {
+            PAYLOAD_QUESTIONS: "questions",
+            PAYLOAD_HEADING: "heading",
+            PAYLOAD_BATCH: "batches",
+        }[item]
+        if batch != len(entry[key]):
+            raise PortError(
+                f"{item} row is at batch {batch}, but {len(entry[key])} were "
+                "already read"
+            )
+        entry[key].append(payload[2])
     elif item == "usage":
         record["usage"] = {
             "requests": int(payload[0]),

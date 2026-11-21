@@ -73,6 +73,32 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `f64` bits; the corpus fingerprint is asserted before each configuration's
   reference run. The matrix is `max_hops {0,1,2}` × the reference's defaults ×
   one non-default parameter set, over the five seeds. Defaults off (`#Q-2`).
+- `sag2-bench search-dump --context <file.json>` and its `judge.payload.*`
+  rows — the multi-turn `context` observation surface
+  (`plans/context-parity.md`). `ParityJudge` now delegates to the real
+  `BatchedJudge` over a recording `Transport`, so the state construction, every
+  question and the token packing run through the production code path; each
+  request is emitted as `judge.payload.state` (the exact serialised state),
+  `judge.payload.state_sha256`, `judge.payload.questions` (the batch's ordered
+  questions as one compact-JSON object), `judge.payload.heading` (one
+  `candidate_heading` flag per question) and `judge.payload.batch` (recorded,
+  never compared). The context file is `agentic_sag2.py:73-85`'s shape,
+  type-checked strictly before the index is opened (a violation is exit 2),
+  with extra top-level keys ignored and object key order preserved. The usage
+  accounting stays the Q-2 contract (`requests` per round, no tokens, no
+  batches), because the reference's tokenizer is a stub (#B2-p5).
+- `tools/differential/run.py --with-context`, `reference/context.json` and the
+  `context` manifest selector — a multi-turn differential
+  (`plans/context-parity.md` §4-§6). Nine cells (`none`, `empty-history`,
+  `empty-history-score`, `merge`, `merge-heading`, `history`,
+  `hop2-score-note`, `unicode`, and a real turn-1 → turn-2 `chain`) run the
+  reference's real `JevClient.score` (only `request` overridden) against the
+  port's real `BatchedJudge`; every payload's state bytes, sha256, question
+  bytes and heading flags are compared, and `contexts.check_branches` refuses a
+  matrix that stopped exercising a branch. `ci_check.py` validates the cell
+  list, every state hash, `max_hops`/branch expectation and the selector in
+  both directions, re-derives the chain from the port's own turn 1, and
+  replays the nine cells against the built index (#B2-p5).
 
 - `CorpusIndex::warm()` — open the index's lazy query pool explicitly.
   `open_readonly` and `open_recorded` call it before returning, so an index

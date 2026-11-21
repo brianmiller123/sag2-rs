@@ -293,7 +293,7 @@ def json_compact(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
 
 
-def selectors() -> dict:
+def selectors(context_block: dict) -> dict:
     """The run set CI executes; `ci_check.py` pins the identical block."""
     return {
         "index_workers": INDEX_WORKERS,
@@ -310,6 +310,7 @@ def selectors() -> dict:
             }
             for record in JUDGE_RECORDS
         ],
+        "context": context_block,
         "rejections": {
             "message": REJECTION_MESSAGE,
             "names": [probe["name"] for probe in REJECTIONS],
@@ -319,6 +320,18 @@ def selectors() -> dict:
             "requires_null_path": REQUIRES_NULL_PATH,
         },
     }
+
+
+def json_ordered(value) -> str:
+    """Compact JSON with the *insertion* order of every object.
+
+    The context document carries `search_history` and `previous_decisions`,
+    which the judge state copies verbatim (`sag2.py:834-836`): their key order
+    is part of the compared bytes, so the committed file may not sort them.
+    Determinism comes from the construction being deterministic, not from a
+    key sort.
+    """
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
 def selectors_digest(value: dict) -> str:
@@ -422,7 +435,8 @@ def main(argv=None) -> int:
         return 3
 
     sys.path.insert(0, str(HERE))
-    import judge_reference  # noqa: E402  - local modules after the path insert
+    import contexts  # noqa: E402  - local modules after the path insert
+    import judge_reference
     import query_reference
     import reference
 
@@ -560,9 +574,107 @@ def main(argv=None) -> int:
                     )
                     return 3
 
+        # --- the multi-turn `context` matrix (`plans/context-parity.md` §4-§6).
+        by_qid = dict(labelled())
+        if contexts.GOLDEN_QID not in by_qid:
+            print(
+                f"export-golden: the context cell qid {contexts.GOLDEN_QID!r} is not "
+                "in the query set",
+                file=sys.stderr,
+            )
+            return 3
+        lookup = contexts.lookup_from_index(db_path)
+        context_query = by_qid[contexts.GOLDEN_QID]
+        index = sag2.CorpusIndex(db_path, rows, fingerprint)
+        try:
+            base_surface = judge_reference.dump(
+                sag2,
+                index,
+                [(contexts.GOLDEN_QID, context_query)],
+                contexts.CONTEXT_CONFIG,
+                2,
+            )
+            if base_surface["corpus_fingerprint"] != fingerprint:
+                print(
+                    "export-golden: the context turn certifies another corpus "
+                    f"({base_surface['corpus_fingerprint']} != {fingerprint})",
+                    file=sys.stderr,
+                )
+                return 3
+            base = base_surface["queries"][contexts.GOLDEN_QID]
+            try:
+                cells = contexts.build(base, lookup, context_query)
+            except ValueError as error:
+                print(f"export-golden: {error}", file=sys.stderr)
+                return 3
+            records: dict[str, dict] = {}
+            for cell in cells:
+                surface = judge_reference.dump(
+                    sag2,
+                    index,
+                    [(contexts.GOLDEN_QID, context_query)],
+                    contexts.CONTEXT_CONFIG,
+                    cell["max_hops"],
+                    context=cell["context"],
+                )
+                if surface["corpus_fingerprint"] != fingerprint:
+                    print(
+                        "export-golden: a context cell certifies another corpus "
+                        f"({surface['corpus_fingerprint']} != {fingerprint})",
+                        file=sys.stderr,
+                    )
+                    return 3
+                cell["queries"] = {
+                    contexts.GOLDEN_QID: surface["queries"][contexts.GOLDEN_QID]
+                }
+                records[cell["name"]] = cell["queries"][contexts.GOLDEN_QID]
+            try:
+                branches = contexts.check_branches(cells, records)
+            except contexts.BranchError as error:
+                print(
+                    f"export-golden: the context matrix is vacuous: {error}",
+                    file=sys.stderr,
+                )
+                return 3
+        finally:
+            index.close()
+        context_document = {
+            "corpus_fingerprint": fingerprint,
+            "config": dict(contexts.CONTEXT_CONFIG),
+            "qid": contexts.GOLDEN_QID,
+            "query": context_query,
+            "collator": base_surface["environment"]["collator"],
+            "branches": branches,
+            "cells": [
+                {
+                    "name": cell["name"],
+                    "qid": cell["qid"],
+                    "max_hops": cell["max_hops"],
+                    # The static branch is the manifest's selector; the
+                    # data-dependent part (which ids the merge must overlap) is
+                    # an assertion, because it changes with the corpus.
+                    "branch": spec["branch"],
+                    "assertions": (
+                        {"merge": cell["branch"]["merge"]}
+                        if "merge" in (cell.get("branch") or {})
+                        else {}
+                    ),
+                    "context": cell["context"],
+                    "queries": cell["queries"],
+                }
+                for cell, spec in zip(cells, contexts.selector_cells(cells))
+            ],
+        }
+
         assert environment is not None and bindings is not None
         provenance = reference_environment(environment)
-        selector_block = selectors()
+        selector_block = selectors(
+            {
+                "config": dict(contexts.CONTEXT_CONFIG),
+                "qid": contexts.GOLDEN_QID,
+                "cells": contexts.selector_cells(cells),
+            }
+        )
 
         files = [
             write(args.golden, args.golden / "corpus.jsonl", body),
@@ -581,6 +693,11 @@ def main(argv=None) -> int:
                 args.golden,
                 args.golden / "reference" / "judge.json",
                 json_compact(judge).encode("utf-8"),
+            ),
+            write(
+                args.golden,
+                args.golden / "reference" / "context.json",
+                json_ordered(context_document).encode("utf-8"),
             ),
         ]
         manifest = {
@@ -649,6 +766,12 @@ def main(argv=None) -> int:
         "  bindings: hop0 "
         f"{bindings['hop0']} hits, hop2 {bindings['hop2']} incoming -> kept "
         f"{bindings['kept']}, final {bindings['final']} candidates"
+    )
+    print(
+        f"  context: {branches['cells']} cells, {branches['states']} states, "
+        f"merge hops {branches['merge_hops']}, heading "
+        f"{branches['heading_present']}/{branches['heading_absent']}, "
+        f"previous_jev_score states {branches['previous_jev_score_states']}"
     )
     if total > SIZE_LIMIT:
         print(

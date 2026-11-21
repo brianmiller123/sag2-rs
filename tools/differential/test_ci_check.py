@@ -28,6 +28,7 @@ Coverage:
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import math
@@ -60,6 +61,8 @@ class GoldenSurfaces:
     def __init__(self) -> None:
         self.golden = ci_check.load_golden(GOLDEN)
         self.configs = {entry["name"]: entry for entry in self.golden["judge_configs"]}
+        self.context_stage = self.golden["context"]
+        self.qid = self.context_stage["document"]["qid"]
 
     def name_for_config(self, config: dict) -> str:
         for name, entry in self.configs.items():
@@ -82,6 +85,46 @@ class GoldenSurfaces:
                 "expansion_term_limit": str(environment["expansion_term_limit"]),
             },
         }
+
+    def context(self, name: str) -> dict:
+        cell = next(cell for cell in self.context_stage["cells"] if cell["name"] == name)
+        return {
+            "queries": copy.deepcopy(cell["queries"]),
+            "meta": {
+                "judge": "parity",
+                "context": "none",
+                "corpus_fingerprint": self.golden["fingerprint"],
+                "max_hops": str(cell["max_hops"]),
+                **{
+                    key: str(value)
+                    for key, value in self.context_stage["document"]["config"].items()
+                },
+            },
+        }
+
+    def chain_lookup(self):
+        """The lookup the chain's turn-1 derivation needs, from the committed
+        evidence objects (the checker's index is faked away here)."""
+        cell = next(
+            cell for cell in self.context_stage["cells"] if cell["name"] == "chain"
+        )
+        rows = {
+            entry["id"]: {
+                "id": entry["id"],
+                "document_id": entry.get("document_id", 0),
+                "title": entry["title"],
+                "heading": entry.get("heading", ""),
+                "content": entry["content"],
+            }
+            for entry in cell["context"]["evidence"]
+        }
+
+        def lookup(chunk_id):
+            return dict(rows[chunk_id])
+
+        lookup.ids = tuple(sorted(rows))
+        lookup.heading = lambda chunk_id: rows[chunk_id]["heading"]
+        return lookup
 
     def judge(self, name: str, max_hops: int) -> dict:
         entry = self.configs[name]
@@ -111,7 +154,22 @@ def run_main(golden: Path, surfaces: GoldenSurfaces, mutate=None) -> tuple[int, 
     def query_surface(bench, index, path, limit, max_hops, texts):
         return query_overrides.get(limit) or surfaces.query(limit, max_hops)
 
-    def judge_surface(bench, index, path, max_hops, config, texts, explicit_flags):
+    def judge_surface(
+        bench, index, path, max_hops, config, texts, explicit_flags, context=None
+    ):
+        if Path(path).name == "queries-context.tsv":
+            # The context stage writes one query per cell; the cell is named by
+            # its context file, and `none` is the cell without one.
+            name = (
+                "none"
+                if context is None
+                else Path(context).name[len("context-") : -len(".json")]
+            )
+            surface = surfaces.context(name)
+            surface["meta"]["context"] = str(context) if context is not None else "none"
+            if mutate is not None and mutate.get("stage") == "context" and mutate.get("name") == name:
+                mutate["apply"](surface["queries"])
+            return surface
         name = surfaces.name_for_config(config)
         surface = judge_overrides.get((name, max_hops)) or surfaces.judge(name, max_hops)
         if (
@@ -136,6 +194,10 @@ def run_main(golden: Path, surfaces: GoldenSurfaces, mutate=None) -> tuple[int, 
         ci_check, "query_surface", side_effect=query_surface
     ), mock.patch.object(
         ci_check, "judge_surface", side_effect=judge_surface
+    ), mock.patch.object(
+        ci_check.contexts,
+        "lookup_from_index",
+        side_effect=lambda index: surfaces.chain_lookup(),
     ), mock.patch.object(
         ci_check, "check_rejections", return_value=[]
     ), redirect_stdout(output), redirect_stderr(output):
@@ -162,6 +224,30 @@ def first_term_scores(queries: dict) -> list:
 
 def record_for(surfaces: GoldenSurfaces, name: str, hop: int, qid: str) -> dict:
     return surfaces.configs[name]["hops"][str(hop)]["queries"][qid]
+
+
+def context_state(queries: dict, qid: str, hop: int) -> tuple[dict, dict]:
+    """One hop's payload and its parsed state."""
+    payload = queries[qid]["payloads"][hop]
+    return payload, json.loads(payload["state"])
+
+
+def write_state(payload: dict, state: dict) -> None:
+    """Replace a payload's state, recomputing the sha the port would emit."""
+    text = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    payload["state"] = text
+    payload["state_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def mixed_heading_cell(surfaces: GoldenSurfaces) -> tuple[str, int]:
+    """The first cell/hop whose `candidate_heading` flags hold both values."""
+    for cell in surfaces.context_stage["cells"]:
+        record = cell["queries"][surfaces.qid]
+        for hop, payload in enumerate(record["payloads"]):
+            flags = payload["heading"]
+            if len(flags) > 1 and any(flags) and not all(flags):
+                return cell["name"], hop
+    raise AssertionError("the golden has no mixed candidate_heading cell")
 
 
 class MutationTest(unittest.TestCase):
@@ -213,7 +299,20 @@ class MutationTest(unittest.TestCase):
         """The `defaults` configuration must let the port's own defaults bind."""
         seen = {}
 
-        def judge_surface(bench, index, path, max_hops, config, texts, explicit_flags):
+        def judge_surface(
+            bench, index, path, max_hops, config, texts, explicit_flags, context=None
+        ):
+            if Path(path).name == "queries-context.tsv":
+                name = (
+                    "none"
+                    if context is None
+                    else Path(context).name[len("context-") : -len(".json")]
+                )
+                surface = self.surfaces.context(name)
+                surface["meta"]["context"] = (
+                    str(context) if context is not None else "none"
+                )
+                return surface
             name = self.surfaces.name_for_config(config)
             seen[name] = explicit_flags
             return self.surfaces.judge(name, max_hops)
@@ -225,6 +324,10 @@ class MutationTest(unittest.TestCase):
         ), mock.patch.object(
             ci_check, "judge_surface", side_effect=judge_surface
         ), mock.patch.object(
+            ci_check.contexts,
+            "lookup_from_index",
+            side_effect=lambda index: self.surfaces.chain_lookup(),
+        ), mock.patch.object(
             ci_check, "check_rejections", return_value=[]
         ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             code = ci_check.main(
@@ -232,6 +335,137 @@ class MutationTest(unittest.TestCase):
             )
         self.assertEqual(0, code)
         self.assertEqual({"pinned": True, "defaults": False}, seen)
+
+
+
+    # -- the plans/context-parity.md §7 mutation battery --------------------
+    #
+    # Each probe injects one branch regression into the port's observed
+    # payload (the checker sees the committed golden unchanged, so the load
+    # guards pass) and requires exactly one exit-1 divergence naming the row.
+    # Editing the committed golden itself is refused with exit 3 by design;
+    # `GoldenValidationTest` covers that direction.
+
+    def run_context_mutation(self, name: str, apply) -> tuple[int, str]:
+        return run_main(
+            GOLDEN,
+            self.surfaces,
+            {"stage": "context", "name": name, "apply": apply},
+        )
+
+    def test_context_history_note_change_is_named(self) -> None:
+        def mutate(queries):
+            payload, state = context_state(queries, self.surfaces.qid, 0)
+            state["history_note"] = state["history_note"] + " "
+            write_state(payload, state)
+
+        code, output = self.run_context_mutation("history", mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.state", output)
+        self.assertIn("history:", output)
+
+    def test_context_merge_order_is_named(self) -> None:
+        def mutate(queries):
+            payload, state = context_state(queries, self.surfaces.qid, 1)
+            state["previously_retrieved_evidence"].reverse()
+            write_state(payload, state)
+
+        code, output = self.run_context_mutation("merge", mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.state", output)
+        self.assertIn("merge:", output)
+
+    def test_context_merge_value_from_context_is_named(self) -> None:
+        merge = next(
+            cell
+            for cell in self.surfaces.context_stage["cells"]
+            if cell["name"] == "merge"
+        )
+        context_titles = {
+            entry["id"]: entry["title"] for entry in merge["context"]["evidence"]
+        }
+
+        def mutate(queries):
+            payload, state = context_state(queries, self.surfaces.qid, 1)
+            for entry in state["previously_retrieved_evidence"]:
+                if entry["passage_id"] in context_titles:
+                    entry["title"] = context_titles[entry["passage_id"]]
+            write_state(payload, state)
+
+        code, output = self.run_context_mutation("merge", mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.state", output)
+
+    def test_context_empty_history_previous_score_is_named(self) -> None:
+        def mutate(queries):
+            record = queries[self.surfaces.qid]
+            payload, state = context_state(queries, self.surfaces.qid, len(record["payloads"]) - 1)
+            for entry in state["previously_retrieved_evidence"]:
+                entry.pop("previous_jev_score", None)
+            write_state(payload, state)
+
+        code, output = self.run_context_mutation("empty-history-score", mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.state", output)
+
+    def test_context_original_question_fallback_is_named(self) -> None:
+        def mutate(queries):
+            record = queries[self.surfaces.qid]
+            payload, state = context_state(queries, self.surfaces.qid, 0)
+            state["original_question"] = record["query"]
+            write_state(payload, state)
+
+        code, output = self.run_context_mutation("empty-history", mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.state", output)
+
+    def test_context_heading_always_present_is_named(self) -> None:
+        name, hop = mixed_heading_cell(self.surfaces)
+
+        def mutate(queries):
+            payload = queries[self.surfaces.qid]["payloads"][hop]
+            payload["heading"] = [True] * len(payload["heading"])
+
+        code, output = self.run_context_mutation(name, mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.heading", output)
+
+    def test_context_heading_always_absent_is_named(self) -> None:
+        name, hop = mixed_heading_cell(self.surfaces)
+
+        def mutate(queries):
+            payload = queries[self.surfaces.qid]["payloads"][hop]
+            payload["heading"] = [False] * len(payload["heading"])
+
+        code, output = self.run_context_mutation(name, mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.heading", output)
+
+    def test_context_previous_decisions_normalisation_is_named(self) -> None:
+        def mutate(queries):
+            payload, state = context_state(queries, self.surfaces.qid, 0)
+            state["previous_decisions"] = [
+                {key: decision[key] for key in sorted(decision)}
+                for decision in state["previous_decisions"]
+            ]
+            write_state(payload, state)
+
+        code, output = self.run_context_mutation("history", mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.state", output)
+
+    def test_context_trailing_state_character_is_named(self) -> None:
+        def mutate(queries):
+            payload = queries[self.surfaces.qid]["payloads"][0]
+            payload["state"] = payload["state"] + " "
+            payload["state_sha256"] = hashlib.sha256(
+                payload["state"].encode("utf-8")
+            ).hexdigest()
+
+        code, output = self.run_context_mutation("unicode", mutate)
+        self.assertEqual(1, code, output)
+        self.assertIn("DIVERGENCE judge.payload.state", output)
+        self.assertIn("DIVERGENCE judge.payload.state_sha256", output)
 
 
 class GoldenValidationTest(unittest.TestCase):
@@ -395,6 +629,87 @@ class GoldenValidationTest(unittest.TestCase):
             resync_digest=True,
         )
         self.assert_refused(code, output, "selectors.index_workers")
+
+    # -- the multi-turn context stage ---------------------------------------
+
+    def edit_context(self, golden: Path, edit) -> None:
+        path = golden / "reference" / "context.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        edit(document)
+        path.write_text(
+            json.dumps(document, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+
+    def test_context_file_is_required(self) -> None:
+        golden = self.copy_golden()
+        (golden / "reference" / "context.json").unlink()
+        code, output = self.run_golden(golden)
+        self.assert_refused(code, output, "reference/context.json")
+
+    def test_a_dropped_context_cell_exits_three(self) -> None:
+        code, output = self.mutate(
+            lambda m, g: self.edit_context(g, lambda document: document["cells"].pop()),
+            rehash=True,
+        )
+        self.assert_refused(code, output, "records cells")
+
+    def test_altered_context_state_hash_exits_three(self) -> None:
+        def edit(document):
+            record = document["cells"][1]["queries"][document["qid"]]
+            record["payloads"][0]["state_sha256"] = "0" * 64
+
+        code, output = self.mutate(
+            lambda m, g: self.edit_context(g, edit), rehash=True
+        )
+        self.assert_refused(code, output, "state_sha256")
+
+    def test_altered_context_max_hops_exits_three(self) -> None:
+        def edit(document):
+            document["cells"][1]["max_hops"] += 1
+
+        code, output = self.mutate(
+            lambda m, g: self.edit_context(g, edit), rehash=True
+        )
+        self.assert_refused(code, output, "runs at max_hops")
+
+    def test_dropped_context_selector_exits_three(self) -> None:
+        code, output = self.mutate(
+            lambda m, g: m["selectors"].pop("context"), resync_digest=True
+        )
+        self.assert_refused(code, output, "selectors.context")
+
+    def test_altered_context_selector_cell_exits_three(self) -> None:
+        def edit(manifest, golden):
+            # `merge` runs at hop 1; asking for 2 is a real alteration.
+            manifest["selectors"]["context"]["cells"][3]["max_hops"] = 2
+
+        code, output = self.mutate(edit, resync_digest=True)
+        self.assert_refused(code, output, "selectors.context")
+
+    def test_a_context_cell_losing_its_previous_score_exits_three(self) -> None:
+        def edit(document):
+            cell = next(
+                cell
+                for cell in document["cells"]
+                if cell["name"] == "empty-history-score"
+            )
+            record = cell["queries"][document["qid"]]
+            payload = record["payloads"][-1]
+            state = json.loads(payload["state"])
+            for entry in state["previously_retrieved_evidence"]:
+                entry.pop("previous_jev_score", None)
+            payload["state"] = json.dumps(
+                state, ensure_ascii=False, separators=(",", ":")
+            )
+            payload["state_sha256"] = hashlib.sha256(
+                payload["state"].encode("utf-8")
+            ).hexdigest()
+
+        code, output = self.mutate(
+            lambda m, g: self.edit_context(g, edit), rehash=True
+        )
+        self.assert_refused(code, output, "no longer exercises its branches")
 
     # -- provenance and counts ---------------------------------------------
 

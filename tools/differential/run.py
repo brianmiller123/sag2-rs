@@ -52,6 +52,14 @@ reference's terms are the code-point-sorted prefix of the tie run's union (what
 the stub must select, including at the `expansion_term_limit` cutoff); any other
 substitution stays a port divergence.  `--with-judge` defaults off.
 
+`--with-context` runs the multi-turn matrix of `plans/context-parity.md` §4:
+eight context cells plus one real turn-1 -> turn-2 chain on one query.  Each
+cell's context is a `search-dump --context` file, handed unchanged to the
+reference's `search_sag2(context=...)`.  Both halves run their production
+payload builder (the reference's real `JevClient.score`, the port's real
+`BatchedJudge`), so the compared `state`/`questions` are the real payload.
+`contexts.check_branches` refuses a matrix that stopped exercising a branch.
+
 Divergences are shrunk to a minimal corpus, written under `<out>/repro/<n>/`
 with the exact rerun command and a `case.json` describing the failure; the
 recorded expected/actual pair is re-measured on that shipped corpus, not copied
@@ -89,6 +97,7 @@ if os.environ.get("PYTHONHASHSEED") != "0":
 import compare  # noqa: E402  - local module
 import compare_judge  # noqa: E402
 import compare_query  # noqa: E402
+import contexts  # noqa: E402
 import corpora  # noqa: E402
 import judge_port  # noqa: E402
 import judge_reference  # noqa: E402
@@ -182,6 +191,7 @@ HARNESS_ERRORS = (
     query_port.PortError,
     judge_port.PortError,
     judge_reference.DriverBug,
+    contexts.BranchError,
 )
 
 
@@ -230,6 +240,7 @@ def evaluate(
     judge_hops: tuple[int, ...] | None = None,
     judge_configs: list[tuple[str, dict]] | None = None,
     judge_queries: list[str] | None = None,
+    context_stage: bool = False,
 ) -> dict:
     """Build `rows` on both sides in a fresh directory and compare them."""
     work = Path(tempfile.mkdtemp(dir=root, prefix="case-"))
@@ -347,6 +358,24 @@ def evaluate(
             "coverage": coverage.as_dict(),
         }
         result["divergences"] = result["divergences"] + result["judge"]["divergences"]
+
+    if context_stage:
+        if bench is None:
+            raise HarnessError("--with-context needs the sag2-bench path")
+        if judge_queries is None:
+            raise HarnessError("--with-context needs a query set")
+        entry = evaluate_context(
+            sag2,
+            bench,
+            rows,
+            corpus_bytes,
+            reference_index,
+            port_index,
+            work,
+            judge_queries,
+        )
+        result["context"] = entry
+        result["divergences"] = result["divergences"] + entry["divergences"]
 
     def canonical(raw: str) -> str:
         return json.dumps(json.loads(raw), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -523,6 +552,188 @@ def evaluate_judge(
     return entries
 
 
+def evaluate_context(
+    sag2,
+    bench: Path,
+    rows: list[dict],
+    corpus_bytes: bytes,
+    reference_index: Path,
+    port_index: Path,
+    work: Path,
+    query_set: list[str],
+) -> dict:
+    """Run the `plans/context-parity.md` §4 matrix on one corpus.
+
+    One query is selected: the first whose context-free turn reaches hop 2 with
+    hop-1 evidence (`contexts.build` raises for one that cannot carry every
+    cell).  That turn is the `none` cell *and* the chain's turn 1.  Every other
+    cell's context is a JSON file written here and handed to both halves, so
+    the reference's `search_sag2(context=...)` and the port's
+    `search-dump --context` read the same bytes.
+
+    Both halves run their production payload builder; only the transport is
+    replaced.  The corpus-fingerprint premise and the `# context` header are
+    asserted per cell, as in the judge stage.
+    """
+    expected_fingerprint = sha256(corpus_bytes)
+    labelled = [(f"q{position}", query) for position, query in enumerate(query_set)]
+    lookup = contexts.lookup_from_index(reference_index)
+    index = sag2.CorpusIndex(reference_index, rows, reference.fingerprint(corpus_bytes))
+    try:
+        base_surface = judge_reference.dump(
+            sag2, index, labelled[:6], contexts.CONTEXT_CONFIG, 2
+        )
+        if base_surface["corpus_fingerprint"] != expected_fingerprint:
+            raise HarnessError(
+                "the reference context turn certifies another corpus: "
+                f"{base_surface['corpus_fingerprint']} != {expected_fingerprint}"
+            )
+        cells = None
+        base = None
+        reasons: list[str] = []
+        for qid, query in labelled[:6]:
+            candidate = base_surface["queries"][qid]
+            if candidate["error"]:
+                reasons.append(f"{qid}: {candidate['error']['class']}")
+                continue
+            try:
+                cells = contexts.build(candidate, lookup, query)
+            except ValueError as error:
+                reasons.append(str(error))
+                continue
+            base = candidate
+            break
+        if cells is None or base is None:
+            raise HarnessError(
+                "no query in the context set can carry every context cell: "
+                + "; ".join(reasons)
+            )
+        files = contexts.cell_files(work, cells)
+        queries_path = work / "queries-context.tsv"
+        queries_path.write_text(f"{base['qid']}\t{base['query']}\n", encoding="utf-8")
+
+        entries: list[dict] = []
+        records: dict[str, dict] = {}
+        coverage = compare_judge.Coverage()
+        for cell in cells:
+            context_path = files.get(cell["name"])
+            parameters = {
+                "judge": "parity",
+                "context": str(context_path) if context_path else "none",
+                "max_hops": str(cell["max_hops"]),
+                **contexts.CONTEXT_CONFIG,
+            }
+            port_surface = judge_port.dump(
+                bench,
+                port_index,
+                queries_path,
+                cell["max_hops"],
+                contexts.CONTEXT_CONFIG,
+                {base["qid"]: base["query"]},
+                context=context_path,
+            )
+            entry = {
+                "name": cell["name"],
+                "max_hops": cell["max_hops"],
+                "parameters": port_surface["meta"],
+                "divergences": [],
+                "reference_side": [],
+            }
+            premises = compare_judge.compare_parameters(
+                port_surface["meta"], parameters
+            )
+            premises += compare_judge.fingerprint_divergences(
+                expected_fingerprint,
+                port_surface["meta"].get("corpus_fingerprint"),
+                "port",
+            )
+            if premises:
+                entry["divergences"] = premises
+                entries.append(entry)
+                continue
+            reference_surface = judge_reference.dump(
+                sag2,
+                index,
+                [(base["qid"], base["query"])],
+                contexts.CONTEXT_CONFIG,
+                cell["max_hops"],
+                context=cell["context"],
+            )
+            reference_premises = compare_judge.fingerprint_divergences(
+                expected_fingerprint,
+                reference_surface["corpus_fingerprint"],
+                "reference",
+            )
+            if reference_premises:
+                entry["divergences"] = premises + reference_premises
+                entries.append(entry)
+                continue
+            compared, cell_coverage = compare_judge.compare(
+                reference_surface["queries"],
+                port_surface["queries"],
+                base_surface["environment"]["collator"],
+            )
+            port_side, reference_side = compare_query.split_reference_side(
+                premises + compared
+            )
+            entry["divergences"] = port_side
+            entry["reference_side"] = reference_side
+            coverage.merge(cell_coverage)
+            records[cell["name"]] = reference_surface["queries"][base["qid"]]
+            entries.append(entry)
+        branches = contexts.check_branches(cells, records)
+    finally:
+        index.close()
+    return {
+        "qid": base["qid"],
+        "query": base["query"],
+        "config": dict(contexts.CONTEXT_CONFIG),
+        "cells": [
+            {
+                "name": cell["name"],
+                "qid": cell["qid"],
+                "max_hops": cell["max_hops"],
+                "branch": cell["branch"],
+                "context": cell["context"],
+            }
+            for cell in cells
+        ],
+        "entries": entries,
+        "branches": branches,
+        "divergences": [
+            divergence for entry in entries for divergence in entry["divergences"]
+        ],
+        "reference_side": [
+            divergence for entry in entries for divergence in entry["reference_side"]
+        ],
+        "coverage": coverage.as_dict(),
+    }
+
+
+def assert_context_coverage(results: list[dict]) -> None:
+    """Refuse a context stage whose compared items never saw content."""
+    coverage = compare_judge.Coverage()
+    ran = False
+    for result in results:
+        if "context" not in result:
+            continue
+        ran = True
+        coverage.merge(
+            compare_judge.Coverage.from_dict(result["context"]["coverage"])
+        )
+    if not ran:
+        return
+    missing = coverage.missing()
+    if missing:
+        raise HarnessError(
+            "context-stage vacuity: these compared items never saw a non-empty "
+            "comparison: "
+            + ", ".join(
+                f"{item} ({count} empty)" for item, count in sorted(missing.items())
+            )
+        )
+
+
 SAG2_TABLES = (
     "chunks",
     "chunk_fts",
@@ -647,6 +858,7 @@ def run_seed(
     judge_hops: tuple[int, ...] | None = None,
     judge_configs: list[tuple[str, dict]] | None = None,
     judge_queries: list[str] | None = None,
+    context_stage: bool = False,
 ) -> dict:
     rows = corpora.corpus(seed, documents)
     result = evaluate(
@@ -660,6 +872,7 @@ def run_seed(
         judge_hops,
         judge_configs,
         judge_queries,
+        context_stage,
     )
     for side in ("reference_error", "port_error"):
         if result[side]:
@@ -719,9 +932,12 @@ def assert_coverage(results: list[dict]) -> None:
             coverage.merge(
                 compare_query.Coverage.from_dict(result["query"]["coverage"])
             )
-    if not ran and any("judge" in result for result in results):
-        # The query stage did not run and the judge stage asserts its own
-        # coverage; a build-only run has always refused the empty comparison.
+    if not ran and any(
+        "judge" in result or "context" in result for result in results
+    ):
+        # The query stage did not run and the judge/context stage asserts its
+        # own coverage; a build-only run has always refused the empty
+        # comparison.
         return
     missing = coverage.missing()
     if missing:
@@ -1111,6 +1327,35 @@ def _markdown_items(columns: list[tuple[str, list[dict]]]) -> list[str]:
     return items + sorted(seen - set(items))
 
 
+def context_markdown(results: list[dict]) -> str:
+    """The context matrix table: one row per compared item, one column per cell."""
+    columns = [
+        (
+            f"{result['seed']}@{entry['name']}",
+            entry["divergences"] + entry["reference_side"],
+        )
+        for result in results
+        if "context" in result
+        for entry in result["context"]["entries"]
+    ]
+    if not columns:
+        return ""
+    lines = [
+        "### multi-turn context (`--context`, cells of `plans/context-parity.md`)",
+        "",
+        "| compared item | "
+        + " | ".join(f"cell {label}" for label, _ in columns)
+        + " | total |",
+        "|---|" + "---|" * (len(columns) + 1),
+    ]
+    for item in _markdown_items(columns):
+        counts = [compare_judge.counts_by_item(divergences) for _, divergences in columns]
+        cells = [str(count.get(item, 0)) for count in counts]
+        total = sum(int(cell) for cell in cells)
+        lines.append(f"| `{item}` | " + " | ".join(cells) + f" | {total} |")
+    return "\n".join(lines) + "\n"
+
+
 def judge_configurations(sag2) -> list[tuple[str, dict]]:
     """The declared matrix, with `None` resolved to the reference's defaults."""
     candidate_k, seed_k, expansion_term_limit = judge_reference.defaults(sag2)
@@ -1130,6 +1375,29 @@ def strip_internal(result: dict) -> dict:
     stripped = {
         key: value for key, value in result.items() if key not in ("rows", "work")
     }
+    if "context" in stripped:
+        # The cell contexts are inputs, not evidence; the entries and the
+        # branch measurements are what a reader needs.
+        context = stripped["context"]
+        stripped["context"] = {
+            "qid": context["qid"],
+            "query": context["query"],
+            "config": context["config"],
+            "cells": [
+                {
+                    "name": cell["name"],
+                    "qid": cell["qid"],
+                    "max_hops": cell["max_hops"],
+                    "branch": cell["branch"],
+                }
+                for cell in context["cells"]
+            ],
+            "entries": context["entries"],
+            "branches": context["branches"],
+            "divergences": context["divergences"],
+            "reference_side": context["reference_side"],
+            "coverage": context["coverage"],
+        }
     if "query" in stripped:
         # The reference records are the comparison input, not evidence to keep:
         # the divergences, parameters and probe results are what a reader needs.
@@ -1206,6 +1474,15 @@ def main(argv=None) -> int:
         ),
     )
     parser.add_argument(
+        "--with-context",
+        action="store_true",
+        help=(
+            "also compare the multi-turn `context` matrix (eight cells plus one "
+            "real turn-1 -> turn-2 chain) with both sides running their real "
+            "payload builder; off by default"
+        ),
+    )
+    parser.add_argument(
         "--max-hops",
         default=",".join(str(hop) for hop in DEFAULT_JUDGE_HOPS),
         help=(
@@ -1219,7 +1496,9 @@ def main(argv=None) -> int:
 
     if not args.cli.is_file():
         raise HarnessError(f"{args.cli} is missing; build it with `cargo build -p sag2-cli`")
-    if (args.with_queries or args.prune_corpus or args.with_judge) and not args.bench.is_file():
+    if (
+        args.with_queries or args.prune_corpus or args.with_judge or args.with_context
+    ) and not args.bench.is_file():
         raise HarnessError(
             f"{args.bench} is missing; build it with `cargo build -p sag2-bench`"
         )
@@ -1234,11 +1513,13 @@ def main(argv=None) -> int:
             f"--max-hops accepts 0, 1 or 2; got {invalid_hops}"
         )
     sag2 = reference.import_reference(args.reference)
-    if args.with_queries or args.prune_corpus or args.with_judge:
+    if args.with_queries or args.prune_corpus or args.with_judge or args.with_context:
         sag2 = query_reference.import_query_reference(args.reference)
     judge_configs = judge_configurations(sag2) if args.with_judge else None
     query_set = corpora.QUERY_SET if args.with_queries else None
-    judge_queries = corpora.QUERY_SET if args.with_judge else None
+    judge_queries = (
+        corpora.QUERY_SET if (args.with_judge or args.with_context) else None
+    )
 
     args.out.mkdir(parents=True, exist_ok=True)
     build_root = Path(tempfile.mkdtemp(dir=args.out, prefix="builds-"))
@@ -1263,6 +1544,7 @@ def main(argv=None) -> int:
             judge_hops if args.with_judge else None,
             judge_configs,
             judge_queries,
+            args.with_context,
         )
         result["checks"] = {}
         for divergence in result["divergences"]:
@@ -1271,6 +1553,8 @@ def main(argv=None) -> int:
         assert_coverage([result])
         if args.with_judge:
             assert_judge_coverage([result], judge_hops)
+        if args.with_context:
+            assert_context_coverage([result])
         (args.out / "corpus-result.json").write_text(
             json.dumps(strip_internal(result), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -1297,6 +1581,7 @@ def main(argv=None) -> int:
             judge_hops if args.with_judge else None,
             judge_configs,
             judge_queries,
+            args.with_context,
         )
         results.append(result)
         (args.out / f"seed-{seed}.json").write_text(
@@ -1360,6 +1645,8 @@ def main(argv=None) -> int:
     assert_coverage(results)
     if args.with_judge:
         assert_judge_coverage(results, judge_hops)
+    if args.with_context:
+        assert_context_coverage(results)
 
     summary = {
         "seeds": seeds,
@@ -1407,6 +1694,24 @@ def main(argv=None) -> int:
             for result in results
             if "judge" in result
         },
+        "context_checks": {
+            f"{result['seed']}@{entry['name']}": compare_judge.counts_by_item(
+                entry["divergences"] + entry["reference_side"]
+            )
+            for result in results
+            if "context" in result
+            for entry in result["context"]["entries"]
+        },
+        "context_coverage": {
+            str(result["seed"]): result["context"]["coverage"]
+            for result in results
+            if "context" in result
+        },
+        "context_branches": {
+            str(result["seed"]): result["context"]["branches"]
+            for result in results
+            if "context" in result
+        },
         "divergences": {
             str(result["seed"]): result["divergences"] for result in results
         },
@@ -1435,6 +1740,9 @@ def main(argv=None) -> int:
     judge_report = judge_markdown(results)
     if judge_report:
         report = f"{report}\n{judge_report}"
+    context_report = context_markdown(results)
+    if context_report:
+        report = f"{report}\n{context_report}"
     (args.out / "summary.md").write_text(report, encoding="utf-8")
 
     total = sum(len(result["divergences"]) for result in results)
@@ -1443,6 +1751,8 @@ def main(argv=None) -> int:
         print(query_report)
     if judge_report:
         print(judge_report)
+    if context_report:
+        print(context_report)
     label = "corpora" if args.prune_corpus else "seeds"
     print(f"divergences: {total} across {len(results)} {label}; repros: {len(cases)}")
     if not args.keep:

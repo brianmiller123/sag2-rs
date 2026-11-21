@@ -50,6 +50,13 @@ python3 tools/differential/run.py --with-judge --seeds 1,2,3,4,5 --max-hops 0,1,
 python3 tools/differential/test_judge_comparator.py   # comparator mutations, no build needed
 ```
 
+The multi-turn `context` stage is a third opt-in (`plans/context-parity.md`):
+
+```sh
+python3 tools/differential/run.py --with-context --seeds 1 --out <dir>
+python3 tools/differential/test_ci_check.py            # golden + context mutations, no build needed
+```
+
 `--with-queries` compares the actual retrieval results (`sag2-bench dump`
 against an in-process reference run with the real `native/sag_rank.c`
 extension, `query_reference.py`) at both ends of the documented limit range
@@ -259,6 +266,149 @@ have made.  A term that sorts after the reference's cutoff is indistinguishable
 from a legitimate DUCET pick without `pyuca`; the recorded row discloses that
 residual.
 
+## Multi-turn `context`
+
+`--with-context` adds the plan's `plans/context-parity.md` §4 matrix: the
+branches `search_sag2` turns on when its `context` argument is not `None`
+(`sag2.py:831-846`).  The point of the stage is that **neither side
+re-implements the state builder**:
+
+* the reference runs the real `JevClient.score` — `object.__new__` skips
+  `__init__` (no session, no tokenizer download), a stub `encoding` replaces
+  `tiktoken`, and only `request` is overridden to record each payload and
+  answer it;
+* the port runs the real `BatchedJudge` — `ParityJudge` delegates to it and
+  only implements `Transport`.
+
+Each side answers from the payload's own `candidate_title`/`candidate_passage`
+with the shared content-addressed score, so a payload difference cannot hide
+behind a score difference.
+
+### The context file
+
+`search-dump --context <file.json>` (`judge_reference.dump(..., context=...)`
+on the other side) reads the shape `agentic_sag2.py:73-85` sends:
+
+```json
+{
+  "original_question": "…",
+  "evidence": [ {"id": 6, "document_id": 5, "title": "…", "content": "…", "heading": "…"} ],
+  "search_history": [{"call": 1, "query": "…", "top20_ids": [6, 1]}],
+  "previous_decisions": [{"action": "search", "query": "…",
+                          "confirmed_relations": [{"subject": "…", "relation": "…",
+                                                  "object": "…", "evidence_ids": [6]}],
+                          "unresolved_relations": ["…"]}]
+}
+```
+
+The four top-level keys are type-checked strictly: `original_question` is a
+string, `evidence` an array of objects (`id` integer, `title`/`content`
+strings, `heading` a string when present), `search_history` an array of objects
+whose `call` is an integer and whose `top20_ids` is an integer array, and
+`previous_decisions` an array.  A violation is a usage error (exit 2) raised
+**before the index is opened**.  Extra top-level keys — the real caller also
+sends `confirmed_relations` and `unresolved_relations` — are ignored, exactly
+as the reference's dict semantics ignore them.  Key order is preserved: a
+duplicate key keeps its first position and its last value, like a Python
+`dict`, and integers stay integers (no `f64` round trip).
+
+`--context` affects the judge only; the plain `dump` stage neither accepts nor
+reads it.
+
+### The cell matrix
+
+`contexts.py` is the single definition.  The harness derives a cell's context
+from one context-free turn of one query (the first whose base run reaches three
+hops and whose retrieval carries both `candidate_heading` cases); the golden
+pins `q0` and the same derivation, and every cell's context is committed as
+JSON in `reference/context.json`.
+
+| cell | max_hops | context | asserted branch |
+|---|---|---|---|
+| `none` | 2 | none | baseline; turn 1 of the chain |
+| `empty-history` | 0 | `search_history: []`, evidence non-empty | state holds only `original_question` + `previously_retrieved_evidence`; `original_question ≠ query` |
+| `empty-history-score` | 2 | same | the hop-2 state's evidence keeps `previous_jev_score`; `evidence_score_note` |
+| `merge` | 1 | non-empty history, evidence reversed against the round and retitled | merged positions come from the context, values from the current round; no `previous_jev_score` |
+| `merge-heading` | 1 | same, plus one headed and one bare context-only entry | both `heading` cases in the state |
+| `history` | 1 | non-empty history | `current_search_query`, `retrieval_history`, `previous_decisions`, `history_note` |
+| `hop2-score-note` | 2 | non-empty history | `evidence_score_note`; the hop-2 evidence records carry the transferred `previous_jev_score` |
+| `unicode` | 0 | CJK/astral/quote/backslash in the question and evidence | those bytes survive verbatim in the state |
+| `chain` | 1 | derived from turn 1 | the real turn-1 → turn-2 link |
+
+The chain runs turn 1 (`max_hops 2`, no context), takes its returned candidates
+as turn 2's `evidence` in rank order, and builds `search_history` from turn 1's
+hop-0 retrieval and `previous_decisions` citing a returned id.  In the harness
+the derivation happens in the run; in `ci_check.py` it is re-derived from the
+port's own `none` record and compared with the committed context as the
+`context.chain` row before it is used, so a port whose turn 1 drifted is named
+instead of being fed a context it never produced.
+
+`contexts.check_branches` is the non-vacuity guard (exit 3): all nine cells
+must be present, each cell's state must contain/exclude the keys its branch
+forces, at least two states must differ, a duplicate id must be merged with the
+current round's value, `heading` must be present and absent, and a context
+evidence state must carry `previous_jev_score`.  The measured counts are stored
+in `reference/context.json` and re-checked on load.
+
+### Compared rows
+
+The port emits these rows only with `--context` (the context-free judge stage
+keeps the Q-2 surface and the golden's byte budget):
+
+| item | fields |
+|---|---|
+| `judge.payload.state` | hop, the exact `compact_json(state)` string |
+| `judge.payload.state_sha256` | hop, the sha256 of that string |
+| `judge.payload.questions` | hop, batch index, the batch's ordered `candidate_{id}` questions as compact JSON |
+| `judge.payload.heading` | hop, batch index, one flag per question: whether it has `candidate_heading` |
+| `judge.payload.batch` | hop, batch index, question count (recorded, never compared) |
+
+`compare_judge.py` compares, per hop: `judge.payload.count` (a length
+diagnostic), the state string byte for byte (a difference reports the first
+differing offset with both windows), its sha256, the question set as one exact
+compact-JSON string (key order and every question's bytes), and the
+`candidate_heading` flags.  Every existing row — pool, evidence, trace,
+candidates, usage, algorithm, parameters, fingerprint — is kept.
+
+### Not compared
+
+1. **Token counting.** The reference's `encoding` is a stub, so
+   `state_tokens`/`estimated_input_tokens` are constant there while the port
+   counts real o200k tokens.  Both sides report the Q-2 accounting
+   (`requests` = judge rounds, zero input/output tokens, `batches` = `[]`), and
+   `JudgeTrace.batches` is normalised the same way.
+2. **Batch boundaries.** The stub encoding always fits in one reference batch;
+   the port's real counts could split.  The question lists are compared as one
+   ordered union, and the recorded `batches` sizes are not compared.
+3. **The 32000/64000-token budget errors.** They depend on real token counts
+   and cannot trigger here.  Gate C-2 and the batched-judge unit tests cover
+   the budgets.
+4. **Nothing else in the state.** `state` itself, every question (including
+   whether it carries `candidate_heading`), every score, the trace and the
+   final ranking are compared byte for byte.
+
+### Mutation battery
+
+`test_ci_check.py` injects the plan §7 regressions into the port's observed
+payload (the committed golden stays untouched, so the load guards pass):
+
+| probe | named row |
+|---|---|
+| `history_note` text change | `judge.payload.state` |
+| merge order reversed (current round first) | `judge.payload.state` |
+| merge value taken from the context | `judge.payload.state` |
+| empty-history state loses `previous_jev_score` | `judge.payload.state` |
+| `original_question` falls back to `query` | `judge.payload.state` |
+| `candidate_heading` forced present | `judge.payload.heading` |
+| `candidate_heading` forced absent | `judge.payload.heading` |
+| `previous_decisions` keys sorted | `judge.payload.state` |
+| one trailing state character | `judge.payload.state` + `judge.payload.state_sha256` |
+
+Each is exit 1.  Editing the committed golden itself is the other direction:
+the load-time guards refuse it with exit 3 (a dropped cell, a stale
+`state_sha256`, an altered `max_hops`, a lost `previous_jev_score`, or a changed
+`context` selector), which is why the probes target the port's payload.
+
 ## Coverage boundary
 
 The seeds cover the JSONL corpus form: `sag2-cli build --input <corpus.jsonl>`
@@ -327,7 +477,8 @@ trailing-slash `path`, `.md`/`.markdown`/`.MD`, an over-long line, CRLF, alias
 anchors, and two class selectors below), a 13-row `queries.tsv` (quote, `NEAR`,
 `*`, CJK, combining, mixed case, the 80-term cap, the empty expression and the
 wide `anchor` query), and the reference's three stages —
-`reference/build.json`, `reference/query.json`, `reference/judge.json`.
+`reference/build.json`, `reference/query.json`, `reference/judge.json` and
+`reference/context.json` (the multi-turn matrix documented below).
 `manifest.json` records every file's sha256 and byte count, the corpus
 fingerprint, the corpus row/byte counts, the run `selectors` block and its
 `selectors_sha256`, the reference environment (CPython, Unicode, `regex`,
@@ -375,9 +526,10 @@ sha256 and the directory's file set (a file the manifest does not list is exit
 3), recomputes `corpus_documents`/`corpus_bytes` from `corpus.jsonl`, checks the
 provenance keys (`python`, `unicode`, `regex`, `sqlite`, `jieba`, the extension
 sha256s and the reference sources), builds the corpus with
-`sag2-cli build --index-workers 4`, runs `sag2-bench dump` and `search-dump`,
-and replays the comparators' comparison functions (`compare.compare`,
-`compare_query.compare`, `compare_judge.compare`) plus the documented rejection
+`sag2-cli build --index-workers 4`, runs `sag2-bench dump` and `search-dump`
+plus the nine `--context` cells, and replays the comparators' comparison
+functions (`compare.compare`, `compare_query.compare`,
+`compare_judge.compare`) plus the documented rejection
 of empty/whitespace title/text (exactly exit 3, the documented message, no
 `chunks` table and no `metadata` row; that shape cannot live in a corpus that
 must build).  Malformed JSON or a wrong shape anywhere in the golden is exit 3

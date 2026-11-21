@@ -53,9 +53,14 @@
       "sha256": "95d0d81a8cc4107c63a003612b152377c0ec8d88cfba2486edea78ecde5c75b3"
     },
     {
-      "bytes": 158553,
+      "bytes": 158931,
       "path": "reference/judge.json",
-      "sha256": "45038d8788a678f54665cf6d07b46554d649c6305bf543d1caf52c06f5e13d03"
+      "sha256": "44c3e155236add3ce628851be842fd37d6c8b41680aa3f066bf32da5e997bc81"
+    },
+    {
+      "bytes": 121169,
+      "path": "reference/context.json",
+      "sha256": "d452a82e45a3dd9d48b6a037e6c7fa235c59ddec47df3838e4320c0690b93e72"
     }
   ],
   "format": 2,
@@ -94,6 +99,157 @@
     ]
   },
   "selectors": {
+    "context": {
+      "cells": [
+        {
+          "branch": {
+            "excludes": [],
+            "heading": null,
+            "requires": []
+          },
+          "max_hops": 2,
+          "name": "none"
+        },
+        {
+          "branch": {
+            "excludes": [
+              "current_search_query",
+              "retrieval_history",
+              "previous_decisions",
+              "history_note"
+            ],
+            "heading": "absent",
+            "original_question_differs": true,
+            "requires": [
+              "original_question",
+              "previously_retrieved_evidence"
+            ]
+          },
+          "max_hops": 0,
+          "name": "empty-history"
+        },
+        {
+          "branch": {
+            "excludes": [
+              "current_search_query",
+              "history_note"
+            ],
+            "final_requires": [
+              "evidence_score_note"
+            ],
+            "previous_jev_scores": true,
+            "requires": [
+              "original_question",
+              "previously_retrieved_evidence"
+            ]
+          },
+          "max_hops": 2,
+          "name": "empty-history-score"
+        },
+        {
+          "branch": {
+            "excludes": [],
+            "merge": {
+              "hop": 1
+            },
+            "requires": [
+              "original_question",
+              "previously_retrieved_evidence",
+              "current_search_query",
+              "retrieval_history",
+              "previous_decisions",
+              "history_note"
+            ]
+          },
+          "max_hops": 1,
+          "name": "merge"
+        },
+        {
+          "branch": {
+            "excludes": [],
+            "heading": "mixed",
+            "requires": [
+              "current_search_query",
+              "history_note"
+            ]
+          },
+          "max_hops": 1,
+          "name": "merge-heading"
+        },
+        {
+          "branch": {
+            "excludes": [],
+            "history_note": "Earlier decisions are tentative search reasoning. Ground facts in the source passages; evaluate each candidate against the complete original question.",
+            "requires": [
+              "current_search_query",
+              "retrieval_history",
+              "previous_decisions",
+              "history_note"
+            ]
+          },
+          "max_hops": 1,
+          "name": "history"
+        },
+        {
+          "branch": {
+            "excludes": [],
+            "final_requires": [
+              "evidence_score_note"
+            ],
+            "record_previous_jev_scores": true,
+            "requires": [
+              "current_search_query",
+              "retrieval_history",
+              "previous_decisions",
+              "history_note"
+            ]
+          },
+          "max_hops": 2,
+          "name": "hop2-score-note"
+        },
+        {
+          "branch": {
+            "excludes": [],
+            "heading": "absent",
+            "markers": [
+              "内存",
+              "😀",
+              "\"",
+              "\\"
+            ],
+            "requires": [
+              "original_question",
+              "previously_retrieved_evidence"
+            ]
+          },
+          "max_hops": 0,
+          "name": "unicode"
+        },
+        {
+          "branch": {
+            "excludes": [],
+            "heading": null,
+            "requires": [
+              "original_question",
+              "previously_retrieved_evidence",
+              "current_search_query",
+              "retrieval_history",
+              "previous_decisions",
+              "history_note"
+            ],
+            "turn1": "none"
+          },
+          "max_hops": 1,
+          "name": "chain"
+        }
+      ],
+      "config": {
+        "candidate_k": 7,
+        "expansion_term_limit": 5,
+        "seed_k": 3
+      },
+      "qid": "q0"
+    },
     "coverage": {
       "isalnum_codepoints": [
         "U+A7DC",
@@ -164,5 +320,5 @@
       "q10"
     ]
   },
-  "selectors_sha256": "da2690e106b061a7635327b9ee0e4b89721b53f920f1f8658322d5579f46f6b0"
+  "selectors_sha256": "b2f066b4becbb96c6dfcb3afead0124aca4915f26c70d4d1935b2beafffee2b4"
 }
