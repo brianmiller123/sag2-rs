@@ -12,9 +12,16 @@ Coverage:
   documents);
 * a hand-computed R@1/R@5/R@10/MRR@10 fixture (`alpha`/`zulu`) whose BM25 order
   is forced by term frequency over equal-length documents;
+* the committed `fixtures/fused-diagnostic/` fixture, where `RankJudge` + DPP
+  move a hit across the R@5 boundary: `baseline` R@5 0.4 vs `fused` R@5 0.2
+  while R@10 is 0.8 for both;
 * `document_id` is the index's 1-based corpus position, not a 0-based row;
-* fail-closed verification: missing files, the unpinned `data.lock`, a sha256
-  mismatch, too few sentences, and the CLI's exit 3;
+* fail-closed verification: missing files, a nonexistent data directory (the
+  same per-entry report as an empty one), the unpinned `data.lock`, a sha256
+  mismatch, too few sentences, an unreadable file, invalid UTF-8, and the
+  CLI's exit 3;
+* fewer than the requested number of eligible query forms fails closed, with
+  `--allow-fewer-queries` as the explicit non-protocol opt-in;
 * idempotency: two generations are byte-identical and provenance records the
   conllu/corpus/qrels digests and row counts;
 * the metric reader takes the `baseline` row, never the `fused` (judge/DPP)
@@ -26,6 +33,7 @@ Coverage:
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -39,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pud  # noqa: E402
 
 PUD_SCRIPT = Path(__file__).resolve().parent / "pud.py"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
 QRELS_HEADER = (
     "# document_id = sag2-index corpus position + 1 (1-based); "
     "rows: qid<TAB>query<TAB>document_id[,document_id...]<TAB>lang\n"
@@ -313,6 +322,7 @@ class GenerationTest(unittest.TestCase):
                 docs=12,
                 n_queries=120,
                 seed=pud.DEFAULT_SEED,
+                allow_fewer_queries=True,
             )
             for source in self.sources
         }
@@ -379,6 +389,30 @@ class GenerationTest(unittest.TestCase):
         self.assertNotEqual(first.queries, other.queries)
         qids = [line.split("\t")[0] for line in first.queries.splitlines()]
         self.assertEqual(qids, [f"xx:{index:03d}" for index in range(120)])
+
+    def test_fewer_eligible_forms_than_queries_fails_closed(self) -> None:
+        sentences = [
+            [(f"form{index}", f"form{index}", "NOUN")] for index in range(8)
+        ]
+        source = source_from_sentences(self.root, "xx", sentences)
+        with self.assertRaises(pud.PudError) as caught:
+            pud.generate_language(
+                "xx", source.sentences, docs=8, n_queries=120, seed=7
+            )
+        message = str(caught.exception)
+        self.assertIn("only 8 eligible query forms", message)
+        self.assertIn("120 queries requested", message)
+        self.assertIn("--allow-fewer-queries", message)
+        allowed = pud.generate_language(
+            "xx",
+            source.sentences,
+            docs=8,
+            n_queries=120,
+            seed=7,
+            allow_fewer_queries=True,
+        )
+        self.assertEqual(allowed.eligible_forms, 8)
+        self.assertEqual(allowed.query_count, 8)
 
 
 class ConlluTest(unittest.TestCase):
@@ -449,6 +483,30 @@ class VerificationTest(unittest.TestCase):
         self.assertIn("https://raw.githubusercontent.com/UniversalDependencies/UD_English-PUD", message)
         self.assertIn("is missing", message)
 
+    def test_nonexistent_directory_reports_every_entry(self) -> None:
+        entries = pud.load_lock()
+        absent = self.root / "absent"
+        empty = self.root / "empty"
+        empty.mkdir()
+
+        def problems_for(directory: Path) -> list[str]:
+            with self.assertRaises(pud.DataError) as caught:
+                pud.verify_data(directory, entries, docs=400)
+            return caught.exception.problems
+
+        absent_problems = problems_for(absent)
+        empty_problems = problems_for(empty)
+        self.assertEqual(len(absent_problems), len(entries))
+        self.assertEqual(
+            [problem.replace(str(absent), "<data>") for problem in absent_problems],
+            [problem.replace(str(empty), "<data>") for problem in empty_problems],
+        )
+        message = "\n".join(absent_problems)
+        for entry in entries:
+            self.assertIn(entry["treebank"], message)
+            self.assertIn(entry["file"], message)
+            self.assertIn(entry["url"], message)
+
     def test_unpinned_lock_fails_closed(self) -> None:
         (self.data / "xx_pud-ud-test.conllu").write_text(
             _long_conllu(400), encoding="utf-8"
@@ -487,6 +545,37 @@ class VerificationTest(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn('399 "# sent_id" lines', message)
         self.assertIn("need at least 400", message)
+
+    @unittest.skipIf(
+        not hasattr(os, "geteuid") or os.geteuid() == 0,
+        "root ignores file mode bits",
+    )
+    def test_unreadable_file_is_a_data_error(self) -> None:
+        path = self.data / "xx_pud-ud-test.conllu"
+        path.write_text(_long_conllu(400), encoding="utf-8")
+        digest = pud.sha256_file(path)
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o644)
+        with self.assertRaises(pud.DataError) as caught:
+            pud.verify_data(
+                self.data, [self.entry(sha256=digest, pin="pinned")], docs=400
+            )
+        message = str(caught.exception)
+        self.assertIn("xx_pud-ud-test.conllu", message)
+        self.assertIn("cannot be read", message)
+
+    def test_invalid_utf8_file_is_a_data_error(self) -> None:
+        path = self.data / "xx_pud-ud-test.conllu"
+        path.write_bytes(b"\xff\xfe\x00\x00")
+        with self.assertRaises(pud.DataError) as caught:
+            pud.verify_data(
+                self.data,
+                [self.entry(sha256=pud.sha256_file(path), pin="pinned")],
+                docs=400,
+            )
+        message = str(caught.exception)
+        self.assertIn("xx_pud-ud-test.conllu", message)
+        self.assertIn("not valid UTF-8", message)
 
     def test_pinned_400_sentence_file_verifies_and_samples_120(self) -> None:
         sentences = [
@@ -528,7 +617,7 @@ class VerificationTest(unittest.TestCase):
             pud.load_lock(path)
         self.assertIn("sha256 must be 64 lowercase hex digits", str(caught.exception))
 
-    def test_cli_exits_3_for_absent_data(self) -> None:
+    def test_cli_exits_3_for_empty_data(self) -> None:
         out = self.root / "out"
         completed = subprocess.run(
             [
@@ -550,6 +639,29 @@ class VerificationTest(unittest.TestCase):
         self.assertIn("upstream:", completed.stderr)
         self.assertFalse(out.exists())
 
+    def test_cli_exits_3_for_nonexistent_data(self) -> None:
+        out = self.root / "out-absent"
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(PUD_SCRIPT),
+                "--data",
+                str(self.root / "absent"),
+                "--out",
+                str(out),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        self.assertIn("data verification failed (13 problem(s))", completed.stderr)
+        self.assertIn("is missing", completed.stderr)
+        self.assertIn("en_pud-ud-test.conllu", completed.stderr)
+        self.assertIn("UD_Greek-GDT", completed.stderr)
+        self.assertIn("upstream:", completed.stderr)
+        self.assertFalse(out.exists())
+
 
 class IdempotencyTest(unittest.TestCase):
     def test_two_generations_are_byte_identical(self) -> None:
@@ -560,10 +672,24 @@ class IdempotencyTest(unittest.TestCase):
         first = root / "first"
         second = root / "second"
         _, provenance = pud.evaluate(
-            sources, first, docs=12, n_queries=120, seed=5, bench=None, synthetic=True
+            sources,
+            first,
+            docs=12,
+            n_queries=120,
+            seed=5,
+            bench=None,
+            synthetic=True,
+            allow_fewer_queries=True,
         )
         pud.evaluate(
-            sources, second, docs=12, n_queries=120, seed=5, bench=None, synthetic=True
+            sources,
+            second,
+            docs=12,
+            n_queries=120,
+            seed=5,
+            bench=None,
+            synthetic=True,
+            allow_fewer_queries=True,
         )
         for relative in [
             "ru/corpus",
@@ -619,7 +745,7 @@ class MetricSourceTest(unittest.TestCase):
                 "R@5": 0.2,
                 "R@10": metrics["R@10"],
                 "MRR@10": metrics["MRR@10"],
-                "fused_R@10": table[("ru", "fused")]["R@10"],
+                "fused_R@5": table[("ru", "fused")]["R@5"],
                 "pool": 100.0,
                 "p50_ms": 1.0,
                 "p95_ms": 2.0,
@@ -643,6 +769,63 @@ class MetricSourceTest(unittest.TestCase):
         self.assertEqual(cells[5], "30.0%")  # R@10 column
         self.assertEqual(cells[10], "90.0%")  # diagnostic fused column
         self.assertIn("SYNTHETIC FIXTURE", markdown)
+
+
+class FusedDiagnosticTest(unittest.TestCase):
+    """The committed fixture where judge/DPP reorders across the R@5 boundary."""
+
+    FIXTURE = FIXTURES / "fused-diagnostic"
+
+    @unittest.skipIf(BENCH is None, "sag2-bench is not built; run cargo build -p sag2-bench")
+    def test_fused_diagnostic_diverges_at_r5(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="pud-fused-"))
+        self.addCleanup(shutil.rmtree, root)
+        build_dir = root / "build"
+        pud.run_tool(
+            [
+                str(BENCH),
+                "build",
+                "--input",
+                str(self.FIXTURE / "corpus.jsonl"),
+                "--output",
+                str(build_dir),
+                "--repeat",
+                "1",
+                "--keep",
+                "--index-workers",
+                "1",
+            ],
+            "build [fused-diagnostic]",
+        )
+        table = pud.parse_recall_tsv(
+            pud.run_tool(
+                [
+                    str(BENCH),
+                    "recall",
+                    "--index",
+                    str(build_dir / "index" / "index.sqlite"),
+                    "--qrels",
+                    str(self.FIXTURE / "qrels.tsv"),
+                    "--k",
+                    "1,5,10",
+                    "--max-hops",
+                    "0",
+                    "--format",
+                    "tsv",
+                ],
+                "recall [fused-diagnostic]",
+            )
+        )
+        baseline = pud.retrieval_metrics(table, "xx")
+        fused = table[("xx", "fused")]
+        # `rank_dpp` permutes only the top 10, so the top-10 set — and R@10 — is
+        # identical; a diagnostic at R@10 could never show the judge's effect.
+        self.assertAlmostEqual(baseline["R@10"], 0.8, places=6)
+        self.assertAlmostEqual(fused["R@10"], 0.8, places=6)
+        # Across the R@5 boundary DPP moves relevant id 3 out of the top five.
+        self.assertAlmostEqual(baseline["R@5"], 0.4, places=6)
+        self.assertAlmostEqual(fused["R@5"], 0.2, places=6)
+        self.assertNotEqual(baseline["R@5"], fused["R@5"])
 
 
 class EndToEndTest(unittest.TestCase):
@@ -673,6 +856,7 @@ class EndToEndTest(unittest.TestCase):
             seed=pud.DEFAULT_SEED,
             bench=BENCH,
             synthetic=True,
+            allow_fewer_queries=True,
         )
         row = results[0]
         # alpha: relevant 3,3,3,6,6,6,9,9,9,12,12  -> ids 1,2,3 (tf 5 > 4 > 3)
@@ -682,7 +866,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertAlmostEqual(row["R@10"], (1.0 + 10 / 12) / 2, places=6)
         self.assertAlmostEqual(row["MRR@10"], 1.0, places=6)
         self.assertEqual(row["queries"], 2)
-        self.assertIsNotNone(row["fused_R@10"])
+        self.assertIsNotNone(row["fused_R@5"])
         self.assertEqual(provenance["languages"][0]["corpus"]["rows"], 12)
         self.assertGreater(row["pool"], 0.0)
 
@@ -729,6 +913,7 @@ class EndToEndTest(unittest.TestCase):
             seed=pud.DEFAULT_SEED,
             bench=BENCH,
             synthetic=True,
+            allow_fewer_queries=True,
         )
         self.assertEqual(len(results), 3)
         for row in results:

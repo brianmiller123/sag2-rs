@@ -20,8 +20,10 @@ Document ids are the index's ``document_id``: ``sag2-index`` assigns
 
 ``sag2-bench recall`` scores two lists: ``baseline`` (hop-0 BM25 before any
 judge) and ``fused`` (after ``RankJudge`` and the DPP reorder).  This harness
-reads only ``baseline``; the ``fused`` value is printed as a diagnostic to make
-the difference visible.
+reads only ``baseline``; ``fused`` R@5 is printed as a diagnostic to make the
+reordering visible.  ``fused`` and ``baseline`` rank the same top-10 set, so
+fused R@10 is always equal to baseline R@10; the diagnostic therefore uses R@5,
+where DPP can move a hit across the boundary.
 
 Exit codes: 0 success, 2 usage error, 3 data or tool failure.
 """
@@ -154,32 +156,37 @@ def parse_conllu(path: Path) -> tuple[list[Sentence], int]:
         text_value = None
         sent_id = None
 
-    with path.open(encoding="utf-8") as handle:
-        for number, raw in enumerate(handle, 1):
-            line = raw.rstrip("\n").rstrip("\r")
-            if not line.strip():
-                flush()
-                continue
-            if line.startswith("#"):
-                if line.startswith("# text = "):
-                    text_value = line[len("# text = ") :]
-                elif line.startswith("# sent_id = "):
-                    sent_id_count += 1
-                    sent_id = line[len("# sent_id = ") :]
-                continue
-            if not tokens:
-                block_line = number
-            columns = line.split("\t")
-            if len(columns) < 10:
-                raise PudError(
-                    f"{path}:{number}: a token line needs 10 tab-separated "
-                    f"columns (found {len(columns)})"
-                )
-            token_id = columns[0]
-            if "-" in token_id or "." in token_id:
-                continue
-            tokens.append(Token(form=columns[1], lemma=columns[2], upos=columns[3]))
-        flush()
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for number, raw in enumerate(handle, 1):
+                line = raw.rstrip("\n").rstrip("\r")
+                if not line.strip():
+                    flush()
+                    continue
+                if line.startswith("#"):
+                    if line.startswith("# text = "):
+                        text_value = line[len("# text = ") :]
+                    elif line.startswith("# sent_id = "):
+                        sent_id_count += 1
+                        sent_id = line[len("# sent_id = ") :]
+                    continue
+                if not tokens:
+                    block_line = number
+                columns = line.split("\t")
+                if len(columns) < 10:
+                    raise PudError(
+                        f"{path}:{number}: a token line needs 10 tab-separated "
+                        f"columns (found {len(columns)})"
+                    )
+                token_id = columns[0]
+                if "-" in token_id or "." in token_id:
+                    continue
+                tokens.append(Token(form=columns[1], lemma=columns[2], upos=columns[3]))
+            flush()
+    except OSError as error:
+        raise PudError(f"{path}: cannot be read: {error}") from error
+    except UnicodeDecodeError as error:
+        raise PudError(f"{path}: not valid UTF-8: {error}") from error
     return sentences, sent_id_count
 
 
@@ -257,8 +264,6 @@ def verify_data(data_dir: Path, entries: list[dict], docs: int = DEFAULT_DOCS) -
     """Fail closed unless every entry is present, pinned, matching and long enough."""
     problems: list[str] = []
     sources: list[LanguageSource] = []
-    if not data_dir.is_dir():
-        raise DataError([f"data directory {data_dir} does not exist"])
     for entry in entries:
         label = f"[{entry['lang']}] {entry['treebank']}"
         path = data_dir / entry["file"]
@@ -270,7 +275,14 @@ def verify_data(data_dir: Path, entries: list[dict], docs: int = DEFAULT_DOCS) -
                 f"    upstream: {entry['url']}"
             )
             continue
-        actual = sha256_file(path)
+        try:
+            actual = sha256_file(path)
+        except OSError as error:
+            problems.append(
+                f"{label}: {entry['file']} cannot be read: {error}\n"
+                f"    upstream: {entry['url']}"
+            )
+            continue
         if entry["sha256"] is None:
             problems.append(
                 f"{label}: {entry['file']} is present but data.lock pins no sha256\n"
@@ -359,8 +371,14 @@ def generate_language(
     docs: int = DEFAULT_DOCS,
     n_queries: int = DEFAULT_QUERIES,
     seed: int = DEFAULT_SEED,
+    allow_fewer_queries: bool = False,
 ) -> Generated:
-    """Build the corpus, qrels and query set for one language."""
+    """Build the corpus, qrels and query set for one language.
+
+    A shortfall (fewer eligible forms than requested queries) is a protocol
+    violation and fails closed unless `allow_fewer_queries` is set; that flag is
+    the explicit non-protocol opt-in used by the synthetic fixtures.
+    """
     docs_used = list(sentences)[:docs]
     if not docs_used:
         raise PudError(f"{lang}: no sentences to generate from")
@@ -385,6 +403,12 @@ def generate_language(
         raise PudError(
             f"{lang}: no query form (UPOS in {list(CONTENT_UPOS)}, "
             f">= {MIN_QUERY_CHARACTERS} characters) in the first {len(docs_used)} sentences"
+        )
+    if len(eligible) < n_queries and not allow_fewer_queries:
+        raise PudError(
+            f"{lang}: only {len(eligible)} eligible query forms but {n_queries} "
+            f"queries requested; refusing to shrink the query set. "
+            f"Pass --allow-fewer-queries for a non-protocol smoke run."
         )
     selected = sample_words(eligible, n_queries, seed)
 
@@ -431,6 +455,7 @@ def build_provenance(
     n_queries: int,
     seed: int,
     synthetic: bool,
+    allow_fewer_queries: bool = False,
 ) -> dict:
     """Deterministic provenance: no timestamps, no absolute paths, no latency."""
     languages = []
@@ -478,6 +503,7 @@ def build_provenance(
             "relevance": "any token lemma equal to the query form's lemma after str.lower()",
             "seed": seed,
             "candidate_k": CANDIDATE_K,
+            "allow_fewer_queries": allow_fewer_queries,
             "document_id": "sag2-index corpus position + 1 (1-based)",
             "metric_source": "sag2-bench recall `baseline` row (hop-0 BM25 before RankJudge/DPP)",
         },
@@ -650,7 +676,7 @@ def measure(
         "R@5": metrics["R@5"],
         "R@10": metrics[f"R@{METRIC_CUTOFF}"],
         "MRR@10": metrics[f"MRR@{METRIC_CUTOFF}"],
-        "fused_R@10": fused.get(f"R@{METRIC_CUTOFF}"),
+        "fused_R@5": fused.get("R@5"),
         "pool": stats["retrieval_count"],
         "p50_ms": stats["p50_ms"],
         "p95_ms": stats["p95_ms"],
@@ -667,6 +693,7 @@ def evaluate(
     seed: int = DEFAULT_SEED,
     bench: Path | None = None,
     synthetic: bool = False,
+    allow_fewer_queries: bool = False,
 ) -> tuple[list[dict], dict]:
     """Generate every artifact, then (when `bench` is given) measure it."""
     generated = []
@@ -677,13 +704,20 @@ def evaluate(
             docs=docs,
             n_queries=n_queries,
             seed=seed,
+            allow_fewer_queries=allow_fewer_queries,
         )
         write_text(out_dir / "corpus" / f"{source.lang}.jsonl", output.corpus)
         write_text(out_dir / "qrels" / f"{source.lang}.tsv", output.qrels)
         write_text(out_dir / "queries" / f"{source.lang}.tsv", output.queries)
         generated.append(output)
     provenance = build_provenance(
-        sources, generated, docs=docs, n_queries=n_queries, seed=seed, synthetic=synthetic
+        sources,
+        generated,
+        docs=docs,
+        n_queries=n_queries,
+        seed=seed,
+        synthetic=synthetic,
+        allow_fewer_queries=allow_fewer_queries,
     )
     write_text(
         out_dir / "provenance.json",
@@ -701,7 +735,7 @@ def evaluate(
                     "R@5": None,
                     "R@10": None,
                     "MRR@10": None,
-                    "fused_R@10": None,
+                    "fused_R@5": None,
                     "pool": None,
                     "p50_ms": None,
                     "p95_ms": None,
@@ -747,7 +781,7 @@ def render_markdown(
         f"candidate_k: {protocol['candidate_k']}",
         f"- sag2-bench: {bench if bench is not None else '(not run: generation only)'}",
         "",
-        "| lang | treebank | queries | R@1 | R@5 | R@10 | MRR@10 | pool | p50 ms | p95 ms | fused R@10 (diagnostic) |",
+        "| lang | treebank | queries | R@1 | R@5 | R@10 | MRR@10 | pool | p50 ms | p95 ms | fused R@5 (diagnostic) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in results:
@@ -764,7 +798,7 @@ def render_markdown(
                 pool=_number(row["pool"], 1),
                 p50=_number(row["p50_ms"]),
                 p95=_number(row["p95_ms"]),
-                fused=_percent(row["fused_R@10"]),
+                fused=_percent(row["fused_R@5"]),
             )
         )
     measured = [row for row in results if row["R@10"] is not None]
@@ -781,14 +815,16 @@ def render_markdown(
                 pool=_number(average("pool"), 1),
                 p50=_number(average("p50_ms")),
                 p95=_number(average("p95_ms")),
-                fused=_percent(average("fused_R@10")),
+                fused=_percent(average("fused_R@5")),
             )
         )
         lines += [
             "",
             "R@k/MRR come from the `baseline` row (hop-0 BM25 before `RankJudge` and "
-            "DPP). `fused R@10` is the judge-reordered list, printed only to show it "
-            "is not the reported metric.",
+            "DPP). `fused R@5` is the judge-reordered list at the cutoff DPP can cross; "
+            "it is printed only to show it is not the reported metric. The fused and "
+            "baseline rows rank the same top-10 set (`rank_dpp` permutes only that "
+            "head), so fused R@10 is always identical to baseline R@10.",
         ]
     return "\n".join(lines)
 
@@ -806,6 +842,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--docs", type=int, default=DEFAULT_DOCS, help=f"documents per language (default {DEFAULT_DOCS})")
     parser.add_argument("--queries", type=int, default=DEFAULT_QUERIES, help=f"queries per language (default {DEFAULT_QUERIES})")
     parser.add_argument("--langs", help="comma-separated subset of the lock's languages (default: all)")
+    parser.add_argument(
+        "--allow-fewer-queries",
+        action="store_true",
+        help="emit fewer queries when a corpus has too few eligible forms "
+        "(non-protocol smoke run; the default refuses)",
+    )
     return parser
 
 
@@ -827,6 +869,7 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             bench=bench,
             synthetic=False,
+            allow_fewer_queries=args.allow_fewer_queries,
         )
     except DataError as error:
         print(
