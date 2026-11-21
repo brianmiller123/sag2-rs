@@ -30,6 +30,11 @@
 //! | `judge.pool.ids` | hop, the ordered chunk ids the judge was handed |
 //! | `judge.pool.values` | hop, the `jev_score` each pooled id carried (`null` before a round scored it) |
 //! | `judge.evidence.records` | hop, the evidence list as received: `id`, `title`, `jev_score`, `previous_jev_score` |
+//! | `judge.payload.state` | hop, the exact `compact_json(state)` string `BatchedJudge` put in the payload (`--context` only) |
+//! | `judge.payload.state_sha256` | hop, the sha256 of that string (`--context` only) |
+//! | `judge.payload.questions` | hop, batch index, the batch's ordered `candidate_{id}` questions as compact JSON (`--context` only) |
+//! | `judge.payload.heading` | hop, batch index, one flag per question: whether it carries `candidate_heading` (`--context` only) |
+//! | `judge.payload.batch` | hop, batch index, question count (recorded, never compared: batch boundaries are a non-goal) |
 //! | `usage` | requests, judgments, input_tokens, output_tokens, batch count |
 //! | `algorithm` | the result's `algorithm` |
 //! | `error` | error class, detail |
@@ -40,6 +45,33 @@
 //! The evidence rows likewise carry the hop-2 `previous_jev_score` attach,
 //! which never reaches a final candidate.  One row set is emitted per judge
 //! round, in hop order, and the dump refuses a round/trace mismatch.
+//!
+//! # The judge is the real payload builder
+//!
+//! [`ParityJudge`] delegates to `BatchedJudge<ParityTransport>`: the reference's
+//! state construction, question construction and packing run for real
+//! (`sag2.py:817-927`), and only the `Transport` (the reference's
+//! `JevClient.request`) is replaced.  The Python half of the differential
+//! (`tools/differential/judge_reference.py`) runs the real `JevClient.score`
+//! with only `request` overridden, so the two sides build the payload with
+//! their own production code and the observed payloads are the contract.
+//!
+//! `ParityTransport` answers from the question bytes with the shared
+//! deterministic function
+//! `(sum(utf8(candidate_title + "\n" + candidate_passage)) % 997) / 997.0`,
+//! so a payload difference cannot hide behind a score difference.
+//!
+//! The usage accounting is the Q-2 contract (`plans/judge-loop-parity.md` §2):
+//! both sides report `requests = 1`, zero input/output tokens and no batches,
+//! because the transport makes no real request and token counts are not
+//! comparable here.  The payload rows are the observation; they are emitted
+//! only when `--context` is given, so the context-free stage keeps its Q-2
+//! surface and the committed golden stays inside its byte budget.
+//!
+//! `--context <file.json>` supplies the multi-turn context
+//! (`plans/context-parity.md` §3; `agentic_sag2.py:73-85`).  It is validated
+//! strictly before the index is opened, so a malformed context is a usage error
+//! (exit 2) and never a partial run.
 //!
 //! Floats use `{:?}`, the shortest round-trip representation, and `null` marks
 //! an absent `previous_jev_score`.  A trace record is serialised with
@@ -64,21 +96,22 @@
 
 use std::fs;
 use std::io::{self, BufWriter, Write};
+use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use sag2_json::{compact_json, Object, Value};
 
 use sag2::{
-    open_recorded, search, BatchDetail, Candidate, CorpusIndex, ExpansionQuery, ExpansionTerm,
-    Judge, JudgeError, JudgeTrace, QueryMode, QueryOptions, RetrievalTrace, RoundUsage,
-    SearchContext, SearchError, SearchOptions, SearchResult, Selected, TraceEntry, TraceScore,
-    Usage,
+    open_recorded, search, Answer, BatchDetail, BatchedJudge, Candidate, CorpusIndex,
+    ExpansionQuery, ExpansionTerm, Judge, JudgeError, JudgeTrace, Payload, QueryMode, QueryOptions,
+    Response, RetrievalTrace, RoundUsage, SearchContext, SearchError, SearchOptions, SearchResult,
+    Selected, TraceEntry, TraceScore, Transport, Usage,
 };
 
 use crate::dump::{emit, expansion_class, float, io_text, query_class};
 use crate::metrics::parse_queries;
-use crate::{set_once, value, Failure};
+use crate::{context, set_once, value, Failure};
 
 /// The model name stamped on the shared judge's candidates.
 pub(crate) const JUDGE_MODEL: &str = "parity-stub";
@@ -89,26 +122,34 @@ const SEARCH_DUMP_USAGE: &str =
 Emits TSV: `#` metadata, then one row per (query, item): `baseline`,\n\
 `candidate`, `trace.retrieval`, `trace.judge`, `judge.pool.ids`,\n\
 `judge.pool.values`, `judge.evidence.records`, `usage`, `algorithm` or\n\
-`error`.  The items and columns are documented in search_dump.rs.  Floats are\n\
-written with full precision (`{:?}`) and records as compact JSON.\n\n\
+`error`; with `--context` also `judge.payload.state`,\n\
+`judge.payload.state_sha256`, `judge.payload.questions`,\n\
+`judge.payload.heading` and `judge.payload.batch`.  The items and columns are\n\
+documented in search_dump.rs.  Floats are written with full precision (`{:?}`)\n\
+and records as compact JSON.\n\n\
 options:\n  \
 --index <path>                 existing index (from `build --keep` or `sag2-cli build`)\n  \
 --queries <tsv>                query set (`qid<TAB>query`, `#` comments skipped)\n  \
 --judge parity                 the shared deterministic judge (required)\n  \
+--context <file.json>          multi-turn context (agentic_sag2.py's shape);\n                                 \
+validated before the index is opened\n  \
 --max-hops <n>                 expansion rounds, 0..=2 (default 2)\n  \
 --candidate-k <n>              candidates per round and in the result (default 100)\n  \
 --seed-k <n>                   frontier seeds carried into the next hop (default 10)\n  \
 --expansion-term-limit <n>     expansion terms requested per hop (default 20)\n\n\
-The judge scores every candidate as (sum of the UTF-8 bytes of title + \"\\n\" +\n\
-content, modulo 997) / 997.0 and stamps `jev_model = \"parity-stub\"`; it makes\n\
-no model call, so usage token totals are zero and its batch list is empty.\n\
-`--judge` is required: no other judge is comparable yet.";
+The judge is the real payload builder (`BatchedJudge`) over a recording\n\
+transport; it scores every candidate as (sum of the UTF-8 bytes of title +\n\
+\"\\n\" + content, modulo 997) / 997.0 and stamps `jev_model = \"parity-stub\"`.\n\
+It makes no model call, so usage token totals are zero and its batch list is\n\
+empty (the Q-2 accounting).  `--judge` is required: no other judge is\n\
+comparable yet.";
 
 /// A parsed `search-dump` command line.
 #[derive(Debug)]
 struct Config {
     index: PathBuf,
     queries: PathBuf,
+    context: Option<PathBuf>,
     max_hops: u8,
     candidate_k: usize,
     seed_k: usize,
@@ -148,40 +189,169 @@ struct RoundObservation {
     pool_ids: Vec<i64>,
     pool_values: Vec<Option<f64>>,
     evidence: Vec<EvidenceRecord>,
+    /// The slice of the transport log this round sent, in request order.
+    payloads: Range<usize>,
 }
 
-/// The shared deterministic judge (`score` only, like the Python half).
+/// One request the real payload builder sent (`sag2.py:882-884`).
+#[derive(Debug, Clone)]
+struct PayloadRecord {
+    model: String,
+    state: String,
+    questions: Vec<(String, Value)>,
+}
+
+/// The transport of the shared judge: record every payload, answer from its
+/// bytes.
 ///
-/// It also records its own input: [`JudgeTrace::scores`] is `ranked(retained)`,
-/// not the pool, and the evidence payload is not in the trace at all, so the
-/// dump reads the pool order, the duplicate-replace value and the evidence
-/// list from here.
+/// The answer is the shared deterministic score
+/// `(sum(utf8(title + "\n" + passage)) % 997) / 997.0`, computed from the
+/// payload's own question instructions so a score difference cannot mask a
+/// payload difference.  It is the Rust half of
+/// `tools/differential/judge_reference.py`'s stub `request`.
+struct ParityTransport {
+    payloads: Mutex<Vec<PayloadRecord>>,
+}
+
+impl ParityTransport {
+    fn new() -> Self {
+        ParityTransport {
+            payloads: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn log(&self) -> MutexGuard<'_, Vec<PayloadRecord>> {
+        self.payloads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The payloads sent so far, in request order.
+    fn snapshot(&self) -> Vec<PayloadRecord> {
+        self.log().clone()
+    }
+}
+
+impl Transport for ParityTransport {
+    fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        self.log().push(PayloadRecord {
+            model: payload.model.clone(),
+            state: payload.state.clone(),
+            questions: payload.questions.clone(),
+        });
+        let mut answers = Vec::with_capacity(payload.questions.len());
+        for (key, question) in &payload.questions {
+            let (title, passage) =
+                candidate_text(question).ok_or_else(|| JudgeError::Contract {
+                    detail: format!("question {key} carries no candidate_title/candidate_passage"),
+                })?;
+            answers.push((
+                key.clone(),
+                Answer {
+                    question_type: "noul".to_owned(),
+                    noul: parity_score(title, passage),
+                },
+            ));
+        }
+        Ok(Response {
+            model: JUDGE_MODEL.to_owned(),
+            answers,
+            // The Q-2 usage contract: no real request, so no token accounting.
+            input_tokens: 0,
+            output_tokens: 0,
+            request_attempts: 1,
+            http_attempts: None,
+            failed_attempts: Object::new(),
+        })
+    }
+}
+
+/// The shared deterministic score, byte-identical to the Python half.
+fn parity_score(title: &str, passage: &str) -> f64 {
+    let total: u64 = title
+        .bytes()
+        .chain(std::iter::once(b'\n'))
+        .chain(passage.bytes())
+        .map(u64::from)
+        .sum();
+    (total % 997) as f64 / 997.0
+}
+
+/// A built question's `candidate_title` and `candidate_passage`.
+fn candidate_text(question: &Value) -> Option<(&str, &str)> {
+    let Value::Object(object) = question else {
+        return None;
+    };
+    let Value::Object(instructions) = object.get("instructions")? else {
+        return None;
+    };
+    match (
+        instructions.get("candidate_title"),
+        instructions.get("candidate_passage"),
+    ) {
+        (Some(Value::Str(title)), Some(Value::Str(passage))) => Some((title, passage)),
+        _ => None,
+    }
+}
+
+/// Whether a built question carries `candidate_heading` (`sag2.py:865-866`).
+fn question_has_heading(question: &Value) -> bool {
+    let Value::Object(object) = question else {
+        return false;
+    };
+    let Some(Value::Object(instructions)) = object.get("instructions") else {
+        return false;
+    };
+    instructions.get("candidate_heading").is_some()
+}
+
+/// The shared judge: the real [`BatchedJudge`] plus its input observation.
+///
+/// The pool and evidence are recorded before the builder consumes them (the
+/// trace only carries `ranked(retained)`, not the pool), then
+/// [`BatchedJudge::score_owned`] runs unchanged: the state, every question and
+/// the packing are the production code path.  Only [`Transport`] is replaced.
 pub(crate) struct ParityJudge {
     rounds: Mutex<Vec<RoundObservation>>,
+    inner: BatchedJudge<ParityTransport>,
 }
 
 impl ParityJudge {
     fn new() -> Self {
         ParityJudge {
             rounds: Mutex::new(Vec::new()),
+            inner: BatchedJudge::new(ParityTransport::new()),
         }
     }
 
     /// The rounds scored so far, in call order (one call per hop).
-    fn rounds(&self) -> std::sync::MutexGuard<'_, Vec<RoundObservation>> {
+    fn rounds(&self) -> MutexGuard<'_, Vec<RoundObservation>> {
         self.rounds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every payload the judge sent, in request order.
+    fn payloads(&self) -> Vec<PayloadRecord> {
+        self.inner.transport().snapshot()
     }
 }
 
 impl Judge for ParityJudge {
     fn score(
         &self,
-        _query: &str,
+        query: &str,
         candidates: &[Candidate],
         evidence: &[Candidate],
-        _context: Option<&SearchContext>,
+        context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
-        self.rounds().push(RoundObservation {
+        self.score_owned(query, candidates.to_vec(), evidence, context)
+    }
+
+    fn score_owned(
+        &self,
+        query: &str,
+        candidates: Vec<Candidate>,
+        evidence: &[Candidate],
+        context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        let observation = RoundObservation {
             pool_ids: candidates
                 .iter()
                 .map(|candidate| candidate.hit.id)
@@ -199,27 +369,26 @@ impl Judge for ParityJudge {
                     previous_jev_score: candidate.previous_jev_score,
                 })
                 .collect(),
+            payloads: 0..0,
+        };
+        let start = self.inner.transport().log().len();
+        let (scored, usage) = self
+            .inner
+            .score_owned(query, candidates, evidence, context)?;
+        let end = self.inner.transport().log().len();
+        self.rounds().push(RoundObservation {
+            payloads: start..end,
+            ..observation
         });
-        let mut scored = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            let total: u64 = candidate
-                .hit
-                .title
-                .bytes()
-                .chain(std::iter::once(b'\n'))
-                .chain(candidate.hit.content.bytes())
-                .map(u64::from)
-                .sum();
-            let mut candidate = candidate.clone();
-            candidate.jev_score = (total % 997) as f64 / 997.0;
-            candidate.jev_model = Some(JUDGE_MODEL.to_owned());
-            scored.push(candidate);
-        }
+        // The Q-2 accounting (`plans/judge-loop-parity.md` §2): both sides
+        // report one request, the scored count, zero tokens and no batches.
+        // The real packing still runs; the batch boundaries are a non-goal and
+        // the reference's stub encoding makes them incomparable.
         Ok((
             scored,
             RoundUsage {
                 requests: 1,
-                judgments: candidates.len(),
+                judgments: usage.judgments,
                 ..RoundUsage::default()
             },
         ))
@@ -233,13 +402,22 @@ pub(crate) fn run(args: &[String]) -> Result<(), Failure> {
             println!("{SEARCH_DUMP_USAGE}");
             Ok(())
         }
-        Parsed::Dump(config) => execute(&config).map_err(Failure::Runtime),
+        Parsed::Dump(config) => {
+            // Read and validate the context before the index is opened: a
+            // malformed context is a usage error, not a partial run.
+            let context = match config.context.as_deref() {
+                Some(path) => Some(context::load(path).map_err(Failure::Usage)?),
+                None => None,
+            };
+            execute(&config, context.as_ref()).map_err(Failure::Runtime)
+        }
     }
 }
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut index: Option<PathBuf> = None;
     let mut queries: Option<PathBuf> = None;
+    let mut context: Option<PathBuf> = None;
     let mut judge: Option<String> = None;
     let mut max_hops: Option<u8> = None;
     let mut candidate_k: Option<usize> = None;
@@ -257,6 +435,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 let path =
                     PathBuf::from(value(args, &mut position, "--queries", SEARCH_DUMP_USAGE)?);
                 set_once(&mut queries, "--queries", SEARCH_DUMP_USAGE, path)?;
+            }
+            "--context" => {
+                let path =
+                    PathBuf::from(value(args, &mut position, "--context", SEARCH_DUMP_USAGE)?);
+                set_once(&mut context, "--context", SEARCH_DUMP_USAGE, path)?;
             }
             "--judge" => {
                 let name = value(args, &mut position, "--judge", SEARCH_DUMP_USAGE)?;
@@ -333,6 +516,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     Ok(Parsed::Dump(Config {
         index: index.ok_or_else(|| format!("--index is required\n{SEARCH_DUMP_USAGE}"))?,
         queries: queries.ok_or_else(|| format!("--queries is required\n{SEARCH_DUMP_USAGE}"))?,
+        context,
         max_hops: max_hops.unwrap_or(sag2::DEFAULT_MAX_HOPS),
         candidate_k: candidate_k.unwrap_or(sag2::DEFAULT_CANDIDATE_K),
         seed_k: seed_k.unwrap_or(sag2::DEFAULT_SEED_K),
@@ -340,7 +524,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }))
 }
 
-fn execute(config: &Config) -> Result<(), String> {
+fn execute(config: &Config, context: Option<&SearchContext>) -> Result<(), String> {
     let text = fs::read_to_string(&config.queries).map_err(|error| {
         format!(
             "cannot read queries file {}: {error}",
@@ -372,7 +556,7 @@ fn execute(config: &Config) -> Result<(), String> {
     header(&mut out, config, &fingerprint)
         .map_err(|error| format!("cannot write the dump: {error}"))?;
     for row in &rows {
-        dump_query(&index, &mut out, config, &row.qid, &row.query)
+        dump_query(&index, &mut out, config, context, &row.qid, &row.query)
             .map_err(|error| format!("{}: {error}", row.qid))?;
     }
     out.flush()
@@ -392,6 +576,14 @@ fn header(out: &mut impl Write, config: &Config, fingerprint: &str) -> io::Resul
         crate::dump::escape(&config.queries.display().to_string())
     )?;
     writeln!(out, "# judge parity")?;
+    writeln!(
+        out,
+        "# context {}",
+        match &config.context {
+            Some(path) => crate::dump::escape(&path.display().to_string()),
+            None => "none".to_owned(),
+        }
+    )?;
     writeln!(out, "# corpus_fingerprint {fingerprint}")?;
     writeln!(out, "# max_hops {}", config.max_hops)?;
     writeln!(out, "# candidate_k {}", config.candidate_k)?;
@@ -410,6 +602,7 @@ fn dump_query(
     index: &CorpusIndex,
     out: &mut impl Write,
     config: &Config,
+    context: Option<&SearchContext>,
     qid: &str,
     query: &str,
 ) -> Result<(), String> {
@@ -418,7 +611,7 @@ fn dump_query(
         seed_k: config.seed_k,
         max_hops: config.max_hops,
         expansion_term_limit: config.expansion_term_limit,
-        context: None,
+        context: context.cloned(),
         query_mode: QueryMode::Lexical,
     };
     let judge = ParityJudge::new();
@@ -543,6 +736,84 @@ fn dump_query(
         )
         .map_err(io_text)?;
     }
+    if context.is_some() {
+        // One state per round; `BatchedJudge` serialises it once and reuses it
+        // for every request, so a differing state inside a round is a bug in
+        // the observation, not data.
+        let payloads = judge.payloads();
+        for (hop, round) in judge_hops.iter().zip(rounds.iter()) {
+            let hop = hop.to_string();
+            let batch = payloads.get(round.payloads.clone()).ok_or_else(|| {
+                format!(
+                    "the judge payload log lost round {hop}'s requests ({}..{})",
+                    round.payloads.start, round.payloads.end
+                )
+            })?;
+            let Some(first) = batch.first() else {
+                return Err(format!(
+                    "the judge scored hop {hop} but sent no request; the payload is unobservable"
+                ));
+            };
+            if batch
+                .iter()
+                .any(|payload| payload.state != first.state || payload.model != first.model)
+            {
+                return Err(format!(
+                    "hop {hop}'s requests carry different model/state values"
+                ));
+            }
+            emit(
+                out,
+                qid,
+                "judge.payload.state",
+                &[hop.clone(), first.state.clone()],
+            )
+            .map_err(io_text)?;
+            emit(
+                out,
+                qid,
+                "judge.payload.state_sha256",
+                &[hop.clone(), state_sha256(&first.state)],
+            )
+            .map_err(io_text)?;
+            for (batch_index, payload) in batch.iter().enumerate() {
+                let batch_index = batch_index.to_string();
+                emit(
+                    out,
+                    qid,
+                    "judge.payload.questions",
+                    &[
+                        hop.clone(),
+                        batch_index.clone(),
+                        questions_json(&payload.questions),
+                    ],
+                )
+                .map_err(io_text)?;
+                emit(
+                    out,
+                    qid,
+                    "judge.payload.heading",
+                    &[
+                        hop.clone(),
+                        batch_index.clone(),
+                        headings_json(&payload.questions),
+                    ],
+                )
+                .map_err(io_text)?;
+                emit(
+                    out,
+                    qid,
+                    "judge.payload.batch",
+                    &[
+                        hop.clone(),
+                        batch_index,
+                        payload.questions.len().to_string(),
+                    ],
+                )
+                .map_err(io_text)?;
+            }
+        }
+    }
     drop(rounds);
     emit(out, qid, "usage", &usage_fields(usage)).map_err(io_text)?;
     emit(out, qid, "algorithm", &[algorithm.to_string()]).map_err(io_text)?;
@@ -594,6 +865,44 @@ fn evidence_json(records: &[EvidenceRecord]) -> String {
             })
             .collect(),
     ))
+}
+
+/// One request's ordered questions, as the exact compact JSON the payload holds.
+///
+/// The object's insertion order is the candidate order (`BatchedJudge` builds
+/// `candidate_{id}` keys in pool order), so this string carries both the key
+/// order and every question's exact bytes.
+fn questions_json(questions: &[(String, Value)]) -> String {
+    let mut object = Object::with_capacity(questions.len());
+    for (key, value) in questions {
+        object.insert(key.clone(), value.clone());
+    }
+    compact_json(&Value::Object(object))
+}
+
+/// One request's `candidate_heading` presence, one flag per question.
+///
+/// A separate item from `judge.payload.questions` so a heading regression names
+/// the field instead of only a byte offset.
+fn headings_json(questions: &[(String, Value)]) -> String {
+    compact_json(&Value::Array(
+        questions
+            .iter()
+            .map(|(_, question)| Value::Bool(question_has_heading(question)))
+            .collect(),
+    ))
+}
+
+/// The sha256 of the state string, as lowercase hexadecimal.
+fn state_sha256(state: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(state.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 fn usage_fields(usage: &Usage) -> Vec<String> {

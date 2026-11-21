@@ -15,9 +15,11 @@ publish = false
 name = "sag2-bench"
 path = "src/main.rs"
 
-# Only workspace path dependencies already in the lock file: the crate is
-# copied into a worktree of an older revision to compare two builds, so it may
-# resolve against nothing else.
+# Only dependencies already in the lock file: the crate is copied into a
+# worktree of an older revision to compare two builds, so it may resolve
+# against nothing else.  `sha2` is what the index already links.
 [dependencies]
 sag2 = { workspace = true }
 sag2-json = { workspace = true }
+sha2 = "0.10"
+

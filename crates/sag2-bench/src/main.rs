@@ -37,6 +37,7 @@
 
 #![deny(missing_docs)]
 
+mod context;
 mod corpus;
 mod dump;
 mod metrics;
