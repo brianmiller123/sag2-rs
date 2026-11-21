@@ -136,6 +136,18 @@ pub enum QueryError {
     },
     /// A ranked id has no `chunks` row (Python would raise `KeyError`).
     MissingChunk(i64),
+    /// The file behind this handle was rebuilt from another corpus.
+    ///
+    /// A reader observed a commit and the persisted signature, provenance or
+    /// statistics no longer match what this index validated at open, so the
+    /// rows a query would read and the statistics it would score them with
+    /// describe different corpora.  Reopen the path instead of querying this
+    /// handle.
+    IndexReplaced {
+        /// The persisted fact that changed (`fingerprint`, a
+        /// `rust_index_metadata` key, or `index_statistics`).
+        field: String,
+    },
     /// The lazy query pool could not open its readers.
     ///
     /// Only reachable through an index a builder entry point returned and a
@@ -158,6 +170,11 @@ impl std::fmt::Display for QueryError {
                 write!(formatter, "chunks.{column} does not decode")
             }
             QueryError::MissingChunk(id) => write!(formatter, "ranked chunk id {id} has no row"),
+            QueryError::IndexReplaced { field } => write!(
+                formatter,
+                "the index was rebuilt while this handle was open: {field} changed; \
+                 reopen the path"
+            ),
             QueryError::Pool(error) => write!(formatter, "query pool: {error}"),
         }
     }

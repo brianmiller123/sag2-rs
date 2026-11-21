@@ -401,7 +401,7 @@ three integration modes:
 ```sh
 sag2-cli build --input <jsonl|dir> --output <index> \
                [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-               [--index-workers <n>]
+               [--index-workers <n>] [--force]
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>]
 ```
@@ -415,7 +415,12 @@ sorted `relpath\0sha256` list for a directory.  `--profile` defaults to
 workers chunk and tokenise the corpus; it is
 throughput-only, not an analysis option: Gate C builds the same golden corpus at
 `index_workers` 1 and 4 and compares the payload bytes and returned candidates,
-so the parallel build is proven equivalent.  `search` opens the
+so the parallel build is proven equivalent.  `--output` must be a new file or an
+index this port wrote: a SQLite database holding tables outside the sag2 schema
+is refused and left byte for byte untouched, because creating the index there
+would add the sag2 tables to the user's file and replace a same-shaped
+`metadata` row.  `--force` accepts that deliberately (also on `sag2-bench
+build`).  `search` opens the
 index **as the profile it records** and tokenises the query with that same
 pipeline.  Exit codes: `0` success, `3` a usage, build or open failure (the
 message is the typed error, never a panic).

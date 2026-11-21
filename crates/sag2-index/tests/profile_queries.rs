@@ -56,6 +56,7 @@ fn build_documents(
             profile,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
+            force: false,
         },
     )
     .expect("build");

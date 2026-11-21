@@ -218,6 +218,14 @@ pub struct IndexOptions {
     pub dictionary_dir: Option<PathBuf>,
     /// How hard the open may try to make the index match the corpus.
     pub rebuild: RebuildPolicy,
+    /// Build inside a database this build does not own (`--force`).
+    ///
+    /// [`CorpusIndex::open`] refuses to create the sag2 tables in an existing
+    /// SQLite file whose tables are not part of the sag2 schema: a mistyped
+    /// `--output` would otherwise add a whole index inside the user's database
+    /// and replace a same-shaped `metadata` row.  Set this to accept that
+    /// deliberately.
+    pub force: bool,
 }
 
 impl Default for IndexOptions {
@@ -229,6 +237,7 @@ impl Default for IndexOptions {
             profile: Profile::Sag2ZhV1,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Strict,
+            force: false,
         }
     }
 }
@@ -371,6 +380,28 @@ pub enum OpenError {
         /// The journal file that holds the interrupted transaction.
         journal: PathBuf,
     },
+    /// The file holds a SQLite database this build does not own.
+    ///
+    /// Building there would create the sag2 tables inside someone else's file
+    /// and replace a same-shaped `metadata` row, so
+    /// [`CorpusIndex::open`] refuses unless
+    /// [`IndexOptions::force`](crate::IndexOptions::force) says to write there
+    /// deliberately.
+    NotAnIndex {
+        /// The tables outside the sag2 schema, in name order.
+        tables: Vec<String>,
+    },
+    /// The file behind a live handle was rebuilt as another index.
+    ///
+    /// The reader pool noticed the database change and the persisted
+    /// signature, provenance or statistics no longer match what the handle
+    /// validated at open, so the rows and the cached statistics would describe
+    /// different corpora.  Reopen the path.
+    IndexReplaced {
+        /// The persisted fact that changed (`fingerprint`, a
+        /// `rust_index_metadata` key, or `index_statistics`).
+        field: String,
+    },
     /// Building from the corpus failed.
     Build(BuildError),
     /// The analysis pipeline could not be resolved: a dictionary profile has no
@@ -470,6 +501,18 @@ impl std::fmt::Display for OpenError {
                  rebuild it",
                 journal.display()
             ),
+            OpenError::NotAnIndex { tables } => write!(
+                formatter,
+                "the file is a SQLite database this build does not own \
+                 (tables: {}); refusing to add sag2 tables, use a new path \
+                 or --force to override",
+                tables.join(", ")
+            ),
+            OpenError::IndexReplaced { field } => write!(
+                formatter,
+                "the index was rebuilt while this handle was open: {field} \
+                 no longer matches the state validated at open; reopen the path"
+            ),
             OpenError::BuildUnavailable => write!(
                 formatter,
                 "index building needs a corpus; use CorpusIndex::open with the corpus rows"
@@ -536,6 +579,148 @@ pub struct ExistingIndex {
     pub signature: Option<String>,
     /// Present when the index was written by this port.
     pub rust_metadata: Option<BTreeMap<String, String>>,
+    /// Every `sqlite_master` table, so a build can tell an index from an
+    /// unrelated database.  Empty when a hot journal short-circuits
+    /// [`inspect`]: the file is mid-write and cannot be read without writing.
+    pub tables: BTreeSet<String>,
+}
+
+impl ExistingIndex {
+    /// Tables this build does not own, in name order.
+    ///
+    /// Empty for a file with no tables and for an index this build wrote.  A
+    /// non-empty list means the file is someone else's database: building there
+    /// would add the sag2 tables inside it and replace a same-shaped `metadata`
+    /// row, which is what [`CorpusIndex::open`] refuses without
+    /// [`IndexOptions::force`].
+    fn foreign_tables(&self) -> Vec<String> {
+        self.tables
+            .iter()
+            .filter(|name| !is_index_table(name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Whether `name` is a table of the sag2 schema, or SQLite's own bookkeeping.
+///
+/// `chunk_fts` is an FTS5 table and brings its `chunk_fts_data`, `_idx`,
+/// `_content`, `_docsize` and `_config` shadow tables; `sqlite_sequence` is
+/// SQLite's own rowid counter.
+fn is_index_table(name: &str) -> bool {
+    matches!(
+        name,
+        "metadata"
+            | "chunks"
+            | "chunk_fts"
+            | "source_files"
+            | "index_statistics"
+            | "rust_index_metadata"
+            | "sqlite_sequence"
+    ) || name.starts_with("chunk_fts_")
+}
+
+/// Everything a live handle validated about the file at open, re-checked when
+/// the file changes underneath it.
+///
+/// A reader notices commits through `(data_version, total_changes)`, and a
+/// commit may be another corpus rebuilt in place.  The rows a query reads and
+/// the statistics this index cached must describe the same corpus, so the pool
+/// compares this identity with the file inside the query's own read snapshot
+/// and fails the query when any part of it moved.  The statistics are shared
+/// with [`CorpusIndex`] through an `Arc` rather than copied, so the identity
+/// costs one reference count, not a second frequency map.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexIdentity {
+    /// `metadata.signature`: the corpus the rows were built from.
+    signature: String,
+    /// `rust_index_metadata`: the token stream the rows were built with.
+    provenance: Option<BTreeMap<String, String>>,
+    /// `index_statistics.data`: the corpus statistics this handle caches.
+    statistics: Arc<Statistics>,
+}
+
+impl IndexIdentity {
+    pub(crate) fn new(
+        signature: String,
+        provenance: Option<BTreeMap<String, String>>,
+        statistics: Arc<Statistics>,
+    ) -> Self {
+        IndexIdentity {
+            signature,
+            provenance,
+            statistics,
+        }
+    }
+
+    /// The identity of the file at `path` (`#[cfg(test)]`).
+    ///
+    /// The pool unit tests build their pools directly instead of through
+    /// [`open_readonly_with`], so they need the identity that entry point would
+    /// have built.
+    #[cfg(test)]
+    pub(crate) fn read(path: &Path) -> Result<Self, OpenError> {
+        let existing = inspect(path)?;
+        let signature = existing.signature.ok_or(OpenError::MissingSignature)?;
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let statistics = Arc::new(statistics::load(&db, &signature)?);
+        Ok(IndexIdentity::new(
+            signature,
+            existing.rust_metadata,
+            statistics,
+        ))
+    }
+
+    /// The first part of this identity that the file behind `db` no longer
+    /// matches, if any.
+    ///
+    /// This runs only when a reader has already observed a commit, so the
+    /// unchanged path costs exactly the `(data_version, total_changes)` sample
+    /// the pool took before and no SQL.  The signature is reported first
+    /// because it is the fact a rebuild changes, then provenance, then the
+    /// cached statistics.
+    pub(crate) fn changed_field(&self, db: &Connection) -> Result<Option<String>, rusqlite::Error> {
+        let signature: Option<String> = db
+            .query_row("SELECT signature FROM metadata LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if signature.as_deref() != Some(self.signature.as_str()) {
+            return Ok(Some(match &signature {
+                Some(found) => changed_field(&self.signature, found).to_owned(),
+                None => "signature".to_owned(),
+            }));
+        }
+        let has_provenance: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' \
+             AND name='rust_index_metadata')",
+            [],
+            |row| row.get(0),
+        )?;
+        let provenance = if has_provenance {
+            Some(rust_metadata_rows(db)?)
+        } else {
+            None
+        };
+        if provenance != self.provenance {
+            let empty = BTreeMap::new();
+            let own = self.provenance.as_ref().unwrap_or(&empty);
+            let observed = provenance.as_ref().unwrap_or(&empty);
+            let field = own
+                .keys()
+                .chain(observed.keys())
+                .find(|key| own.get(*key) != observed.get(*key))
+                .map_or_else(
+                    || "rust_index_metadata".to_owned(),
+                    |key| format!("rust_index_metadata.{key}"),
+                );
+            return Ok(Some(field));
+        }
+        match statistics::load(db, &self.signature) {
+            Ok(statistics) if statistics == *self.statistics => Ok(None),
+            _ => Ok(Some("index_statistics".to_owned())),
+        }
+    }
 }
 
 /// The outcome of the decision table (design §3.4).
@@ -809,10 +994,6 @@ fn check_versions(
     check_dictionary(Some(metadata), dictionary)
 }
 
-/// The SQLite rollback-journal magic (`pager.c`): the first eight bytes of a
-/// journal that holds a transaction SQLite has not committed or rolled back.
-const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
-
 /// `<path>-journal`: the rollback journal SQLite derives from the database
 /// filename, in the same directory.
 fn journal_path(path: &Path) -> PathBuf {
@@ -821,18 +1002,30 @@ fn journal_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Whether `journal` begins with [`JOURNAL_MAGIC`].
+/// Whether `journal` holds a transaction SQLite has not rolled back.
 ///
-/// A clean `TRUNCATE`-mode commit leaves a zero-byte journal behind; it has no
-/// header and is inert.  A journal that is missing or shorter than the magic is
-/// not classified either: the read-only open that follows reports its own
-/// error.
+/// SQLite's own test reads **one** byte and calls the journal hot when it is
+/// non-zero (`sqlite3.c:63254-63257`), so the eight-byte magic is only a
+/// stronger check.  Classifying by the first byte keeps this a superset of
+/// SQLite's test: a journal this build calls hot is always one SQLite would
+/// also play back, which is what lets a torn header (1..7 bytes of a real
+/// header, or a foreign file that overwrote it) reach the same rebuild or
+/// `Strict` refusal as a full one instead of failing later with a raw
+/// `SQLITE_READONLY_ROLLBACK`.
+///
+/// A zero-byte journal (the residue of a clean `TRUNCATE`-mode commit) and one
+/// whose first byte is zero have no header to play back and are inert.  An
+/// unreadable journal is treated as hot, as SQLite does when it cannot open
+/// one (`sqlite3.c:63270-63278`); a missing one is simply absent.
 fn is_hot_journal(journal: &Path) -> bool {
-    let Ok(mut file) = File::open(journal) else {
-        return false;
-    };
-    let mut magic = [0_u8; JOURNAL_MAGIC.len()];
-    file.read_exact(&mut magic).is_ok() && magic == JOURNAL_MAGIC
+    match File::open(journal) {
+        Ok(mut file) => {
+            let mut first = [0_u8; 1];
+            // A shorter-than-one-byte read leaves the byte zero.
+            file.read_exact(&mut first).is_ok() && first[0] != 0
+        }
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Read the open-relevant facts about `path` without writing anything.
@@ -877,13 +1070,7 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
         None
     };
     let rust_metadata = if tables.contains("rust_index_metadata") {
-        let mut entries = BTreeMap::new();
-        let mut statement = db.prepare("SELECT key, value FROM rust_index_metadata")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            entries.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-        }
-        Some(entries)
+        Some(rust_metadata_rows(&db)?)
     } else {
         None
     };
@@ -894,7 +1081,19 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
         has_metadata_row,
         signature,
         rust_metadata,
+        tables,
     })
+}
+
+/// Every `rust_index_metadata` key/value row.
+fn rust_metadata_rows(db: &Connection) -> Result<BTreeMap<String, String>, rusqlite::Error> {
+    let mut entries = BTreeMap::new();
+    let mut statement = db.prepare("SELECT key, value FROM rust_index_metadata")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        entries.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+    }
+    Ok(entries)
 }
 
 /// Open an existing index, applying the §3.4 decision table.
@@ -962,16 +1161,28 @@ impl CorpusIndex {
             options.source_dir.as_deref(),
         );
         let existing = inspect(path)?;
-        // P-8: a build returns the statistics it just wrote, so the read-only
-        // open below does not re-parse the `index_statistics` JSON row.
-        let (outcome, built_statistics) = match decide_with_dictionary(
+        let decision = decide_with_dictionary(
             options.rebuild,
             &existing,
             &expected,
             &RUNTIME_VERSIONS,
             options.profile,
             dictionary.as_deref().map(DictionaryAnalysis::fingerprint),
-        ) {
+        );
+        // An unrelated SQLite file is not an index output: writing there adds
+        // the sag2 tables inside the user's database and replaces a same-shaped
+        // `metadata` row.  Only the writing decisions are guarded (reusing an
+        // index only reads its own tables), and a hot journal short-circuits
+        // `inspect`'s table list, because rolling it back is itself a write.
+        if !options.force && matches!(decision, Decision::Build | Decision::Rebuild(_)) {
+            let foreign = existing.foreign_tables();
+            if !foreign.is_empty() {
+                return Err(OpenError::NotAnIndex { tables: foreign });
+            }
+        }
+        // P-8: a build returns the statistics it just wrote, so the read-only
+        // open below does not re-parse the `index_statistics` JSON row.
+        let (outcome, built_statistics) = match decision {
             Decision::Reject(error) => return Err(error),
             Decision::Reuse => (OpenOutcome::reused(), None),
             Decision::Build => (
@@ -1151,10 +1362,18 @@ fn open_readonly_with(
     }
     // P-8: on the build path the statistics come from `build()`, which wrote
     // the row from exactly these values; every other path parses the row.
-    let statistics = match built_statistics {
+    let statistics = Arc::new(match built_statistics {
         Some(statistics) => statistics,
         None => statistics::load(&db, &stored)?,
-    };
+    });
+    // The pool re-reads the file on every `(data_version, total_changes)`
+    // change, so it needs the facts validated here to tell a benign rebuild
+    // from one that replaced the corpus under the in-memory statistics.
+    let identity = IndexIdentity::new(
+        stored.clone(),
+        existing.rust_metadata,
+        Arc::clone(&statistics),
+    );
     drop(db);
 
     Ok(CorpusIndex::new(
@@ -1163,7 +1382,7 @@ fn open_readonly_with(
         profile,
         dictionary,
         statistics,
-        QueryPool::new(path, options),
+        QueryPool::new(path, options, identity),
     ))
 }
 
@@ -1183,6 +1402,7 @@ fn has_materialised_chunks(db: &Connection) -> Result<bool, rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     use super::{
@@ -1232,6 +1452,10 @@ mod tests {
             has_metadata_row: signature.is_some(),
             signature: signature.map(str::to_owned),
             rust_metadata: rust,
+            tables: ["chunks", "chunk_fts", "source_files"]
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
         }
     }
 
@@ -1330,6 +1554,7 @@ mod tests {
             has_metadata_row: false,
             signature: None,
             rust_metadata: None,
+            tables: BTreeSet::from(["chunks".to_owned(), "chunk_fts".to_owned()]),
         };
         assert!(matches!(
             rejection(decide(
@@ -1374,6 +1599,7 @@ mod tests {
             has_metadata_row: true,
             signature: Some(OTHER.to_owned()),
             rust_metadata: Some(rust_metadata(&[("format_version", "2")])),
+            tables: BTreeSet::new(),
         };
         for policy in [RebuildPolicy::OnCorpusChange, RebuildPolicy::Always] {
             assert_eq!(

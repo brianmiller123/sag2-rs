@@ -3,6 +3,7 @@
 //! ```text
 //! sag2-cli build --input <jsonl|dir> --output <index> [--profile <id>]
 //!                [--dict-dir <path>] [--chunk-chars <n>] [--index-workers <n>]
+//!                [--force]
 //! ```
 
 use std::path::PathBuf;
@@ -16,9 +17,11 @@ use crate::options;
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-[--index-workers <n>]\n\n\
+[--index-workers <n>] [--force]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 8.  It \
-changes build throughput only, never the inserted rows.";
+changes build throughput only, never the inserted rows.  --force lets the build add \
+the sag2 tables to an existing SQLite database whose tables are not part of the sag2 \
+schema (a mistyped --output).  Without it such a file is refused and left untouched.";
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.
@@ -29,6 +32,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut dictionary_dir: Option<PathBuf> = None;
     let mut chunk_chars = sag2::IndexOptions::default().chunk_chars;
     let mut index_workers = sag2::IndexOptions::default().index_workers;
+    let mut force = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -78,6 +82,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                     return Err("--index-workers must be at least 1".to_owned());
                 }
             }
+            "--force" => force = true,
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -93,6 +98,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         profile,
         dictionary_dir: options::dictionary_dir(profile, dictionary_dir),
         rebuild: RebuildPolicy::OnCorpusChange,
+        force,
         ..IndexOptions::default()
     };
     let (opened, outcome) = CorpusIndex::open(&output, &documents, &corpus.fingerprint, options)

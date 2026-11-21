@@ -154,12 +154,13 @@ pub fn build(
     // (`inspect`, `CorpusIndex::open`'s read path, `verify`, the query pool) is
     // `SQLITE_OPEN_READ_ONLY`, and SQLite refuses hot-journal play-back on a
     // read-only pager.  `inspect` therefore classifies the journal from its
-    // header without writing (a sibling `<index>-journal` that starts with the
-    // journal magic), the §3.4 decision table turns that into a rebuild under a
-    // rebuild policy or a dedicated refusal under `Strict`, and a rebuild
-    // reopens writable, which lets SQLite roll the journal back before the new
-    // transaction starts.  A MEMORY journal would drop those on-disk pre-images
-    // entirely and could leave the artifact corrupt instead.  `temp_store=MEMORY`
+    // header without writing (a sibling `<index>-journal` whose first byte is
+    // non-zero, SQLite's own one-byte test), the §3.4 decision table turns
+    // that into a rebuild under a rebuild policy or a dedicated refusal under
+    // `Strict`, and a rebuild reopens writable, which lets SQLite roll the
+    // journal back before the new transaction starts.  A MEMORY journal would
+    // drop those on-disk pre-images entirely and could leave the artifact
+    // corrupt instead.  `temp_store=MEMORY`
     // only buys bulk-load speed and measured neutral in peak RSS (±0.04 MiB).
     // `journal_mode` is connection state, not a persistent file property
     // (unlike WAL), and no gate compares page layout or journal mode.  A clean
@@ -973,6 +974,7 @@ mod tests {
             profile: Profile::Sag2ZhV1,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
+            force: false,
         }
     }
 
@@ -1319,6 +1321,7 @@ mod tests {
             profile: Profile::Sag2ZhV1,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
+            force: false,
         };
         build(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None).expect("build");
 
@@ -1390,6 +1393,7 @@ mod tests {
                 profile: Profile::Sag2ZhV1,
                 dictionary_dir: None,
                 rebuild: RebuildPolicy::Always,
+                force: false,
             };
             build(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None).expect("build");
             let db = Connection::open(&path).expect("open");

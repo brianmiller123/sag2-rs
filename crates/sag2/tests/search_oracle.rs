@@ -73,6 +73,7 @@ fn open_index(directory: &Path) -> CorpusIndex {
             profile: Profile::Sag2ZhV1,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
+            force: false,
         },
     )
     .expect("build the fixture index");

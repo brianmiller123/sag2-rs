@@ -166,7 +166,9 @@ pub struct CorpusIndex {
     /// [`CorpusIndex::open`].  Every query-side tokenisation uses it, so the
     /// query stream and the stored stream come from one dictionary.
     dictionary: Option<Arc<DictionaryAnalysis>>,
-    statistics: Statistics,
+    /// The corpus statistics this index serves and the pool re-checks against
+    /// the file (`IndexIdentity` holds the same `Arc`).
+    statistics: Arc<Statistics>,
     pool: pool::QueryPool,
     /// `self.frequencies`, the mutable frequency memo (`sag2.py:551-583`).
     frequencies: Mutex<BTreeMap<String, i64>>,
@@ -185,7 +187,7 @@ impl CorpusIndex {
         signature: String,
         profile: Profile,
         dictionary: Option<Arc<DictionaryAnalysis>>,
-        statistics: Statistics,
+        statistics: Arc<Statistics>,
         pool: pool::QueryPool,
     ) -> Self {
         let frequencies = statistics.frequencies.clone();

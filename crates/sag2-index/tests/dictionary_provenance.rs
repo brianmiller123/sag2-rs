@@ -38,6 +38,7 @@ fn options(profile: Profile) -> IndexOptions {
         profile,
         dictionary_dir: None,
         rebuild: RebuildPolicy::Always,
+        force: false,
     }
 }
 

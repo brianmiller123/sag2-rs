@@ -308,3 +308,130 @@ fn a_read_only_open_of_the_hot_pair_reports_the_dedicated_error() {
         .expect("header");
     assert_eq!(header, JOURNAL_MAGIC);
 }
+
+/// SQLite's hot test is one byte wide (`sqlite3.c:63254-63257`: read one byte,
+/// hot when it is non-zero).  Our classifier must be a superset of that test,
+/// or a header torn to 1..7 bytes reads as cold and the read-only open fails
+/// with a raw `SQLITE_READONLY_ROLLBACK` instead of
+/// [`OpenError::HotJournal`] / [`RebuildReason::HotJournal`].
+#[test]
+fn a_truncated_or_non_magic_journal_header_is_hot_when_sqlite_says_so() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let clean = temp.path().join("clean.sqlite");
+    build(&clean, RebuildPolicy::Always);
+    let existing = inspect(&clean).expect("inspect");
+    let signature = existing.signature.expect("signature");
+    let database = fs::read(&clean).expect("database bytes");
+
+    // A header torn by a crash mid-write: 1..=7 bytes of SQLite's own magic.
+    let mut torn = Vec::new();
+    for length in 1..=7 {
+        let hot = temp.path().join(format!("truncated-{length}.sqlite"));
+        fs::write(&hot, &database).expect("copy the database");
+        let journal = journal_path(&hot);
+        fs::write(&journal, &JOURNAL_MAGIC[..length]).expect("write the torn journal");
+        torn.push(hot.clone());
+
+        let existing = inspect(&hot).expect("inspect");
+        assert_eq!(
+            existing.hot_journal.as_deref(),
+            Some(journal.as_path()),
+            "a {length}-byte header starting with the magic is hot"
+        );
+        match decide(
+            RebuildPolicy::Strict,
+            &existing,
+            &signature,
+            &RUNTIME_VERSIONS,
+            Profile::Sag2ZhV1,
+        ) {
+            Decision::Reject(OpenError::HotJournal { journal: found }) => {
+                assert_eq!(found, journal)
+            }
+            other => panic!("Strict must report a {length}-byte hot journal, got {other:?}"),
+        }
+        for policy in [RebuildPolicy::OnCorpusChange, RebuildPolicy::Always] {
+            assert!(
+                matches!(
+                    decide(
+                        policy,
+                        &existing,
+                        &signature,
+                        &RUNTIME_VERSIONS,
+                        Profile::Sag2ZhV1
+                    ),
+                    Decision::Rebuild(RebuildReason::HotJournal)
+                ),
+                "{policy:?} must rebuild a {length}-byte hot journal"
+            );
+        }
+    }
+
+    // A full-length journal whose header is *not* the magic: SQLite reads the
+    // first byte only, so a foreign or overwritten journal is hot as well.
+    let foreign = temp.path().join("foreign-header.sqlite");
+    fs::write(&foreign, &database).expect("copy the database");
+    let journal = journal_path(&foreign);
+    fs::write(
+        &journal,
+        [0x01_u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09],
+    )
+    .expect("journal");
+    let existing = inspect(&foreign).expect("inspect");
+    assert_eq!(
+        existing.hot_journal.as_deref(),
+        Some(journal.as_path()),
+        "a non-magic header with a non-zero first byte is hot to SQLite"
+    );
+    match decide(
+        RebuildPolicy::Strict,
+        &existing,
+        &signature,
+        &RUNTIME_VERSIONS,
+        Profile::Sag2ZhV1,
+    ) {
+        Decision::Reject(OpenError::HotJournal { journal: found }) => assert_eq!(found, journal),
+        other => panic!("Strict must refuse a non-magic hot header, got {other:?}"),
+    }
+
+    // A zero first byte is `first != 0` false at every length, even when the
+    // bytes after it are non-zero: the journal has no header to play back.
+    for length in [1_usize, 7, 8, 16] {
+        let inert = temp.path().join(format!("inert-{length}.sqlite"));
+        fs::write(&inert, &database).expect("copy the database");
+        let mut bytes = vec![0_u8; length];
+        for (offset, byte) in bytes.iter_mut().enumerate().skip(1) {
+            *byte = offset as u8 | 1;
+        }
+        fs::write(journal_path(&inert), &bytes).expect("journal");
+        let existing = inspect(&inert).expect("inspect");
+        assert_eq!(existing.hot_journal, None, "a zero first byte is not hot");
+        assert!(
+            matches!(
+                decide(
+                    RebuildPolicy::OnCorpusChange,
+                    &existing,
+                    &signature,
+                    &RUNTIME_VERSIONS,
+                    Profile::Sag2ZhV1
+                ),
+                Decision::Reuse
+            ),
+            "a {length}-byte inert journal must not force a rebuild"
+        );
+    }
+
+    // The permissive policy recovers a torn pair instead of failing at the
+    // first statement; SQLite reads a truncated header as an empty journal.
+    let corpus = Corpus::new();
+    let documents = corpus.documents();
+    let (_, outcome) = CorpusIndex::open(
+        &torn[0],
+        &documents,
+        FINGERPRINT,
+        options(RebuildPolicy::OnCorpusChange),
+    )
+    .expect("a truncated journal is rebuilt, not refused");
+    assert_eq!(outcome.action, OpenAction::Rebuilt);
+    assert_eq!(outcome.rebuilt, Some(RebuildReason::HotJournal));
+}

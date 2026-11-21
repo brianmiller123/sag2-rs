@@ -9,7 +9,10 @@
 //! valid for every reader.  Dispatch is round-robin and, with the state shared,
 //! which connection serves a call cannot change its hits — `workers = 1` and
 //! `workers = 8` must return identical results (tested in `tests/gate_a.rs`).
-//! A reader that observes a write invalidates the pool-wide state (design §D3).
+//! A reader that observes a write invalidates the pool-wide state (design §D3)
+//! and re-checks the signature, provenance and statistics the open validated:
+//! a rebuild from another corpus is [`QueryError::IndexReplaced`], never rows
+//! from one corpus scored with another's cached statistics.
 //!
 //! The connections are opened lazily.  [`QueryPool::new`] is infallible and does
 //! no I/O, so a builder entry point — which never queries — does not pay for a
@@ -30,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sag2_core::quote_term;
 
-use crate::open::OpenError;
+use crate::open::{IndexIdentity, OpenError};
 use crate::py312;
 use crate::retrieve::{
     decode_idfs, materialize, pruned_sql, quoted_phrases, rank_rows, run_query, top_idf_indices,
@@ -787,12 +790,13 @@ impl Reader {
     fn retrieve(
         &mut self,
         shared: &SharedQuery,
+        identity: &IndexIdentity,
         request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
         let key = request.key(term);
         self.in_snapshot(move |reader| {
-            reader.refresh_epoch(shared)?;
+            reader.refresh_epoch(shared, identity)?;
             let ranked = reader.ranked(shared, &key, request, term)?;
             materialize(&reader.db, &ranked)
         })
@@ -802,12 +806,13 @@ impl Reader {
     fn retrieve_rows(
         &mut self,
         shared: &SharedQuery,
+        identity: &IndexIdentity,
         request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<RankedRow>, QueryError> {
         let key = request.key(term);
         self.in_snapshot(move |reader| {
-            reader.refresh_epoch(shared)?;
+            reader.refresh_epoch(shared, identity)?;
             let ranked = reader.ranked(shared, &key, request, term)?;
             rank_rows(&reader.db, &ranked)
         })
@@ -844,8 +849,16 @@ impl Reader {
 
     /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
     /// selects rows from several per-term rankings and reads their bodies once.
-    fn materialize(&mut self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
-        self.in_snapshot(|reader| materialize(&reader.db, ranked))
+    fn materialize(
+        &mut self,
+        shared: &SharedQuery,
+        identity: &IndexIdentity,
+        ranked: &[(i64, f64)],
+    ) -> Result<Vec<Hit>, QueryError> {
+        self.in_snapshot(|reader| {
+            reader.refresh_epoch(shared, identity)?;
+            materialize(&reader.db, ranked)
+        })
     }
 
     /// `sag2.py:454-464`: pin one read snapshot for the statistics lookup, the
@@ -872,13 +885,30 @@ impl Reader {
     /// state: every value in it was computed from a database state this reader
     /// has now seen replaced.  A cold pool's first observation is not an
     /// invalidation — [`open`](Self::open) recorded the epoch it started at.
-    fn refresh_epoch(&mut self, shared: &SharedQuery) -> Result<(), QueryError> {
+    ///
+    /// The commit may be the same corpus rebuilt in place or another corpus:
+    /// the identity decides.  An unchanged identity (same signature,
+    /// provenance and statistics) keeps the in-memory statistics valid; any
+    /// difference means the rows this snapshot holds and the statistics this
+    /// index cached describe different corpora, which is [`QueryError::IndexReplaced`]
+    /// rather than a mixed answer.  The check runs inside the caller's read
+    /// snapshot, so the facts it compares and the rows it guards come from the
+    /// same database state.
+    fn refresh_epoch(
+        &mut self,
+        shared: &SharedQuery,
+        identity: &IndexIdentity,
+    ) -> Result<(), QueryError> {
         let epoch = (self.data_version()?, self.db.total_changes());
-        if self.epoch != epoch {
-            self.epoch = epoch;
-            shared.invalidate();
+        if self.epoch == epoch {
+            return Ok(());
         }
-        Ok(())
+        self.epoch = epoch;
+        shared.invalidate();
+        match identity.changed_field(&self.db)? {
+            Some(field) => Err(QueryError::IndexReplaced { field }),
+            None => Ok(()),
+        }
     }
 
     fn rank(
@@ -941,24 +971,49 @@ impl Reader {
     }
 
     /// `self.frequency(term)` (`sag2.py:582-591`): the body column's row count.
-    fn frequency(&self, term: &str) -> Result<i64, QueryError> {
+    ///
+    /// The epoch check runs first: this count feeds the statistics-derived
+    /// memo, so it must not be read from a file another corpus replaced.
+    fn frequency(
+        &mut self,
+        shared: &SharedQuery,
+        identity: &IndexIdentity,
+        term: &str,
+    ) -> Result<i64, QueryError> {
         let expression = format!("body : {}", quote_term(term));
-        let mut statement = self.db.prepare_cached(FREQUENCY_SQL)?;
-        statement
-            .query_row([expression.as_str()], |row| row.get(0))
-            .map_err(QueryError::from)
+        // The epoch/identity check and the count share one read snapshot, so a
+        // rebuild cannot land between them and pair corpus B's count with
+        // corpus A's statistics.
+        self.in_snapshot(move |reader| {
+            reader.refresh_epoch(shared, identity)?;
+            let mut statement = reader.db.prepare_cached(FREQUENCY_SQL)?;
+            statement
+                .query_row([expression.as_str()], |row| row.get(0))
+                .map_err(QueryError::from)
+        })
     }
 
     /// `self.has_match(expression, excluded)` (`sag2.py:444-452`).
-    fn has_match(&self, expression: &str, excluded_json: &str) -> Result<bool, QueryError> {
-        let mut statement = self.db.prepare_cached(HAS_MATCH_SQL)?;
-        let found: Option<i64> = statement
-            .query_row(rusqlite::params![expression, excluded_json], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(QueryError::from)?;
-        Ok(found.is_some())
+    fn has_match(
+        &mut self,
+        shared: &SharedQuery,
+        identity: &IndexIdentity,
+        expression: &str,
+        excluded_json: &str,
+    ) -> Result<bool, QueryError> {
+        // Same snapshot as the epoch/identity check: a rebuild cannot land
+        // between them and ground corpus B's rows against corpus A's titles.
+        self.in_snapshot(move |reader| {
+            reader.refresh_epoch(shared, identity)?;
+            let mut statement = reader.db.prepare_cached(HAS_MATCH_SQL)?;
+            let found: Option<i64> = statement
+                .query_row(rusqlite::params![expression, excluded_json], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(QueryError::from)?;
+            Ok(found.is_some())
+        })
     }
 }
 
@@ -989,19 +1044,23 @@ pub(crate) struct QueryPool {
     init: Mutex<()>,
     /// The one cache and statistics map every reader in this pool uses.
     shared: SharedQuery,
+    /// What the open validated about the file, compared again whenever a
+    /// reader observes a commit or opens late (see [`IndexIdentity`]).
+    identity: IndexIdentity,
     next: AtomicUsize,
 }
 
 impl QueryPool {
     /// No I/O, no error: the connections are opened by [`warm`](Self::warm) or
     /// the first query.
-    pub(crate) fn new(path: &Path, options: QueryOptions) -> Self {
+    pub(crate) fn new(path: &Path, options: QueryOptions, identity: IndexIdentity) -> Self {
         QueryPool {
             path: path.to_owned(),
             options,
             readers: OnceLock::new(),
             init: Mutex::new(()),
             shared: SharedQuery::new(options.cache_entries.saturating_mul(options.workers.max(1))),
+            identity,
             next: AtomicUsize::new(0),
         }
     }
@@ -1037,6 +1096,20 @@ impl QueryPool {
         for _ in 0..self.workers() {
             readers.push(Mutex::new(Reader::open(&self.path)?));
         }
+        // A builder entry point leaves the pool cold, so the file may have been
+        // rebuilt between the open that validated the statistics and this
+        // warm: verify the identity once for the reader set, before the epochs
+        // recorded by `Reader::open` make the replacement look like the state
+        // the pool started on.  One check for the pool, not one per connection,
+        // keeps the statistics row parsed once per warm.
+        {
+            let reader = readers[0]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(field) = self.identity.changed_field(&reader.db)? {
+                return Err(OpenError::IndexReplaced { field });
+            }
+        }
         let _ = self.readers.set(readers);
         Ok(self.readers.get().expect("just set above"))
     }
@@ -1067,7 +1140,8 @@ impl QueryPool {
         request: &RankRequest,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
-        self.next_reader()?.retrieve(&self.shared, request, term)
+        self.next_reader()?
+            .retrieve(&self.shared, &self.identity, request, term)
     }
 
     /// [`retrieve`](Self::retrieve) without the row body (`retrieve.rs` Q-1).
@@ -1077,18 +1151,20 @@ impl QueryPool {
         term: Option<&str>,
     ) -> Result<Vec<RankedRow>, QueryError> {
         self.next_reader()?
-            .retrieve_rows(&self.shared, request, term)
+            .retrieve_rows(&self.shared, &self.identity, request, term)
     }
 
     /// Materialise an explicit ranked list once the interleave has chosen it.
     pub(crate) fn materialize(&self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
-        self.next_reader()?.materialize(ranked)
+        self.next_reader()?
+            .materialize(&self.shared, &self.identity, ranked)
     }
 
     /// The reference runs this on `self.db`, the writer connection; any reader
     /// returns the same count.
     pub(crate) fn frequency(&self, term: &str) -> Result<i64, QueryError> {
-        self.next_reader()?.frequency(term)
+        self.next_reader()?
+            .frequency(&self.shared, &self.identity, term)
     }
 
     pub(crate) fn has_match(
@@ -1096,7 +1172,8 @@ impl QueryPool {
         expression: &str,
         excluded_json: &str,
     ) -> Result<bool, QueryError> {
-        self.next_reader()?.has_match(expression, excluded_json)
+        self.next_reader()?
+            .has_match(&self.shared, &self.identity, expression, excluded_json)
     }
 
     /// Whether the readers have been opened (`#[cfg(test)]`).
@@ -1126,6 +1203,19 @@ mod tests {
     use crate::open::OpenError;
     use crate::retrieve::{QueryError, RankKey, RankRequest, RankedRow};
     use crate::{CorpusIndex, Document, IndexOptions, Profile, RebuildPolicy};
+
+    /// The identity `open_readonly_with` would have built for `path`.
+    ///
+    /// These tests construct a pool directly, so they supply the facts the
+    /// open entry point normally hands over.
+    fn identity(path: &Path) -> crate::open::IndexIdentity {
+        crate::open::IndexIdentity::read(path).expect("read the fixture identity")
+    }
+
+    /// A pool over `path` with the given options and the fixture's identity.
+    fn pool(path: &Path, options: QueryOptions) -> QueryPool {
+        QueryPool::new(path, options, identity(path))
+    }
 
     /// Build a one-document index in `directory`, returning its path and the
     /// built (cold) index.
@@ -1160,7 +1250,17 @@ mod tests {
     fn a_broken_pool_maps_to_a_query_error() {
         // A directory is not a database: `Reader::open` — the lazy step under
         // test — fails, and no test seam is needed to reach it.
-        let pool = QueryPool::new(&std::env::temp_dir(), QueryOptions::default());
+        let pool = QueryPool::new(
+            &std::env::temp_dir(),
+            QueryOptions::default(),
+            // Never consulted: the connection cannot open, so the identity is
+            // not reached.
+            crate::open::IndexIdentity::new(
+                String::new(),
+                None,
+                std::sync::Arc::new(crate::Statistics::default()),
+            ),
+        );
         match pool.warm() {
             Err(OpenError::Sqlite(_)) => {}
             other => panic!("a directory is not a database: {other:?}"),
@@ -1217,7 +1317,9 @@ mod tests {
         let mut reader = readers[0]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.refresh_epoch(&pool.shared).expect("first epoch");
+        reader
+            .refresh_epoch(&pool.shared, &pool.identity)
+            .expect("first epoch");
         let expression = "\"anchor\"";
 
         let stale = pool.shared.generation();
@@ -1255,7 +1357,9 @@ mod tests {
         let mut reader = readers[0]
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reader.refresh_epoch(&pool.shared).expect("first epoch");
+        reader
+            .refresh_epoch(&pool.shared, &pool.identity)
+            .expect("first epoch");
         let request = RankRequest::new("\"anchor\"", &BTreeSet::new(), 10);
         let key = request.key(None);
 
@@ -1300,7 +1404,9 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let expression = "\"anchor\"";
 
-        reader.refresh_epoch(&pool.shared).expect("first epoch");
+        reader
+            .refresh_epoch(&pool.shared, &pool.identity)
+            .expect("first epoch");
         let generation = pool.shared.generation();
         let first = pool
             .shared
@@ -1321,7 +1427,7 @@ mod tests {
         drop(writer);
 
         reader
-            .refresh_epoch(&pool.shared)
+            .refresh_epoch(&pool.shared, &pool.identity)
             .expect("observe the write");
         assert_eq!(
             pool.shared.generation(),
@@ -1340,7 +1446,9 @@ mod tests {
         );
         assert_eq!(pool.shared.stats_len(), 1);
 
-        reader.refresh_epoch(&pool.shared).expect("second epoch");
+        reader
+            .refresh_epoch(&pool.shared, &pool.identity)
+            .expect("second epoch");
         assert_eq!(
             pool.shared.generation(),
             1,
@@ -1389,7 +1497,7 @@ mod tests {
     /// A second pool over `path`, opened fresh: its values were never subject
     /// to an invalidation, so a recomputation can be compared with it.
     fn fresh_pool(path: &Path) -> QueryPool {
-        let pool = QueryPool::new(
+        let pool = pool(
             path,
             QueryOptions {
                 workers: 1,
@@ -1411,7 +1519,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reader
-            .refresh_epoch(&pool.shared)
+            .refresh_epoch(&pool.shared, &pool.identity)
             .expect("the reference reader's first epoch");
         let key = request.key(term);
         reader
@@ -1551,7 +1659,7 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 reader
-                    .refresh_epoch(&pool.shared)
+                    .refresh_epoch(&pool.shared, &pool.identity)
                     .expect("the reader's first epoch");
                 reader
                     .ranked(&pool.shared, &key, &request, None)
@@ -1625,7 +1733,7 @@ mod tests {
         // that configuration and checks the answers are still right.
         let directory = tempfile::tempdir().expect("temp dir");
         let (path, _index) = cold_index(&directory);
-        let pool = QueryPool::new(
+        let pool = pool(
             &path,
             QueryOptions {
                 workers: 2,
@@ -1748,7 +1856,7 @@ mod tests {
         );
         let expected = Arc::new(expected);
 
-        let pool = Arc::new(QueryPool::new(
+        let pool = Arc::new(pool(
             &path,
             QueryOptions {
                 workers: READERS,

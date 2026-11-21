@@ -51,6 +51,15 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `IndexOptions::index_workers` and refusing values below 1 (`ffdc164`).
 - `sag2-cli search --query-mode lexical|phrase3`; `phrase3` is opt-in
   query-side behaviour, not derived from the index profile (`ee9f49a`).
+- `IndexOptions::force`, `sag2-cli build --force` and `sag2-bench build
+  --force` — write an index into an existing SQLite database whose tables are
+  not part of the sag2 schema. Without it such a file is refused and left
+  byte-identical (audit 2026-11-21 F5; the accepting behaviour at `073471e`).
+- `OpenError::NotAnIndex { tables }` — the build refusal above names the
+  foreign tables it would have written around.
+- `OpenError::IndexReplaced { field }` and `QueryError::IndexReplaced
+  { field }` — a live handle whose file was rebuilt from another corpus fails
+  instead of answering (`073471e`, the mixed-state behaviour F1 found).
 
 ### Changed
 
@@ -101,6 +110,32 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Fixed
 
+- A live `CorpusIndex` no longer mixes two corpora. `refresh_epoch` compares
+  the persisted `metadata.signature`, `rust_index_metadata` and
+  `index_statistics` with the facts the handle validated at open (a pool that
+  was still cold re-checks them once when it opens its readers), inside the
+  query's own read snapshot. An unchanged identity keeps serving — a rebuild of
+  the same corpus changes no answer — while a rebuild from another corpus fails
+  every read (`retrieve`, `frequency`, `has_match`, `materialize`) with
+  `QueryError::IndexReplaced` instead of scoring corpus B's rows with corpus
+  A's statistics, frequency memo, alias map and title phrases. The unchanged
+  path adds no SQL: the identity is compared only after the `data_version`
+  sample the pool already took reports a commit (`073471e`, audit 2026-11-21
+  F1).
+- A hot rollback journal is classified the way SQLite classifies it: any
+  non-zero first byte is hot, so a header torn to 1..7 bytes (or overwritten by
+  a foreign file) reaches the rebuild or the `Strict`
+  `OpenError::HotJournal` instead of failing later with a raw
+  `SQLITE_READONLY_ROLLBACK`; a zero-length or zero-first-byte journal stays
+  inert. The eight-byte magic was a subset of SQLite's test, which reads one
+  byte (`sqlite3.c:63254-63257`) (`073471e`, audit 2026-11-21 F4).
+- `build --output notes.db` refuses an existing SQLite database holding tables
+  outside the sag2 schema instead of creating the index inside the user's file
+  and replacing a same-shaped `metadata` row; the file is left byte-identical.
+  Only the writing decisions (`Build`/`Rebuild`) are guarded, a hot journal
+  short-circuits the table list (rolling it back is itself a write), and
+  `--force` / `IndexOptions::force` accepts the write deliberately (`073471e`,
+  audit 2026-11-21 F5).
 - A hot rollback journal is recovered instead of surfacing as a read-only pager
   failure. `inspect` reports `<index>-journal` when it starts with SQLite's
   journal magic (a zero-length journal from a clean `TRUNCATE`-mode commit is
@@ -108,7 +143,8 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `OpenOutcome.rebuilt = Some(RebuildReason::HotJournal)`, while
   `RebuildPolicy::Strict` and the read-only entry points refuse with
   `OpenError::HotJournal { journal }` rather than a bare
-  `SQLITE_READONLY_ROLLBACK` (`a8054f6`).
+  `SQLITE_READONLY_ROLLBACK` (`a8054f6`). The header test has since been
+  widened to SQLite's one-byte rule (the entry above).
 - The build no longer pins `PRAGMA cache_size=-65536` (64 MiB). Both
   measurements kept it out: at 2000 documents it cost +9.69 MiB peak RSS and
   bought nothing (interleaved samples put dropping it 3.6 ms faster at the

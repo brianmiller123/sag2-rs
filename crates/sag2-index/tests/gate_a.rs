@@ -235,6 +235,7 @@ fn format_version_mismatch_is_refused_and_never_rebuilds() {
             profile: Profile::Sag2ZhV1,
             dictionary_dir: None,
             rebuild,
+            force: false,
         };
         match open(&tampered, &options, "fixture") {
             Err(OpenError::UnsupportedIndexVersion { found, supported }) => {
@@ -276,6 +277,7 @@ fn foreign_database_is_refused_instead_of_dropped() {
         profile: Profile::Sag2ZhV1,
         dictionary_dir: None,
         rebuild: RebuildPolicy::Strict,
+        force: false,
     };
     assert!(matches!(
         open(&foreign, &strict, "foreign"),
@@ -323,6 +325,7 @@ fn signature_mismatch_follows_the_policy() {
         profile: Profile::Sag2ZhV1,
         dictionary_dir: None,
         rebuild: RebuildPolicy::Strict,
+        force: false,
     };
     assert!(matches!(
         open(&copy, &strict, "another-corpus"),

@@ -350,3 +350,49 @@ fn a_python_built_index_reads_back_through_the_recorded_profile() {
         );
     }
 }
+
+#[test]
+fn build_refuses_a_foreign_database_unless_forced() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let notes = directory.path().join("notes.db");
+    {
+        let db = rusqlite::Connection::open(&notes).expect("create the database");
+        db.execute_batch(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+             INSERT INTO notes VALUES (1, 'keep me');
+             CREATE TABLE metadata (signature TEXT NOT NULL);
+             INSERT INTO metadata VALUES ('notes signature');",
+        )
+        .expect("the foreign schema");
+    }
+    let before = fs::read(&notes).expect("the database bytes");
+    let output = notes.to_str().expect("path");
+
+    let refused = run(&["build", "--input", &corpus, "--output", output]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    let message = stderr(&refused);
+    assert!(
+        message.contains("does not own") && message.contains("--force"),
+        "the refusal must name the cause and the override: {message}"
+    );
+    assert_eq!(
+        fs::read(&notes).expect("the database bytes after the refusal"),
+        before,
+        "a refused build must not touch the database"
+    );
+
+    let forced = run(&["build", "--input", &corpus, "--output", output, "--force"]);
+    assert_eq!(forced.status.code(), Some(0), "{}", stderr(&forced));
+    assert!(
+        stdout(&forced).contains("action:      Rebuilt"),
+        "the forced build must report its action:\n{}",
+        stdout(&forced)
+    );
+
+    let db = rusqlite::Connection::open(&notes).expect("reopen the forced index");
+    let body: String = db
+        .query_row("SELECT body FROM notes", [], |row| row.get(0))
+        .expect("the user's row survives");
+    assert_eq!(body, "keep me");
+}

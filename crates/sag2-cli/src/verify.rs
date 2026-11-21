@@ -1379,6 +1379,7 @@ fn gate_d_index(
                 profile: Profile::Sag2ZhV1,
                 dictionary_dir: None,
                 rebuild: sag2_index::RebuildPolicy::Always,
+                force: false,
             },
         );
         let outcome = match opened {
@@ -4906,6 +4907,7 @@ fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
                 profile: Profile::Sag2ZhV1,
                 dictionary_dir: None,
                 rebuild: sag2_index::RebuildPolicy::Always,
+                force: false,
             },
         )
         .map_err(|error| {

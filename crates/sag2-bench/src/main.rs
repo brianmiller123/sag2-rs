@@ -60,11 +60,12 @@ Run `sag2-bench <command> --help` for a command's options.";
 const BUILD_USAGE: &str =
     "sag2-bench build (--input <jsonl|dir> | --synthetic docs=N,words=M[,seed=S])\n\
                 --output <dir> [--repeat N] [--profile <id>] [--chunk-chars N]\n\
-                [--index-workers N] [--keep] [--format tsv|md]\n\n\
+                [--index-workers N] [--keep] [--force] [--format tsv|md]\n\n\
 Each repeat builds into <output>/r<i> with RebuildPolicy::Always.  Repeat 0 is\n\
 warmup: it is reported but excluded from the summary.  Defaults: --repeat 3,\n\
 --profile sag2-zh-v1, --index-workers <available parallelism capped at 8>,\n\
---format tsv.  TSV lines starting with\n\
+--format tsv.  --force lets a build write into a database whose tables are not\n\
+part of the sag2 schema; without it such a file is refused.  TSV lines starting with\n\
 `#` are metadata; the body has the columns metric, repeat, value.\n\n\
 Determinism compares documents, chunks, freq_keys and index_bytes against the\n\
 warmup.  --repeat 1 has nothing to compare: it prints\n\
@@ -146,6 +147,7 @@ struct Config {
     chunk_chars: usize,
     index_workers: usize,
     keep: bool,
+    force: bool,
     format: Format,
 }
 
@@ -189,6 +191,7 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
     let mut chunk_chars: Option<usize> = None;
     let mut index_workers: Option<usize> = None;
     let mut keep = false;
+    let mut force = false;
     let mut format: Option<Format> = None;
     let mut index = 0;
     while index < args.len() {
@@ -258,6 +261,7 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
                 set_once(&mut index_workers, "--index-workers", BUILD_USAGE, parsed)?;
             }
             "--keep" => keep = true,
+            "--force" => force = true,
             "--format" => {
                 let text = value(args, &mut index, "--format", BUILD_USAGE)?;
                 let parsed = match text {
@@ -284,6 +288,7 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
         chunk_chars: chunk_chars.unwrap_or(defaults.chunk_chars),
         index_workers: index_workers.unwrap_or(defaults.index_workers),
         keep,
+        force,
         format: format.unwrap_or(Format::Tsv),
     }))
 }
@@ -366,6 +371,7 @@ fn run_build(config: &Config) -> Result<(), String> {
         index_workers: config.index_workers,
         profile: config.profile,
         rebuild: RebuildPolicy::Always,
+        force: config.force,
         ..IndexOptions::default()
     };
     fs::create_dir_all(&config.output).map_err(|error| {
@@ -639,7 +645,7 @@ fn print_md(
 
 #[cfg(test)]
 mod tests {
-    use super::{mismatches, parse_build, Measurement};
+    use super::{mismatches, parse_build, Measurement, Parsed};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|argument| (*argument).to_owned()).collect()
@@ -656,6 +662,28 @@ mod tests {
             rss_peak_kib: None,
             rss_hwm_growth_kib: None,
         }
+    }
+
+    #[test]
+    fn force_is_parsed_into_the_build_config() {
+        let Parsed::Build(config) = parse_build(&args(&[
+            "--synthetic",
+            "docs=1,words=1",
+            "--output",
+            "a",
+            "--force",
+        ]))
+        .expect("a valid build line") else {
+            panic!("--help was not given");
+        };
+        assert!(config.force, "--force must reach IndexOptions::force");
+        let Parsed::Build(default) =
+            parse_build(&args(&["--synthetic", "docs=1,words=1", "--output", "a"]))
+                .expect("a valid build line")
+        else {
+            panic!("--help was not given");
+        };
+        assert!(!default.force, "the default refuses a foreign database");
     }
 
     #[test]

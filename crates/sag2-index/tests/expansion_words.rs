@@ -42,6 +42,7 @@ fn open(profile: Profile, corpus: &[Document<'_>]) -> (tempfile::TempDir, Corpus
             profile,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
+            force: false,
         },
     )
     .expect("build the fixture index");
@@ -236,6 +237,7 @@ fn japanese_candidates_are_dictionary_words() {
             profile,
             dictionary_dir: Some(dictionary_dir),
             rebuild: RebuildPolicy::Always,
+            force: false,
         },
     )
     .expect("build the dictionary index");
