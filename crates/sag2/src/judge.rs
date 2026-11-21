@@ -365,10 +365,6 @@ impl<T: Transport> BatchedJudge<T> {
         context: Option<&SearchContext>,
     ) -> String {
         let mut state = Object::new();
-        let mut previous = Vec::new();
-        for candidate in evidence {
-            previous.push(evidence_value(candidate));
-        }
         state.insert(
             "original_question",
             Value::Str(
@@ -377,31 +373,47 @@ impl<T: Transport> BatchedJudge<T> {
                     .unwrap_or_else(|| query.to_owned()),
             ),
         );
-        state.insert("previously_retrieved_evidence", Value::Array(previous));
-        if let Some(context) = context.filter(|context| !context.search_history.is_empty()) {
-            let mut combined: Vec<(i64, Candidate)> = Vec::new();
-            for candidate in context.evidence.iter().chain(evidence.iter()) {
-                match combined.iter_mut().find(|(id, _)| *id == candidate.hit.id) {
-                    Some((_, existing)) => *existing = candidate.clone(),
-                    None => combined.push((candidate.hit.id, candidate.clone())),
+        // `previously_retrieved_evidence` is inserted here, at its final
+        // position, by whichever branch renders it: the reference's literal
+        // dict assignment keeps the key's position (`sag2.py:822,842`), so the
+        // history branch must not append it after the other keys.
+        match context.filter(|context| !context.search_history.is_empty()) {
+            Some(context) => {
+                // The merged entries are read by value, never copied: the
+                // context entries and the round's own entries are borrowed for
+                // the length of this loop, and a repeated id keeps the first
+                // position with the last value (a Python `dict` built from the
+                // concatenation).
+                let mut combined: Vec<(i64, &Candidate)> = Vec::new();
+                for candidate in context.evidence.iter().chain(evidence.iter()) {
+                    match combined.iter_mut().find(|(id, _)| *id == candidate.hit.id) {
+                        Some((_, existing)) => *existing = candidate,
+                        None => combined.push((candidate.hit.id, candidate)),
+                    }
                 }
+                state.insert(
+                    "previously_retrieved_evidence",
+                    Value::Array(
+                        combined
+                            .into_iter()
+                            .map(|(_, c)| context_evidence_value(c))
+                            .collect(),
+                    ),
+                );
+                state.insert("current_search_query", Value::Str(query.to_owned()));
+                state.insert(
+                    "retrieval_history",
+                    Value::Array(context.search_history.clone()),
+                );
+                state.insert("previous_decisions", context.previous_decisions.clone());
+                state.insert("history_note", Value::Str(HISTORY_NOTE.to_owned()));
             }
-            state.insert("current_search_query", Value::Str(query.to_owned()));
-            state.insert(
-                "retrieval_history",
-                Value::Array(context.search_history.clone()),
-            );
-            state.insert("previous_decisions", context.previous_decisions.clone());
-            state.insert("history_note", Value::Str(HISTORY_NOTE.to_owned()));
-            state.insert(
-                "previously_retrieved_evidence",
-                Value::Array(
-                    combined
-                        .into_iter()
-                        .map(|(_, c)| context_evidence_value(&c))
-                        .collect(),
-                ),
-            );
+            None => {
+                state.insert(
+                    "previously_retrieved_evidence",
+                    Value::Array(evidence.iter().map(evidence_value).collect()),
+                );
+            }
         }
         if evidence
             .iter()

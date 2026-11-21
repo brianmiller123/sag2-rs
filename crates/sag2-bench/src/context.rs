@@ -14,6 +14,23 @@
 //! * **Ints stay ints.**  A `top20_ids` entry must be a JSON integer, and the
 //!   port's `Value::Int` carries it without passing through `f64`.
 //!
+//! **The rejected alternative is `serde_json` with `preserve_order`.**  That
+//! feature gives `Map` the required `IndexMap` semantics (and `Number` keeps
+//! the int/float split), and both `serde_json` and `indexmap` are in the
+//! workspace's lock file and vendor tree, so availability is not the reason it
+//! is not adopted.  It is rejected for its blast radius: Cargo features unify
+//! per crate graph, so enabling `preserve_order` on a `sag2-bench` dependency
+//! changes the concrete type of every `serde_json::Map` in `sag2-cli`,
+//! `sag2-index` and `sag2` as well — the index metadata and `verify` report
+//! serialisations (`crates/sag2-cli/src/verify.rs`, `crates/sag2-index`) that
+//! are currently `BTreeMap`-ordered and byte-stable would switch to insertion
+//! order.  Re-baselining those bytes is not a bench-only change, and this
+//! reader would still have to own the typed-key validation, the pre-index
+//! failure ordering, the `i64` bound and the depth bound.  The semantics this
+//! module needs are pinned by `objects_keep_insertion_order_and_duplicate_positions`
+//! (first position, last value) and the usage-error tests, so the 200-line
+//! reader is the smaller liability.
+//!
 //! The four top-level keys are type-checked strictly (plans/context-parity.md
 //! §3): `original_question` is a string, `evidence` an array of objects,
 //! `search_history` an array of objects whose `call` is an integer and whose
@@ -21,6 +38,18 @@
 //! violation is a usage error (exit 2) raised before the index is opened; extra
 //! top-level keys — the real caller also sends `confirmed_relations` and
 //! `unresolved_relations` (`agentic_sag2.py:83`) — are ignored.
+//!
+//! Two input limits are the port's own, and both are usage errors:
+//!
+//! * **JSON integers are `i64`.**  `Value::Int` is 64-bit, so
+//!   `9223372036854775808` is refused with `integer <value> does not fit in 64
+//!   bits` while CPython's arbitrary-precision `int` would carry it into the
+//!   state.  Chunk ids, `call` counters and `top20_ids` are 64-bit ids, so the
+//!   narrowing is unreachable from `agentic_sag2.py`; the divergence is
+//!   documented in `tools/differential/README.md`.
+//! * **Nesting is at most [`MAX_DEPTH`] levels.**  The reader is recursive, so
+//!   the bound turns a stack overflow into the same usage error as any other
+//!   malformed context.
 //!
 //! An `evidence` entry only has to provide what the judge state reads for a
 //! context entry: `id`, `title`, `content`, and `heading` when present
@@ -195,11 +224,22 @@ fn check_history_entry(position: usize, value: &Value) -> Result<(), String> {
 // --------------------------------------------------------------------------
 // A JSON reader that preserves object key order and JSON integer types.
 
+/// The deepest nesting a context document may use.
+///
+/// The reader is recursive (one frame per `[`/`{`), so a syntactically valid
+/// file of arbitrary depth would exhaust the stack instead of producing a
+/// usage error.  Real contexts are depth 3-6 (`agentic_sag2.py:73-85`), and
+/// extra top-level keys must be accepted-and-ignored, so the bound is generous
+/// but finite: deeper input is refused with the same usage error as any other
+/// malformed file.
+const MAX_DEPTH: usize = 128;
+
 /// Parse one JSON document, rejecting trailing content.
 pub(crate) fn parse(text: &str) -> Result<Value, String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         position: 0,
+        depth: 0,
     };
     parser.skip_whitespace();
     let value = parser.value()?;
@@ -213,6 +253,7 @@ pub(crate) fn parse(text: &str) -> Result<Value, String> {
 struct Parser<'a> {
     bytes: &'a [u8],
     position: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -250,6 +291,16 @@ impl Parser<'_> {
     }
 
     fn value(&mut self) -> Result<Value, String> {
+        if self.depth == MAX_DEPTH {
+            return Err(self.error(&format!("nesting deeper than {MAX_DEPTH} levels")));
+        }
+        self.depth += 1;
+        let value = self.value_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn value_inner(&mut self) -> Result<Value, String> {
         match self.peek() {
             Some(b'{') => self.object(),
             Some(b'[') => self.array(),
@@ -475,7 +526,7 @@ impl Parser<'_> {
         if integral {
             text.parse::<i64>()
                 .map(Value::Int)
-                .map_err(|_| self.error("integer does not fit in 64 bits"))
+                .map_err(|_| self.error(&format!("integer {text} does not fit in 64 bits")))
         } else {
             text.parse::<f64>()
                 .map(Value::Float)
@@ -486,7 +537,7 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{context_from_value, parse};
+    use super::{context_from_value, parse, MAX_DEPTH};
     use sag2::Value;
 
     #[test]
@@ -508,7 +559,45 @@ mod tests {
         assert_eq!(parse("1.0").expect("float"), Value::Float(1.0));
         assert_eq!(parse("1e3").expect("float"), Value::Float(1000.0));
         assert!(parse("9007199254740993").is_ok());
-        assert!(parse("9223372036854775808").is_err());
+        assert_eq!(
+            parse("-9223372036854775808").expect("i64::MIN"),
+            Value::Int(i64::MIN)
+        );
+        // The port's `Value::Int` is 64-bit; CPython's int is not.  The error
+        // names the offending value so a diverging input is diagnosable.
+        let error = parse("9223372036854775808").expect_err("over i64::MAX");
+        assert!(
+            error.contains("integer 9223372036854775808 does not fit in 64 bits"),
+            "{error}"
+        );
+        let error = parse("-9223372036854775809").expect_err("under i64::MIN");
+        assert!(
+            error.contains("integer -9223372036854775809 does not fit in 64 bits"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn deep_nesting_is_a_usage_error_not_a_stack_overflow() {
+        let accepted = format!("{}{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        assert!(parse(&accepted).is_ok());
+        let refused = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
+        let error = parse(&refused).expect_err("deeper than the bound");
+        assert!(
+            error.contains(&format!("nesting deeper than {MAX_DEPTH} levels")),
+            "{error}"
+        );
+        // Nesting inside an *ignored* extra key is refused too: the reader
+        // cannot know which keys are ignored until the document is parsed.
+        let document = format!(
+            r#"{{"original_question":"q","evidence":[],"search_history":[],"previous_decisions":[],"extra":{}"#,
+            "[".repeat(MAX_DEPTH + 1)
+        );
+        let error = parse(&document).expect_err("deep ignored key");
+        assert!(
+            error.contains(&format!("nesting deeper than {MAX_DEPTH} levels")),
+            "{error}"
+        );
     }
 
     #[test]

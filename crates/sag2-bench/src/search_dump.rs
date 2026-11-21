@@ -309,6 +309,11 @@ fn question_has_heading(question: &Value) -> bool {
 /// trace only carries `ranked(retained)`, not the pool), then
 /// [`BatchedJudge::score_owned`] runs unchanged: the state, every question and
 /// the packing are the production code path.  Only [`Transport`] is replaced.
+///
+/// One instance serves a whole `search-dump` run: `BatchedJudge::new` parses
+/// the embedded o200k BPE asset, so rebuilding it per query would add that
+/// parse to every row.  [`ParityJudge::reset`] clears the observation between
+/// queries.
 pub(crate) struct ParityJudge {
     rounds: Mutex<Vec<RoundObservation>>,
     inner: BatchedJudge<ParityTransport>,
@@ -320,6 +325,12 @@ impl ParityJudge {
             rounds: Mutex::new(Vec::new()),
             inner: BatchedJudge::new(ParityTransport::new()),
         }
+    }
+
+    /// Forget the previous query's rounds and payload log.
+    fn reset(&self) {
+        self.rounds().clear();
+        self.inner.transport().log().clear();
     }
 
     /// The rounds scored so far, in call order (one call per hop).
@@ -555,9 +566,14 @@ fn execute(config: &Config, context: Option<&SearchContext>) -> Result<(), Strin
     let mut out = BufWriter::new(stdout.lock());
     header(&mut out, config, &fingerprint)
         .map_err(|error| format!("cannot write the dump: {error}"))?;
+    // One judge (one tokenizer parse) for the whole run; its observation is
+    // reset per query.
+    let judge = ParityJudge::new();
     for row in &rows {
-        dump_query(&index, &mut out, config, context, &row.qid, &row.query)
-            .map_err(|error| format!("{}: {error}", row.qid))?;
+        dump_query(
+            &index, &mut out, config, context, &judge, &row.qid, &row.query,
+        )
+        .map_err(|error| format!("{}: {error}", row.qid))?;
     }
     out.flush()
         .map_err(|error| format!("cannot write the dump: {error}"))
@@ -598,11 +614,16 @@ fn header(out: &mut impl Write, config: &Config, fingerprint: &str) -> io::Resul
 }
 
 /// One query's search loop and trace, under the shared judge.
+///
+/// The judge is passed in (one tokenizer parse per run) and its observation is
+/// reset here, so this query's dump rows never carry the previous query's
+/// rounds or payloads.
 fn dump_query(
     index: &CorpusIndex,
     out: &mut impl Write,
     config: &Config,
     context: Option<&SearchContext>,
+    judge: &ParityJudge,
     qid: &str,
     query: &str,
 ) -> Result<(), String> {
@@ -614,8 +635,8 @@ fn dump_query(
         context: context.cloned(),
         query_mode: QueryMode::Lexical,
     };
-    let judge = ParityJudge::new();
-    let result = match search(index, &judge, query, &options) {
+    judge.reset();
+    let result = match search(index, judge, query, &options) {
         Ok(result) => result,
         Err(error) => {
             emit(
