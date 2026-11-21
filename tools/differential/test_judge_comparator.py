@@ -813,7 +813,12 @@ MATERIALISED_KEY_ERROR = identity(
     "key_error", "'jev_score'", "sag2.py:958:search_sag2", "sag2.py:606:expansion_terms"
 )
 HOP_GUARD = identity(
-    "ValueError", judge_reference.HOP_GUARD_MESSAGE, "sag2.py:954:search_sag2"
+    "ValueError", judge_reference.HOP_GUARD_MESSAGE, judge_reference.HOP_GUARD_FRAME
+)
+# The hop guard's message, synthesised at an unrelated `sag2.py` site: the
+# text alone is not the anchor.
+SYNTHETIC_HOP_GUARD = identity(
+    "ValueError", judge_reference.HOP_GUARD_MESSAGE, "sag2.py:606:expansion_terms"
 )
 # A real FTS5 parser refusal: `has_match` executes the `MATCH` (`sag2.py:446`).
 FTS5_COLUMN_FILTER = identity("sqlite", "no such column: a", "sag2.py:446:has_match")
@@ -882,6 +887,8 @@ class ErrorClassificationTest(unittest.TestCase):
                 "sag2.py:411:replace",
             ),
             identity("ValueError", "boom"),
+            identity("ValueError", judge_reference.HOP_GUARD_MESSAGE),
+            SYNTHETIC_HOP_GUARD,
             identity("TypeError", "boom", "sag2.py:446:has_match"),
         ):
             with self.subTest(signature=signature):
@@ -895,8 +902,30 @@ class ErrorClassificationTest(unittest.TestCase):
         self.assertIn(judge_reference.DriverBug, run.HARNESS_ERRORS)
 
     def test_the_documented_hop_guard_error_is_recorded(self):
-        record = self.record_for(ValueError(judge_reference.HOP_GUARD_MESSAGE))
+        # The real raise sites are the hop guard's own frame; the recorded
+        # identity must carry that anchor.
+        with mock.patch.object(
+            judge_reference.query_reference,
+            "error_identity",
+            return_value=dict(HOP_GUARD),
+        ):
+            record = self.record_for(ValueError(judge_reference.HOP_GUARD_MESSAGE))
+
         self.assertEqual("ValueError", record["error"]["class"])
+        self.assertEqual(
+            [judge_reference.HOP_GUARD_FRAME], record["error"]["call_path"]
+        )
+
+    def test_a_hop_guard_message_from_an_unrelated_frame_is_a_driver_bug(self):
+        # Synthesising the exact hop-guard text at another `sag2.py` site must
+        # not classify as comparable data: the frame is the anchor, so this
+        # message from anywhere else is the driver's bug.
+        with mock.patch.object(
+            judge_reference.query_reference,
+            "error_identity",
+            return_value=dict(SYNTHETIC_HOP_GUARD),
+        ), self.assertRaises(judge_reference.DriverBug):
+            self.record_for(ValueError(judge_reference.HOP_GUARD_MESSAGE))
 
     def test_a_direct_materialisation_key_error_is_a_driver_bug(self):
         # Dropping the carried marker makes the driver's own

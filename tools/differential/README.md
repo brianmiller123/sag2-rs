@@ -223,7 +223,8 @@ A port error is one `judge.error` divergence unless both sides failed with the
 same identity; a reference-only failure is `judge.reference_error` and fails the
 run.  The reference driver records an exception as that error datum only when
 its class, message and traceback are together one of the documented failure
-signatures: the hop guard's `ValueError` (`sag2.py:942`); an FTS5
+signatures: the hop guard's `ValueError`, raised from its `sag2.py:942` frame
+with its exact message; an FTS5
 expression-parser message raised by a frame that executes `MATCH`
 (`sag2.py:446`/`:478`/`:693`, …); or `repair_names`' quoted-string refusal key,
 whose innermost frames must be the documented

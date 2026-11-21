@@ -74,6 +74,10 @@ RECORDED_ERRORS = (ValueError, KeyError, sqlite3.Error)
 #: an error datum instead of aborting the harness.
 HOP_GUARD_MESSAGE = "SAG2 supports at most two expansion rounds"
 
+#: The innermost `sag2.py` frame that raises [`HOP_GUARD_MESSAGE`].  The message
+#: alone is not an anchor: the same text raised anywhere else is a driver bug.
+HOP_GUARD_FRAME = "sag2.py:942:search_sag2"
+
 #: The `repair_names` alias lookup's documented call paths.  `search_sag2`
 #: reaches `repair_names` from `match_query` (`sag2.py:954` -> `:421`) and from
 #: `retrieve_expansion` (`sag2.py:958` -> `:672`); both continue through
@@ -98,7 +102,7 @@ MATCH_FRAMES = frozenset(
         "sag2.py:512:_retrieve_snapshot",
         "sag2.py:520:_retrieve_snapshot",
         "sag2.py:570:_frequency_batch",
-        "sag2.py:580:frequency",
+        "sag2.py:579:frequency",
         "sag2.py:693:retrieve_expansion",
     }
 )
@@ -131,7 +135,8 @@ def is_documented_failure(identity: dict) -> bool:
     `call_path` [`query_reference.error_identity`] records for the `sag2.py`
     frames:
 
-    * the hop guard's `ValueError` (`sag2.py:942`), by exact message;
+    * the hop guard's `ValueError` ([`HOP_GUARD_FRAME`], `sag2.py:942`), by
+      exact frame and message;
     * `repair_names`' alias lookup `KeyError` (`sag2.py:411`), only when the
       innermost frames are the documented path and the key is a quoted string;
     * the FTS5 parser's `sqlite3` errors, only from a frame that executes
@@ -144,7 +149,7 @@ def is_documented_failure(identity: dict) -> bool:
     path = list(identity.get("call_path") or [])
     klass = identity.get("class")
     if klass == "ValueError":
-        return detail == HOP_GUARD_MESSAGE
+        return detail == HOP_GUARD_MESSAGE and path[-1:] == [HOP_GUARD_FRAME]
     if klass == "key_error":
         return _is_quoted(detail) and any(
             path[-len(frames) :] == list(frames) for frames in REFUSAL_PATHS

@@ -233,6 +233,13 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Fixed
 
+- The judge-loop differential's failure-anchor table names the frames that
+  actually raise. `MATCH_FRAMES` anchors `frequency`'s FTS5 statement at
+  `sag2.py:579` — the `self.db.execute(` call; `:580` is that call's SQL literal
+  and can never be a traceback line — and the hop guard's `ValueError` now
+  requires both its `sag2.py:942` frame and its exact message, so that message
+  synthesised at another site is a `DriverBug` (exit 3) instead of reference
+  data (`a5b7bac`).
 - The judge-loop differential anchors the reference driver's documented failure
   signatures to the `sag2.py` frames that raise them and records that call path
   with the error datum. A string-keyed `KeyError` is a documented refusal only
