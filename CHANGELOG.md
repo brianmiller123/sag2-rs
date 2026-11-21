@@ -233,18 +233,24 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Fixed
 
-- The judge-loop differential counts `judge.pool.values` as content only when a
-  compared pooled entry carries a non-null `jev_score` (the same rule as the
-  hop-2 evidence attach). Hop 0 hands every entry over unscored, so `[None] * n`
-  was credited as content comparisons and a lost carried value could hide; from
-  hop 1 on the carried score is compared and counted, and the item is not
-  exempted from the vacuity guard. The reference driver records a
-  `ValueError`/`KeyError`/`sqlite3.Error` as error data only when its message
-  matches a documented signature (the `sag2.py:942` hop guard, the FTS5
-  expression-parser text at `sag2.py:447`/`:497`, or `repair_names`'
-  quoted-string refusal key at `sag2.py:411`); any other instance raises
-  `DriverBug` (exit 3) instead of reading as a two-sided failure. The README
-  now states that a build-only `run.py` invocation exits 3 from the
+- The judge-loop differential anchors the reference driver's documented failure
+  signatures to the `sag2.py` frames that raise them and records that call path
+  with the error datum. A string-keyed `KeyError` is a documented refusal only
+  on the `match_query`/`retrieve_expansion` -> `repair_names` -> `replace` path
+  (`sag2.py:421`/`:672` -> `:418` -> `:411`), the anchor the query stage already
+  used; an FTS5 parser message is documented only from a frame that executes
+  `MATCH` (`sag2.py:446`/`:478`/`:693`, …). A materialisation `KeyError`
+  (`seed["jev_score"]`, `sag2.py:606`) and a schema error such as
+  `no such column: id` therefore raise `DriverBug` (exit 3) instead of being
+  recorded as reference data, and `unknown special query:` matches the parser's
+  real `unknown special query: ` text after the detail's whitespace collapse.
+  Previously any quoted-string `KeyError` and any `no such column: `-prefixed
+  `sqlite3` error were recorded, and the trailing-space prefix could never match
+  (`af2e974`). `judge.pool.values` counts as content only when a carried round
+  (index >= 1) holds a non-null `jev_score`, the same rule as the hop-2 evidence
+  attach: round 0 is the pre-judge pool, so a shared hop-0 value no longer
+  satisfies the vacuity guard and a lost carried value cannot hide (`af2e974`).
+  The README now states that a build-only `run.py` invocation exits 3 from the
   pre-existing query-vacuity guard rather than 0.
 - The judge-loop differential no longer treats a stage that ran and compared
   nothing as absent: the vacuity guards key on stage presence, so a run whose

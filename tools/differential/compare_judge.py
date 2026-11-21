@@ -11,9 +11,9 @@ Both drivers produce the same record shape per query (see
   round scored it, so a duplicate-replace choice is observable) and
   `judge.evidence.records` (id, title, score and the hop-2
   `previous_jev_score` attach, which never reaches a final candidate).  A
-  `judge.pool.values` comparison is content-bearing only when at least one
-  counted element is non-null: a hop-0 pool is entirely unscored, so its
-  all-null list is not evidence that a carried value was ever compared;
+  `judge.pool.values` comparison is content-bearing only when a carried round
+  (round >= 1) holds a non-null value: round 0 is the pre-judge pool, so its
+  list is not evidence that a carried value was ever compared;
 * every `RetrievalTrace` field and every `JudgeTrace` field, by value: ids,
   counts, ranks and strings exact; numbers by the `f64` bits of their value
   (the reference's record can carry a Python `int` where the port carries
@@ -163,12 +163,12 @@ TABLE_ITEMS = (
 #: non-null `previous_jev_score`, i.e. when the hop-2 attach was exercised; a
 #: run without `max_hops 2` exempts it.
 #:
-#: `judge.pool.values` counts as content only when at least one compared element
-#: is non-null, the same rule as `evidence.records`: hop 0 hands every pool
-#: entry over unscored, so `[None] * n` must not read as 300 content
-#: comparisons that could hide a lost carried value.  It is not exempted — a run
-#: that never reaches hop 1 has nothing to compare here and the vacuity guard
-#: refuses it.
+#: `judge.pool.values` counts as content only when a carried round (index >= 1)
+#: holds a non-null value, the same rule as `evidence.records`: round 0 is the
+#: pre-judge pool and hop 0 is never scored, so neither `[None] * n` nor a
+#: round-0 value a shared change started stamping is a carried value that could
+#: hide a duplicate-replace regression.  It is not exempted — a run that never
+#: reaches hop 1 has nothing to compare here and the vacuity guard refuses it.
 #:
 #: `judge.candidates.previous_jev_scores` is deliberately *not* tracked: every
 #: final candidate is a post-judge object, so the field is `null` on both sides
@@ -589,19 +589,20 @@ def _compare_record(
 
 
 def _pool_has_carried_value(rounds) -> bool:
-    """Whether any pooled id was handed to the judge carrying a `jev_score`.
+    """Whether a pooled id was judged carrying a `jev_score` from an earlier round.
 
-    Hop 0 hands over raw hits with no score, so every element is `null`; that
-    list is non-empty but is not evidence that a carried value was compared.
-    From hop 1 on, carried seeds arrive with the score a previous round wrote,
-    and a difference there is the duplicate-replace / carry regression this
-    item exists to catch.
+    Round 0 is handed over before any judge pass, so it is all `null` by
+    design; hop 0 is never scored.  From round 1 on, carried seeds arrive with
+    the score a previous round wrote, and a difference there is the
+    duplicate-replace / carry regression this item exists to catch.  A non-null
+    value in round 0 — a hop-0 pool some shared change started stamping — is
+    not a carried value and must not claim content on its own.
     """
     if not isinstance(rounds, list):
         return False
     return any(
         isinstance(values, list) and any(value is not None for value in values)
-        for values in rounds
+        for values in rounds[1:]
     )
 
 

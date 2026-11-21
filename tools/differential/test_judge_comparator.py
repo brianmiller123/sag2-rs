@@ -262,9 +262,11 @@ class MutationTest(unittest.TestCase):
     def test_a_replaced_duplicate_value_is_named(self):
         # The pool's ids are unchanged; only the value the duplicate carried
         # differs (a raw `protected` object replaced by the carried one, or the
-        # reverse).  Without `judge.pool.values` this would pass.
+        # reverse).  Without `judge.pool.values` this would pass.  Round 1 is
+        # the carried round; round 0 is the pre-judge pool.
         reference, port = surfaces()
-        port["q0"]["pool_values"] = [[None, None]]
+        reference["q0"]["pool_values"] = [[None, None], [0.5, None]]
+        port["q0"]["pool_values"] = [[None, None], [None, None]]
 
         compared = divergences(reference, port)
 
@@ -272,14 +274,15 @@ class MutationTest(unittest.TestCase):
             [compare_judge.POOL_VALUES],
             [divergence["item"] for divergence in compared],
         )
-        self.assertEqual("q0 pool.values[0][0]", compared[0]["context"])
+        self.assertEqual("q0 pool.values[1][0]", compared[0]["context"])
 
     def test_a_changed_carried_value_is_named_and_content_bearing(self):
         # A hop>=1 pool hands an already-scored seed over again; changing that
         # carried value is the regression the item exists to catch, and it must
         # still count as content (the null-only case is what was hollow).
         reference, port = surfaces()
-        port["q0"]["pool_values"] = [[0.25, None]]
+        reference["q0"]["pool_values"] = [[None, None], [0.5, None]]
+        port["q0"]["pool_values"] = [[None, None], [0.25, None]]
 
         compared, coverage = compare_judge.compare(reference, port)
 
@@ -287,7 +290,7 @@ class MutationTest(unittest.TestCase):
             [compare_judge.POOL_VALUES],
             [divergence["item"] for divergence in compared],
         )
-        self.assertEqual("q0 pool.values[0][0]", compared[0]["context"])
+        self.assertEqual("q0 pool.values[1][0]", compared[0]["context"])
         self.assertEqual(1, coverage.content.get(compare_judge.POOL_VALUES))
 
     def test_the_hop_two_evidence_attach_is_named(self):
@@ -665,10 +668,10 @@ class CoverageTest(unittest.TestCase):
         self.assertIn(compare_judge.EVIDENCE_RECORDS, coverage.content)
 
     def test_pool_values_are_content_only_when_a_value_was_carried(self):
-        # Hop 0 hands every pooled entry over unscored: `[None, None]` is a
-        # non-empty list but not evidence of a carried value, so it must not
-        # claim content (the item is not exempted; a hop-0-only run is refused
-        # rather than credited).
+        # Round 0 is the pre-judge pool: `[None, None]` is a non-empty list but
+        # not evidence of a carried value, so it must not claim content (the
+        # item is not exempted; a hop-0-only run is refused rather than
+        # credited).
         reference, port = surfaces()
         reference["q0"]["pool_values"] = [[None, None]]
         port["q0"]["pool_values"] = [[None, None]]
@@ -680,14 +683,41 @@ class CoverageTest(unittest.TestCase):
         self.assertEqual(1, coverage.empty.get(compare_judge.POOL_VALUES))
         self.assertIn(compare_judge.POOL_VALUES, coverage.missing())
 
-        # From hop 1 on, the carried score is what the comparison exists for.
+        # A non-null round-0 element is not a carried value either: hop 0 is
+        # never scored, so a shared change that starts stamping it must not
+        # turn this item into content.
         reference["q0"]["pool_values"] = [[0.5, None]]
         port["q0"]["pool_values"] = [[0.5, None]]
+        _, coverage = compare_judge.compare(reference, port)
+
+        self.assertNotIn(compare_judge.POOL_VALUES, coverage.content)
+        self.assertEqual(1, coverage.empty.get(compare_judge.POOL_VALUES))
+
+        # Round >= 1 carries a previous round's score: that is the comparison.
+        reference["q0"]["pool_values"] = [[None, None], [0.5, None]]
+        port["q0"]["pool_values"] = [[None, None], [0.5, None]]
         _, coverage = compare_judge.compare(reference, port)
 
         self.assertEqual(1, coverage.content.get(compare_judge.POOL_VALUES))
         self.assertNotIn(compare_judge.POOL_VALUES, coverage.empty)
         self.assertNotIn(compare_judge.POOL_VALUES, coverage.missing())
+
+    def test_a_hop_zero_value_can_never_satisfy_the_vacuity_guard(self):
+        # Both sides spuriously stamp round 0 and agree on it: no divergence,
+        # but nothing carried was compared, so the item stays empty and a
+        # hop-0-only run is refused.
+        reference, port = surfaces()
+        reference["q0"]["pool_values"] = [[0.5, None]]
+        port["q0"]["pool_values"] = [[0.5, None]]
+
+        compared, coverage = compare_judge.compare(reference, port)
+
+        self.assertEqual([], compared)
+        self.assertNotIn(compare_judge.POOL_VALUES, coverage.content)
+        with self.assertRaises(run.HarnessError):
+            run.assert_judge_coverage(
+                [{"judge": {"coverage": coverage.as_dict()}}], (0,)
+            )
 
     def test_the_final_candidate_previous_score_is_not_coverage_tracked(self):
         # Every final candidate is a post-judge object, so the field is null on
@@ -755,11 +785,63 @@ def fts5_expression_error() -> sqlite3.OperationalError:
     raise AssertionError("the FTS5 parser accepted a bare column filter")
 
 
-class ErrorClassificationTest(unittest.TestCase):
-    """Only documented failure signatures become comparable reference data.
+def identity(klass: str, detail: str, *frames: str) -> dict:
+    """An error identity exactly as `query_reference.error_identity` records it.
 
-    A matching exception class is not enough: the message must be one of the
-    signatures `judge_reference._is_documented_failure` lists, otherwise the
+    The class, the whitespace-collapsed detail, and the `sag2.py` frames that
+    raised the exception.  `judge_reference.is_documented_failure` anchors on
+    the innermost frame, so these are the real paths a driver bug and a
+    documented refusal produce.
+    """
+    return {"class": klass, "detail": detail, "call_path": list(frames)}
+
+
+REPAIR_REFUSAL = identity(
+    "key_error", "'i̇stanbul'", "sag2.py:958:search_sag2", *compare_query.REFUSAL_FRAMES
+)
+MATCH_REFUSAL = identity(
+    "key_error",
+    "'i̇stanbul'",
+    "sag2.py:954:search_sag2",
+    "sag2.py:421:match_query",
+    "sag2.py:418:repair_names",
+    "sag2.py:411:replace",
+)
+# A `KeyError` from the driver's own materialisation lookup, not from
+# `repair_names` (`seed["jev_score"]`, `sag2.py:606`).
+MATERIALISED_KEY_ERROR = identity(
+    "key_error", "'jev_score'", "sag2.py:958:search_sag2", "sag2.py:606:expansion_terms"
+)
+HOP_GUARD = identity(
+    "ValueError", judge_reference.HOP_GUARD_MESSAGE, "sag2.py:954:search_sag2"
+)
+# A real FTS5 parser refusal: `has_match` executes the `MATCH` (`sag2.py:446`).
+FTS5_COLUMN_FILTER = identity("sqlite", "no such column: a", "sag2.py:446:has_match")
+FTS5_SPECIAL_QUERY = identity(
+    "sqlite", "unknown special query:", "sag2.py:446:has_match"
+)
+# The message a plain schema error also carries, from sites that run no `MATCH`
+# (`SELECT nope FROM chunks`).
+SCHEMA_COLUMN_ERROR = identity(
+    "sqlite", "no such column: id", "sag2.py:954:search_sag2"
+)
+SCHEMA_COLUMN_IN_SNAPSHOT = identity(
+    "sqlite",
+    "no such column: nope",
+    "sag2.py:964:search_sag2",
+    "sag2.py:461:retrieve",
+    "sag2.py:527:_retrieve_snapshot",
+)
+UNRELATED_SQLITE = identity(
+    "sqlite", "database is locked", "sag2.py:446:has_match"
+)
+
+
+class ErrorClassificationTest(unittest.TestCase):
+    """Only anchored, documented failures become comparable reference data.
+
+    A matching exception class and message are not enough: the innermost
+    `sag2.py` frame must be the site that raises that signature, otherwise the
     driver bug aborts the harness (`run.HARNESS_ERRORS` -> exit 3) instead of
     reading as a two-sided failure.
     """
@@ -776,6 +858,35 @@ class ErrorClassificationTest(unittest.TestCase):
             2,
         )
 
+    def test_the_documented_signatures_are_anchored(self):
+        for signature in (
+            HOP_GUARD,
+            REPAIR_REFUSAL,
+            MATCH_REFUSAL,
+            FTS5_COLUMN_FILTER,
+            FTS5_SPECIAL_QUERY,
+        ):
+            with self.subTest(signature=signature):
+                self.assertTrue(judge_reference.is_documented_failure(signature))
+
+    def test_a_signature_without_its_site_is_a_driver_bug(self):
+        for signature in (
+            MATERIALISED_KEY_ERROR,
+            SCHEMA_COLUMN_ERROR,
+            SCHEMA_COLUMN_IN_SNAPSHOT,
+            UNRELATED_SQLITE,
+            identity(
+                "key_error",
+                "7",
+                "sag2.py:418:repair_names",
+                "sag2.py:411:replace",
+            ),
+            identity("ValueError", "boom"),
+            identity("TypeError", "boom", "sag2.py:446:has_match"),
+        ):
+            with self.subTest(signature=signature):
+                self.assertFalse(judge_reference.is_documented_failure(signature))
+
     def test_an_undocumented_value_error_is_a_driver_bug(self):
         with self.assertRaises(judge_reference.DriverBug):
             self.record_for(ValueError("boom"))
@@ -787,24 +898,43 @@ class ErrorClassificationTest(unittest.TestCase):
         record = self.record_for(ValueError(judge_reference.HOP_GUARD_MESSAGE))
         self.assertEqual("ValueError", record["error"]["class"])
 
+    def test_a_direct_materialisation_key_error_is_a_driver_bug(self):
+        # Dropping the carried marker makes the driver's own
+        # `expansion_terms` lookup (`seed["jev_score"]`) raise; no
+        # `repair_names` frame means it is the materialisation bug, not a
+        # documented refusal.
+        with self.assertRaises(judge_reference.DriverBug):
+            self.record_for(KeyError("jev_score"))
+
     def test_an_int_keyed_key_error_is_a_driver_bug(self):
         # `repair_names`' documented refusal key is a quoted string; a bare
         # integer key is the unrelated materialisation `KeyError`.
         with self.assertRaises(judge_reference.DriverBug):
             self.record_for(KeyError(7))
 
-    def test_a_real_fts5_expression_error_records_and_compares(self):
-        record = self.record_for(fts5_expression_error())
+    def test_a_parser_message_without_the_match_frame_is_a_driver_bug(self):
+        # A real FTS5 refusal, but the traceback carries no `sag2.py` frame
+        # that executes `MATCH`: message text alone must not classify a
+        # schema/IO error as comparable data.
+        with self.assertRaises(judge_reference.DriverBug):
+            self.record_for(fts5_expression_error())
 
-        self.assertEqual("sqlite", record["error"]["class"])
-        self.assertEqual("no such column: a", record["error"]["detail"])
+    def test_a_documented_failure_records_its_frames(self):
+        # The reference dump carries the anchor that classified the error, so a
+        # reviewer can tell which `sag2.py` site refused the query.
+        with mock.patch.object(
+            judge_reference.query_reference,
+            "error_identity",
+            return_value=dict(REPAIR_REFUSAL),
+        ):
+            record = self.record_for(KeyError("i̇stanbul"))
 
-        # The port reports the same identity for the same expression; the
-        # comparator must agree on it instead of treating the record as absent.
-        port = copy.deepcopy(record)
-        port["error"] = {"class": "sqlite", "detail": "no such column: a"}
-        compared, _ = compare_judge.compare({"q0": record}, {"q0": port})
-        self.assertEqual([], compared)
+        self.assertEqual(
+            REPAIR_REFUSAL["call_path"], record["error"]["call_path"]
+        )
+        self.assertEqual(
+            "search_sag2 raised a documented search error", record["error"]["reason"]
+        )
 
 
 class ParseTest(unittest.TestCase):

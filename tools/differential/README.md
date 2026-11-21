@@ -222,18 +222,26 @@ a value one ULP away still differs by bits.
 A port error is one `judge.error` divergence unless both sides failed with the
 same identity; a reference-only failure is `judge.reference_error` and fails the
 run.  The reference driver records an exception as that error datum only when
-its message is one of the documented failure signatures: the hop guard's
-`ValueError` (`sag2.py:942`), an FTS5 expression-parser message
-(`sag2.py:447`/`:497`), or `repair_names`' quoted-string refusal key
-(`sag2.py:411`).  Any other `ValueError`/`KeyError`/`sqlite3` error is a driver
-bug: it aborts the run as a harness failure (exit `3`) instead of reading as
-agreement.  A run where a content-bearing item only compared empty lists is
-refused, like the query stage — including a stage that ran and compared nothing
-at all (every query failing identically).  `judge.pool.values` counts as
-content only when at least one compared element is non-null: hop 0 hands every
-pool entry over unscored, so `[None] * n` is not evidence of a carried value
-and a hop-0-only run is refused rather than credited with that item; from hop 1
-on the carried score is compared and counted.  `judge.candidates.previous_jev_scores`
+its class, message and traceback are together one of the documented failure
+signatures: the hop guard's `ValueError` (`sag2.py:942`); an FTS5
+expression-parser message raised by a frame that executes `MATCH`
+(`sag2.py:446`/`:478`/`:693`, …); or `repair_names`' quoted-string refusal key,
+whose innermost frames must be the documented
+`match_query`/`retrieve_expansion` -> `repair_names` -> `replace` path
+(`sag2.py:421`/`:672` -> `:418` -> `:411`) — the same anchor the query stage
+uses.  Each record carries that `call_path`.  Any other
+`ValueError`/`KeyError`/`sqlite3` error is a driver bug — including a `KeyError`
+from the driver's own materialisation lookup (`seed["jev_score"]`,
+`sag2.py:606`) and a schema error such as `no such column: id`, which shares its
+message with the FTS5 column-filter refusal — and it aborts the run as a harness
+failure (exit `3`) instead of reading as agreement.  A run where a
+content-bearing item only compared empty lists is refused, like the query stage
+— including a stage that ran and compared nothing at all (every query failing
+identically).  `judge.pool.values` counts as content only when a carried round
+(index >= 1) holds a non-null value: round 0 is the pre-judge pool, so neither
+`[None] * n` nor a round-0 value is evidence that a carried value was compared,
+and a hop-0-only run is refused rather than credited with that item; from round
+1 on the carried score is compared and counted.  `judge.candidates.previous_jev_scores`
 is compared but not coverage-tracked: every final candidate is a post-judge
 object, so the field is `null` on both sides, and the attach is the evidence
 item.
