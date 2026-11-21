@@ -1,0 +1,122 @@
+"""Reference side: build an index with the Python `sag2.py` and dump it.
+
+The reference checkout is imported read-only.  `pyuca` and `tiktoken` are
+absent on this machine and unused by everything compared here (the build, the
+cached statistics and `match_query`), so they are stubbed in `sys.modules`;
+`load_rank_extension` is stubbed because ranking is not compared and the C
+extension is compiled on first use.  Bytecode is kept out of the checkout.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import struct
+import sys
+import tempfile
+from pathlib import Path
+
+CHUNK_COLUMNS = (
+    "id",
+    "document_id",
+    "title",
+    "heading",
+    "content",
+    "full_doc",
+    "spans",
+    "characters",
+    "source_id",
+)
+
+
+def prepare_import() -> None:
+    """Keep bytecode and caches out of the read-only reference checkout."""
+    sys.dont_write_bytecode = True
+    if sys.pycache_prefix is None:
+        sys.pycache_prefix = str(Path(tempfile.gettempdir()) / "sag2-differential-pyc")
+
+
+def import_reference(scripts: Path):
+    """Import `sag2` from `scripts` with the unused third-party modules stubbed."""
+    prepare_import()
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    if "tiktoken" not in sys.modules:
+        tiktoken = type(sys)("tiktoken")
+        tiktoken.get_encoding = lambda name: None
+        sys.modules["tiktoken"] = tiktoken
+    if "pyuca" not in sys.modules:
+        pyuca = type(sys)("pyuca")
+
+        class Collator:
+            UCA_VERSION = "9.0.0"
+
+            def sort_key(self, text):
+                return tuple(ord(character) for character in text)
+
+        pyuca.Collator = Collator
+        sys.modules["pyuca"] = pyuca
+    import sag2
+
+    # Ranking is not compared; the FTS5 extension would be compiled on first
+    # use (`sag2_rank.py`).  `match_query` never reaches it.
+    sag2.load_rank_extension = lambda connection: None
+    return sag2
+
+
+def fingerprint(corpus_bytes: bytes) -> str:
+    return hashlib.sha256(corpus_bytes).hexdigest()
+
+
+def float_bits(value) -> str:
+    return struct.pack(">d", float(value)).hex()
+
+
+def dump(db: sqlite3.Connection, match_query) -> dict:
+    """The comparable reference surface of one built index."""
+    db.row_factory = sqlite3.Row
+    chunks = [
+        {column: row[column] for column in CHUNK_COLUMNS}
+        for row in db.execute(
+            f"SELECT {','.join(CHUNK_COLUMNS)} FROM chunks ORDER BY id"
+        )
+    ]
+    raw = db.execute("SELECT data FROM index_statistics").fetchone()[0]
+    data = json.loads(raw)
+    return {
+        "signature": db.execute("SELECT signature FROM metadata").fetchone()[0],
+        "chunks": chunks,
+        "documents": db.execute("SELECT COUNT(DISTINCT document_id) FROM chunks").fetchone()[0],
+        "freq_keys": len(data["frequencies"]),
+        "statistics": {
+            "frequencies": data["frequencies"],
+            "total": data["total"],
+            "document_count": data["document_count"],
+            "title_phrases": data["title_phrases"],
+            "aliases": data["aliases"],
+            "diversity_idf": {term: float_bits(value) for term, value in data["diversity_idf"].items()},
+            "source_statistics_complete": data["source_statistics_complete"],
+            "raw": raw,
+        },
+        "match_query": match_query,
+    }
+
+
+def build(sag2, corpus_rows: list[dict], corpus_bytes: bytes, db_path: Path, queries):
+    """Build `db_path` and return `(dump, None)` or `(None, error text)`."""
+    try:
+        index = sag2.CorpusIndex(db_path, corpus_rows, fingerprint(corpus_bytes))
+    except Exception as error:  # noqa: BLE001 - the reference's own error is the datum
+        return None, f"{type(error).__name__}: {error}"
+    expressions = {}
+    for query in queries:
+        try:
+            expressions[query] = {"expression": index.match_query(query)}
+        except Exception as error:  # noqa: BLE001 - recorded, not emulated
+            expressions[query] = {"error": f"{type(error).__name__}: {error}"}
+    try:
+        surface = dump(index.db, expressions)
+    finally:
+        index.close()
+    return surface, None
