@@ -424,14 +424,18 @@ workers chunk and tokenise the corpus; it is
 throughput-only, not an analysis option: Gate C builds the same golden corpus at
 `index_workers` 1 and 4 and compares the payload bytes and returned candidates,
 so the parallel build is proven equivalent.  `--output` must be a new file or an
-index this port wrote: an existing SQLite database is accepted only when every
-table is a sag2 table and the core schema (`metadata`, `chunks`, `chunk_fts`,
-`index_statistics`) has the columns this build writes — so a user file whose
-only table happens to be called `metadata` is refused too, and a file with a hot
+index this port wrote: an existing SQLite database is accepted when every table
+is a sag2 table or SQLite's own bookkeeping (`sqlite_*`, which `ANALYZE` writes)
+and the file proves it is an index (a `metadata.signature` of the signature's
+shape, or this build's `rust_index_metadata` keys) — so a user file whose only
+table happens to be called `metadata` is refused too, and a file with a hot
 journal is judged on a private recovered copy so it is refused with its bytes
-untouched.  A refused file is left byte for byte untouched, because creating the
-index there would add the sag2 tables to the user's file and replace a
-same-shaped `metadata` row.  `--force` accepts that deliberately (also on
+untouched.  A proven index whose tables drifted from this build's schema (a
+renamed or dropped column, a missing core table) is *rebuilt* rather than
+refused: it is this build's data, and the rebuild recreates every table.  A
+refused file is left byte for byte untouched, because creating the index there
+would add the sag2 tables to the user's file and replace a same-shaped
+`metadata` row.  `--force` accepts that deliberately (also on
 `sag2-bench build`).  `search` opens the
 index **as the profile it records** and tokenises the query with that same
 pipeline.  `--limit` is accepted up to `i64::MAX`: SQLite binds a signed 64-bit

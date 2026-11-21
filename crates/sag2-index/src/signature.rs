@@ -65,6 +65,31 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether `stored` has the shape [`signature`] produces.
+///
+/// A signature is a JSON array of `[fingerprint, chunk_chars, index_schema,
+/// source_dir|null, chunk_policy]`, plus the `"plain-text-default"` marker when
+/// `source_dir` is null (`sag2.py:211-220`).  Only the *shape* is checked: the
+/// values are a corpus fingerprint, chunk target and schema revision, so another
+/// corpus or an older schema is still a real index.  The ownership check uses
+/// this to refuse a file that merely reproduces four sag2-named tables: a file
+/// this build (or the reference) wrote always carries a signature of this shape.
+pub fn has_expected_format(stored: &str) -> bool {
+    let Ok(fields) = serde_json::from_str::<Vec<serde_json::Value>>(stored) else {
+        return false;
+    };
+    let text = serde_json::Value::is_string;
+    // `Value::Int` is a non-negative integer; `as_u64` also rejects floats.
+    let count = |value: &serde_json::Value| value.as_u64().is_some();
+    matches!(fields.len(), 5 | 6)
+        && text(&fields[0])
+        && count(&fields[1])
+        && count(&fields[2])
+        && (fields[3].is_null() || text(&fields[3]))
+        && text(&fields[4])
+        && (fields.len() == 5 || text(&fields[5]))
+}
+
 /// Name the first signature field that differs between `expected` and `stored`.
 ///
 /// Returns `"signature"` when either side is not a JSON array or when only the
@@ -86,7 +111,7 @@ pub fn changed_field(expected: &str, stored: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_field, signature, CHUNK_POLICY};
+    use super::{changed_field, has_expected_format, signature, CHUNK_POLICY};
 
     #[test]
     fn matches_the_reference_signature_bytes() {
@@ -155,5 +180,42 @@ mod tests {
             "source_dir"
         );
         assert_eq!(changed_field(&left, "not-json"), "signature");
+    }
+
+    #[test]
+    fn the_signature_shape_is_the_shape_this_module_writes() {
+        // Every value `signature` can produce passes, whatever the corpus.
+        for source_dir in [None, Some(std::path::Path::new("/tmp/corpus"))] {
+            let stored = signature("any fingerprint", 2200, source_dir);
+            assert!(has_expected_format(&stored), "{stored}");
+        }
+        // Another corpus, chunk target or schema revision is still an index.
+        assert!(has_expected_format(
+            "[\"other\",10000,4,null,\"desktop-sentences-v1\",\"plain-text-default\"]"
+        ));
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_signature_array_is_not_a_signature() {
+        for stored in [
+            "",
+            "my own signature",
+            "notes signature",
+            "{}",
+            "[]",
+            "[\"x\"]",
+            "[\"x\",2200,5,null,\"p\",\"plain-text-default\",\"extra\"]",
+            // Shape violations, one per position.
+            "[1,2200,5,null,\"p\",\"plain-text-default\"]",
+            "[\"x\",\"2200\",5,null,\"p\",\"plain-text-default\"]",
+            "[\"x\",2200,\"5\",null,\"p\",\"plain-text-default\"]",
+            "[\"x\",2200,5,7,\"p\",\"plain-text-default\"]",
+            "[\"x\",2200,5,null,7,\"plain-text-default\"]",
+            "[\"x\",2200,5,null,\"p\",7]",
+            // A negative count is not an integer this module writes.
+            "[\"x\",-1,5,null,\"p\",\"plain-text-default\"]",
+        ] {
+            assert!(!has_expected_format(stored), "{stored}");
+        }
     }
 }

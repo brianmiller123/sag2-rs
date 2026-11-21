@@ -276,12 +276,13 @@ impl CorpusIndex {
     /// Corpus statistics loaded from `index_statistics` at open.
     ///
     /// These are the handle's open-time facts, not a live view: a rebuild of
-    /// another corpus behind this path does not replace them.  Every read that
-    /// scores with them (`retrieve`, `retrieve_rows`, `materialize`) and every
-    /// derived memo (the frequency map, the alias pattern) is refused with
-    /// [`QueryError::IndexReplaced`] once the file no longer matches them, so
-    /// this accessor can only describe a corpus whose rows the handle still
-    /// serves.  Reopen the path to adopt a rebuilt file.
+    /// another corpus behind this path does not replace them, and this accessor
+    /// keeps returning corpus A's numbers after such a rebuild.  It reads no
+    /// row and consults no guard, so it is not refused either.  Every read that
+    /// *scores* with these values (`retrieve`, `retrieve_rows`,
+    /// `materialize`) and every derived memo (the frequency map, the alias
+    /// pattern) is refused with [`QueryError::IndexReplaced`] once the file no
+    /// longer matches them; reopen the path to adopt a rebuilt file.
     pub fn statistics(&self) -> &Statistics {
         &self.statistics
     }

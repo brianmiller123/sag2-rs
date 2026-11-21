@@ -201,6 +201,15 @@ pub fn build(
     // Under half a percent of a one-off build is not worth tens of MiB of
     // peak at either size measured, so SQLite's default cache (~2 MiB) stays.
     db.execute_batch("PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY;")?;
+    // `metadata` is created before the transaction, as it always was: creating it
+    // inside would merge two write transactions into one and change the
+    // artifact's header counters, so a fresh build would no longer be
+    // byte-identical to earlier releases.  Only a drifted `metadata` — an index
+    // whose `signature` column was renamed or dropped — is recreated first, so
+    // the insert below can run.
+    if metadata_needs_recreating(&db)? {
+        db.execute_batch("DROP TABLE metadata")?;
+    }
     db.execute_batch("CREATE TABLE IF NOT EXISTS metadata (signature TEXT NOT NULL)")?;
     let tx = db.transaction()?;
     let contentless = options.source_dir.is_some();
@@ -408,6 +417,9 @@ pub fn build(
     tx.execute("CREATE INDEX chunks_document ON chunks(document_id)", [])?;
     tx.execute("INSERT INTO chunk_fts(chunk_fts) VALUES('optimize')", [])?;
 
+    // A rebuild (or a `--force` write into someone else's database) replaces
+    // the signature row; the delete is what makes the same-shaped `metadata`
+    // table the refusal protects against hold exactly this build's row.
     tx.execute("DELETE FROM metadata", [])?;
     tx.execute("INSERT INTO metadata VALUES(?)", [&expected])?;
     let statistics = load_statistics(
@@ -480,6 +492,30 @@ struct PreparedDocument {
     source_id: String,
     title_tokens: String,
     chunks: Vec<PreparedChunk>,
+}
+
+/// Whether an existing `metadata` table has a schema other than this build's.
+///
+/// A rebuild replaces the index, and a drifted `metadata` (its `signature`
+/// column renamed or dropped) would make the signature insert fail.  Only that
+/// table is dropped and recreated: a missing table and a healthy one keep the
+/// `CREATE TABLE IF NOT EXISTS` path, so a fresh artifact is byte-identical to
+/// earlier releases.
+fn metadata_needs_recreating(db: &Connection) -> Result<bool, rusqlite::Error> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    let mut statement =
+        db.prepare("SELECT name FROM pragma_table_info('metadata') ORDER BY cid")?;
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(columns != ["signature"])
 }
 
 /// Chunk and tokenise one row, returning its insert document (when the row
@@ -664,10 +700,9 @@ fn load_statistics(
         total,
         document_count,
     } = *input;
-    tx.execute(
-        "CREATE TABLE IF NOT EXISTS index_statistics \
-         (signature TEXT PRIMARY KEY, data TEXT NOT NULL)",
-        [],
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS index_statistics;
+         CREATE TABLE index_statistics (signature TEXT PRIMARY KEY, data TEXT NOT NULL);",
     )?;
 
     // `self.frequencies` is the FTS5 `body` document frequency
@@ -773,7 +808,6 @@ fn load_statistics(
     data.insert("diversity_idf", Value::Object(diversity_idf_object));
     data.insert("source_statistics_complete", Value::Bool(contentless));
 
-    tx.execute("DELETE FROM index_statistics", [])?;
     tx.execute(
         "INSERT INTO index_statistics VALUES(?,?)",
         rusqlite::params![signature, compact_json(&Value::Object(data))],
@@ -819,12 +853,10 @@ fn write_rust_metadata(
     profile: Profile,
     dictionary: Option<&str>,
 ) -> Result<(), rusqlite::Error> {
-    tx.execute(
-        "CREATE TABLE IF NOT EXISTS rust_index_metadata \
-         (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-        [],
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS rust_index_metadata;
+         CREATE TABLE rust_index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )?;
-    tx.execute("DELETE FROM rust_index_metadata", [])?;
     let mut rows: Vec<(&str, &str)> = vec![
         ("format_version", crate::open::FORMAT_VERSION_STR),
         ("tokenizer_version", versions.tokenizer_version),

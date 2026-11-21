@@ -51,7 +51,7 @@ use sag2_core::{
 
 use crate::build::{self, BuildError, Document};
 use crate::pool::{QueryOptions, QueryPool};
-use crate::signature::{changed_field, signature, CHUNK_POLICY};
+use crate::signature::{changed_field, has_expected_format, signature, CHUNK_POLICY};
 use crate::statistics::{self, Statistics, StatisticsError};
 use crate::CorpusIndex;
 
@@ -229,6 +229,12 @@ pub struct IndexOptions {
     /// `--output` would otherwise add a whole index inside the user's database
     /// and replace a same-shaped `metadata` row.  Set this to accept that
     /// deliberately.
+    ///
+    /// This is not the switch for a drifted index: a file that proves it is
+    /// this build's (its signature shape or its `rust_index_metadata` keys) but
+    /// whose tables changed is rebuilt under a rebuild policy, and only
+    /// [`RebuildPolicy::Strict`] reports [`OpenError::SchemaDrift`].  `force`
+    /// means "someone else's file", drift means "our file, wrong schema".
     pub force: bool,
 }
 
@@ -298,6 +304,12 @@ pub enum RebuildReason {
     /// A sibling rollback journal is hot: an interrupted transaction left the
     /// file mid-write, and only a write-capable open can roll it back.
     HotJournal,
+    /// The file is this build's index, but its tables are not the schema this
+    /// build reads (a column was renamed or dropped, or a core table is
+    /// missing).  A rebuild recreates the tables this build reads, so the drift
+    /// is repaired instead of demanding `IndexOptions::force` — which is for
+    /// databases this build does not own.
+    SchemaDrift,
 }
 
 /// The observable outcome of [`open`].
@@ -416,15 +428,33 @@ pub enum OpenError {
     /// [`CorpusIndex::open`] refuses unless
     /// [`IndexOptions::force`](crate::IndexOptions::force) says to write there
     /// deliberately.  Ownership is proved positively: the file must consist of
-    /// sag2 tables, carry `metadata`, `chunks`, `chunk_fts` and
-    /// `index_statistics` with the columns this build writes, and (for a file
-    /// with a hot journal) recover to such a schema on a private copy.  A file
-    /// with no tables at all is an empty database and is accepted.  The file is
-    /// left byte-identical.
+    /// sag2 tables and SQLite's own bookkeeping (`sqlite_*`, which `ANALYZE`
+    /// writes), prove sag2 origin (a well-shaped `metadata.signature` or this
+    /// build's `rust_index_metadata` keys), and carry `metadata`, `chunks`,
+    /// `chunk_fts` and `index_statistics` with the columns this build writes.
+    /// A file that proves origin but whose columns drifted is **not** this
+    /// error — it is [`OpenError::SchemaDrift`] under `Strict`, and a rebuild
+    /// otherwise.  A refused hot-journal file is verified on a private copy.  A
+    /// file with no tables at all is an empty database and is accepted.  The
+    /// file is left byte-identical.
     NotAnIndex {
         /// The tables that failed the check, in name order; empty when the
         /// file could not be verified (a hot journal it cannot be recovered
         /// from).
+        tables: Vec<String>,
+    },
+    /// The file is this build's index, but its tables are not the schema this
+    /// build reads (a renamed or dropped column, a missing core table).
+    ///
+    /// Not a foreign database: the provenance proves the file is an index, and
+    /// a rebuild recreates every table this build reads.  Only
+    /// [`RebuildPolicy::Strict`] — the policy that never writes — reports this
+    /// instead of rebuilding; [`RebuildPolicy::OnCorpusChange`] and
+    /// [`RebuildPolicy::Always`] replace the drifted tables and report
+    /// [`RebuildReason::SchemaDrift`] in [`OpenOutcome::rebuilt`].
+    SchemaDrift {
+        /// The core tables that are missing and the other tables whose columns
+        /// differ.
         tables: Vec<String>,
     },
     /// The file behind a live handle was rebuilt as another index.
@@ -434,8 +464,12 @@ pub enum OpenError {
     /// validated at open, so the rows and the cached statistics would describe
     /// different corpora.  Reopen the path.
     IndexReplaced {
-        /// The persisted fact that changed (`fingerprint`, a
-        /// `rust_index_metadata` key, or `index_statistics`).
+        /// The persisted fact that changed, in the same vocabulary as
+        /// [`QueryError::IndexReplaced`](crate::QueryError::IndexReplaced): a
+        /// `metadata.signature` component (`fingerprint`, `chunk_chars`,
+        /// `index_schema`, `source_dir`, `chunk_policy`,
+        /// `plain_text_default`), `signature`, `rust_index_metadata` or
+        /// `rust_index_metadata.<key>`, or `index_statistics`.
         field: String,
     },
     /// Building from the corpus failed.
@@ -551,6 +585,14 @@ impl std::fmt::Display for OpenError {
                  or --force to override",
                 tables.join(", ")
             ),
+            OpenError::SchemaDrift { tables } => write!(
+                formatter,
+                "the index is this build's, but its tables are not the schema \
+                 this build reads (tables: {}); refusing to write under \
+                 RebuildPolicy::Strict, rebuild it under OnCorpusChange or \
+                 Always",
+                tables.join(", ")
+            ),
             OpenError::IndexReplaced { field } => write!(
                 formatter,
                 "the index was rebuilt while this handle was open: {field} \
@@ -625,19 +667,25 @@ pub struct ExistingIndex {
     /// Every `sqlite_master` table.
     ///
     /// This is the evidence the build's ownership check reads: a file is a
-    /// sag2 index only if every table is a sag2 table, the core tables are
-    /// present and their columns match (see [`CorpusIndex::open`]).  Empty for
-    /// a missing file and when a hot journal short-circuits [`inspect`]: the
-    /// file is mid-write and cannot be read without writing, so ownership for
-    /// such a file is proved on a recovered copy instead.
+    /// sag2 index only if every table is a sag2 table or SQLite's own
+    /// bookkeeping (`sqlite_*`, which `ANALYZE` writes), its provenance proves
+    /// sag2 origin, and the core tables have the columns this build reads (see
+    /// [`CorpusIndex::open`]).  Empty for a missing file and when a hot journal
+    /// short-circuits [`inspect`]: the file is mid-write and cannot be read
+    /// without writing, so ownership for such a file is proved on a recovered
+    /// copy instead.
     pub tables: BTreeSet<String>,
 }
 
 /// Whether `name` is a table of the sag2 schema, or SQLite's own bookkeeping.
 ///
 /// `chunk_fts` is an FTS5 table and brings its `chunk_fts_data`, `_idx`,
-/// `_content`, `_docsize` and `_config` shadow tables; `sqlite_sequence` is
-/// SQLite's own rowid counter.
+/// `_content`, `_docsize` and `_config` shadow tables.  SQLite reserves the
+/// `sqlite_` prefix for itself — `CREATE TABLE sqlite_stat1 …` fails with
+/// "object name reserved for internal use" — so a table with that prefix is
+/// always SQLite's: `sqlite_sequence` (the rowid counter) and the `sqlite_stat*`
+/// tables `ANALYZE`/`PRAGMA optimize` write.  A user table cannot hide behind
+/// one, and an analyzed index stays this build's.
 fn is_index_table(name: &str) -> bool {
     matches!(
         name,
@@ -647,8 +695,8 @@ fn is_index_table(name: &str) -> bool {
             | "source_files"
             | "index_statistics"
             | "rust_index_metadata"
-            | "sqlite_sequence"
     ) || name.starts_with("chunk_fts_")
+        || name.starts_with("sqlite_")
 }
 
 /// `chunks` columns for a materialised index (`build::build`).
@@ -708,20 +756,93 @@ fn has_index_columns(table: &str, columns: &[String]) -> bool {
     }
 }
 
-/// The tables that keep `path` from being a sag2 index; empty when it is one.
+/// The columns of `table`, in declaration order.
+fn table_columns(db: &Connection, table: &str) -> Result<Vec<String>, rusqlite::Error> {
+    let mut statement = db.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?;
+    let columns: Vec<String> = statement
+        .query_map([table], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(columns)
+}
+
+/// Whether the persisted provenance proves `path` was built as a sag2 index.
 ///
-/// Ownership is proved **positively**, not by rejecting unknown names: the file
-/// must consist only of sag2 tables, carry the four core tables, and have each
-/// core table's columns equal to the schema this build reads and writes.  A
-/// user database whose only table is called `metadata` (or `chunks`) therefore
-/// fails here — every name it has is a sag2 name — instead of being accepted
-/// and having its `metadata` row replaced by a build.
+/// Table names alone cannot: SQLite lets a user create a table called
+/// `metadata`.  Two facts are proof, and either is enough:
+///
+/// * `metadata.signature` has the signature *shape* ([`signature`]'s array).
+///   Both this build and the reference write it (`sag2.py:211-220`), so a
+///   Python-built index proves origin this way;
+/// * `rust_index_metadata.format_version` exists — only this build writes that
+///   key set.
+///
+/// The second keeps a real index whose `metadata` column drifted repairable: a
+/// rebuild recreates `metadata`, but the drift has to be proved ours first.
+fn proves_sag2(signature: Option<&str>, rust_metadata: Option<&BTreeMap<String, String>>) -> bool {
+    signature.is_some_and(has_expected_format)
+        || rust_metadata.is_some_and(|metadata| metadata.contains_key("format_version"))
+}
+
+/// What the ownership check concluded about an existing file.
+enum Ownership {
+    /// An empty database, or a sag2 index with the schema this build reads.
+    Owned,
+    /// A file this build does not own: a foreign database, or a hot file whose
+    /// schema could not be recovered and verified (empty `tables`).  Writing
+    /// there is refused.
+    Foreign(Vec<String>),
+    /// A proven sag2 index whose tables are not the schema this build reads: a
+    /// column was renamed or dropped, or a core table is missing.  A rebuild
+    /// recreates every table this build reads, so this is repairable — it is not
+    /// someone else's data.
+    Drift(Vec<String>),
+}
+
+/// The ownership verdict for an existing file.
+///
+/// A hot journal short-circuits [`inspect`]'s table list — the file is mid-write
+/// and rolling the journal back is itself a write — so the verdict for such a
+/// file is taken on a private copy (see [`recovered_ownership`]).
+fn ownership(path: &Path, existing: &ExistingIndex) -> Result<Ownership, OpenError> {
+    if existing.hot_journal.is_some() {
+        return Ok(recovered_ownership(path));
+    }
+    ownership_of(
+        path,
+        &existing.tables,
+        existing.signature.as_deref(),
+        existing.rust_metadata.as_ref(),
+    )
+}
+
+/// The ownership verdict for a table list, its provenance and its columns.
+///
+/// Ownership is proved **positively**, not by rejecting unknown names, and the
+/// three answers are kept apart because the remedies differ:
+///
+/// 1. A table whose name is neither a sag2 table nor SQLite's own bookkeeping
+///    (`sqlite_*`) means the file is a user database.  That is refused whatever
+///    its content: writing there would add the sag2 tables inside it.
+/// 2. A file made only of sag2 names but without proven origin is the
+///    accidental shape (a user table called `metadata`, or four forged tables
+///    with a signature that is not a signature).  It is refused, naming its own
+///    tables as the evidence.
+/// 3. A file that proves origin but whose tables are not the schema this build
+///    reads is **drift on a real index**: the schema changed under the index
+///    (a renamed or dropped column, a missing core table), and a rebuild
+///    repairs it.  [`CorpusIndex::open`] rebuilds instead of demanding
+///    `IndexOptions::force`, which is for other people's databases.
 ///
 /// A file with no tables at all is an empty SQLite database: there is nothing
 /// to replace, so a build may use it.
-fn not_an_index(path: &Path, tables: &BTreeSet<String>) -> Result<Vec<String>, OpenError> {
+fn ownership_of(
+    path: &Path,
+    tables: &BTreeSet<String>,
+    signature: Option<&str>,
+    rust_metadata: Option<&BTreeMap<String, String>>,
+) -> Result<Ownership, OpenError> {
     if tables.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Ownership::Owned);
     }
     let foreign: Vec<String> = tables
         .iter()
@@ -729,37 +850,35 @@ fn not_an_index(path: &Path, tables: &BTreeSet<String>) -> Result<Vec<String>, O
         .cloned()
         .collect();
     if !foreign.is_empty() {
-        return Ok(foreign);
+        return Ok(Ownership::Foreign(foreign));
     }
-    if CORE_TABLES.iter().any(|name| !tables.contains(*name)) {
-        // Our names without our schema: the file's own tables are the evidence.
-        return Ok(tables.iter().cloned().collect());
+    if !proves_sag2(signature, rust_metadata) {
+        // Our names without our provenance.  When the core shape is complete
+        // the missing proof is the `metadata` row itself; otherwise the file's
+        // own tables are the evidence.
+        let complete = CORE_TABLES.iter().all(|name| tables.contains(*name));
+        return Ok(Ownership::Foreign(if complete {
+            vec!["metadata".to_owned()]
+        } else {
+            tables.iter().cloned().collect()
+        }));
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut drifted: Vec<String> = CORE_TABLES
+        .iter()
+        .filter(|name| !tables.contains(**name))
+        .map(|name| (*name).to_owned())
+        .collect();
     for table in tables {
-        let mut statement = db.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?;
-        let columns: Vec<String> = statement
-            .query_map([table], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        if !has_index_columns(table, &columns) {
-            return Ok(vec![table.clone()]);
+        if !has_index_columns(table, &table_columns(&db, table)?) && !drifted.contains(table) {
+            drifted.push(table.clone());
         }
     }
-    Ok(Vec::new())
-}
-
-/// The tables that keep an existing file from being a sag2 index, or `None`
-/// when it is one.
-///
-/// A hot journal short-circuits [`inspect`]'s table list — the file is mid-write
-/// and rolling the journal back is itself a write — so the verdict for such a
-/// file is taken on a private copy (see [`hot_journal_verdict`]).  An empty
-/// table list means "could not be verified", which is also a refusal.
-fn refusal_for(path: &Path, existing: &ExistingIndex) -> Result<Option<Vec<String>>, OpenError> {
-    if existing.hot_journal.is_some() {
-        return Ok(hot_journal_verdict(path));
+    if drifted.is_empty() {
+        Ok(Ownership::Owned)
+    } else {
+        Ok(Ownership::Drift(drifted))
     }
-    not_an_index(path, &existing.tables).map(|tables| (!tables.is_empty()).then_some(tables))
 }
 
 /// The ownership verdict for a file whose journal is hot.
@@ -772,8 +891,9 @@ fn refusal_for(path: &Path, existing: &ExistingIndex) -> Result<Option<Vec<Strin
 /// a hot journal beside it.
 ///
 /// A copy that cannot be made or recovered fails closed
-/// (`Some(vec![])`: "could not be verified") rather than risking the write.
-fn hot_journal_verdict(path: &Path) -> Option<Vec<String>> {
+/// (`Ownership::Foreign(vec![])`: "could not be verified") rather than risking
+/// the write.
+fn recovered_ownership(path: &Path) -> Ownership {
     let directory = std::env::temp_dir().join(format!(
         "sag2-index-verify-{}-{}",
         std::process::id(),
@@ -783,7 +903,7 @@ fn hot_journal_verdict(path: &Path) -> Option<Vec<String>> {
     // Every failure here is "could not verify": the file is refused, not
     // written.  A path-specific I/O error would add nothing a caller could act
     // on (a clean rebuild into the same index stays the remedy).
-    let verdict = (|| -> Option<Vec<String>> {
+    let verdict = (|| -> Option<Ownership> {
         std::fs::create_dir(&directory).ok()?;
         std::fs::copy(path, &copy).ok()?;
         std::fs::copy(journal_path(path), journal_path(&copy)).ok()?;
@@ -795,13 +915,20 @@ fn hot_journal_verdict(path: &Path) -> Option<Vec<String>> {
             db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").ok()?;
         }
         let facts = read_index_facts(&copy).ok()?;
-        not_an_index(&copy, &facts.tables).ok()
+        ownership_of(
+            &copy,
+            &facts.tables,
+            facts.signature.as_deref(),
+            facts.rust_metadata.as_ref(),
+        )
+        .ok()
     })();
     let _ = std::fs::remove_dir_all(&directory);
     match verdict {
-        Some(tables) if tables.is_empty() => None,
-        Some(tables) => Some(tables),
-        None => Some(Vec::new()),
+        Some(Ownership::Owned) => Ownership::Owned,
+        Some(Ownership::Foreign(tables)) => Ownership::Foreign(tables),
+        Some(Ownership::Drift(tables)) => Ownership::Drift(tables),
+        None => Ownership::Foreign(Vec::new()),
     }
 }
 
@@ -1259,7 +1386,14 @@ fn read_index_facts(path: &Path) -> Result<ExistingIndex, OpenError> {
     } else {
         false
     };
-    let signature: Option<String> = if has_metadata_row {
+    // A drifted table may be missing the column read below.  That is a fact
+    // about the file — the provenance is unknown and the ownership check names
+    // the table — not a read failure to turn into a bare SQL error.
+    let signature: Option<String> = if has_metadata_row
+        && table_columns(&db, "metadata")?
+            .iter()
+            .any(|column| column == "signature")
+    {
         db.query_row("SELECT signature FROM metadata LIMIT 1", [], |row| {
             row.get(0)
         })
@@ -1267,7 +1401,11 @@ fn read_index_facts(path: &Path) -> Result<ExistingIndex, OpenError> {
     } else {
         None
     };
-    let rust_metadata = if tables.contains("rust_index_metadata") {
+    let rust_metadata = if tables.contains("rust_index_metadata")
+        && has_columns(
+            &table_columns(&db, "rust_index_metadata")?,
+            &["key", "value"],
+        ) {
         Some(rust_metadata_rows(&db)?)
     } else {
         None
@@ -1298,7 +1436,11 @@ fn rust_metadata_rows(db: &Connection) -> Result<BTreeMap<String, String>, rusql
 ///
 /// A decision to build is reported as [`OpenError::BuildUnavailable`]: this
 /// entry point has no corpus, and half-building an index is worse than saying
-/// so.  [`CorpusIndex::open`] is the builder.
+/// so.  [`CorpusIndex::open`] is the builder.  A `Reuse` decision on a file
+/// whose tables drifted from this build's schema is reported as
+/// [`OpenError::SchemaDrift`] for the same reason: reusing it cannot work — the
+/// reader would fail on the first missing column — and this entry point has
+/// nothing to rebuild it from.
 pub fn open(
     path: &Path,
     options: &IndexOptions,
@@ -1314,14 +1456,20 @@ pub fn open(
         options.source_dir.as_deref(),
     );
     let existing = inspect(path)?;
-    match decide_with_dictionary(
+    let decision = decide_with_dictionary(
         options.rebuild,
         &existing,
         &expected,
         &RUNTIME_VERSIONS,
         options.profile,
         dictionary.as_deref().map(DictionaryAnalysis::fingerprint),
-    ) {
+    );
+    if matches!(decision, Decision::Reuse) {
+        if let Ownership::Drift(tables) = ownership(path, &existing)? {
+            return Err(OpenError::SchemaDrift { tables });
+        }
+    }
+    match decision {
         Decision::Reject(error) => Err(error),
         Decision::Build | Decision::Rebuild(_) => Err(OpenError::BuildUnavailable),
         Decision::Reuse => Ok((
@@ -1345,6 +1493,16 @@ impl CorpusIndex {
     /// With `options.source_dir` the index is written (contentless FTS plus
     /// `source_files`), but the P0 reader still refuses the
     /// `start_char`/`end_char` layout with [`OpenError::SourceDirUnsupported`].
+    ///
+    /// Two conditions on an existing file are kept apart.  A database this
+    /// build does not own — a table that is neither sag2's nor SQLite's, or
+    /// sag2 names without proven provenance — is refused with
+    /// [`OpenError::NotAnIndex`] unless [`IndexOptions::force`] accepts the
+    /// write.  A file that *is* this build's index but whose tables drifted
+    /// from the schema this build reads (a renamed or dropped column, a missing
+    /// core table) is rebuilt under a rebuild policy and reported as
+    /// [`RebuildReason::SchemaDrift`]; only [`RebuildPolicy::Strict`], which
+    /// never writes, reports [`OpenError::SchemaDrift`].
     pub fn open(
         path: &Path,
         corpus: &[Document<'_>],
@@ -1361,7 +1519,7 @@ impl CorpusIndex {
             options.source_dir.as_deref(),
         );
         let existing = inspect(path)?;
-        let decision = decide_with_dictionary(
+        let mut decision = decide_with_dictionary(
             options.rebuild,
             &existing,
             &expected,
@@ -1373,14 +1531,33 @@ impl CorpusIndex {
         // the sag2 tables inside the user's database and replaces a same-shaped
         // `metadata` row.  Only the writing decisions are guarded (reusing an
         // index only reads its own tables).  Ownership is proved positively —
-        // sag2 tables only, the core schema present, the columns this build
-        // writes — so a user file whose only table is called `metadata` is
-        // refused; a hot journal is decided on a recovered copy, because the
-        // table list cannot be read from the mid-write file itself and the
-        // original must stay byte-identical either way.
-        if !options.force && matches!(decision, Decision::Build | Decision::Rebuild(_)) {
-            if let Some(tables) = refusal_for(path, &existing)? {
-                return Err(OpenError::NotAnIndex { tables });
+        // sag2 tables and SQLite's own bookkeeping only, proven provenance, the
+        // columns this build reads — so a user file whose only table is called
+        // `metadata` is refused; a hot journal is decided on a recovered copy,
+        // because the table list cannot be read from the mid-write file itself
+        // and the original must stay byte-identical either way.
+        //
+        // A proven index whose schema drifted is not foreign.  The decision
+        // table saw only the signature, so it may have chosen `Reuse`, which
+        // cannot work: the reader would fail on the first missing column.  A
+        // rebuild recreates every table this build reads, so that is what a
+        // rebuild policy does; `Strict` never writes and reports the drift.
+        if !options.force {
+            match ownership(path, &existing)? {
+                Ownership::Foreign(tables)
+                    if matches!(decision, Decision::Build | Decision::Rebuild(_)) =>
+                {
+                    return Err(OpenError::NotAnIndex { tables });
+                }
+                Ownership::Drift(tables) if matches!(decision, Decision::Reuse) => {
+                    decision = match options.rebuild {
+                        RebuildPolicy::Strict => return Err(OpenError::SchemaDrift { tables }),
+                        RebuildPolicy::OnCorpusChange | RebuildPolicy::Always => {
+                            Decision::Rebuild(RebuildReason::SchemaDrift)
+                        }
+                    };
+                }
+                Ownership::Owned | Ownership::Foreign(_) | Ownership::Drift(_) => {}
             }
         }
         // P-8: a build returns the statistics it just wrote, so the read-only

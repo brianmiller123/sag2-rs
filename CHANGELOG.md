@@ -36,8 +36,10 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `std::thread::available_parallelism()` clamped to `1..=8`, or `1` when the
   platform does not report it (`64e67d7`).
 - `ExistingIndex::hot_journal: Option<PathBuf>` — `inspect` reports a live
-  SQLite rollback journal (a journal whose header is SQLite's journal magic)
-  instead of treating the interrupted file as unreadable (`a8054f6`).
+  SQLite rollback journal (classified by SQLite's own one-byte test: any
+  non-zero first byte is hot, `sqlite3.c:63254-63257`; `a8054f6` used the
+  eight-byte journal magic and `073471e` widened it) instead of treating the
+  interrupted file as unreadable (`a8054f6`).
 - `ExistingIndex::tables: BTreeSet<String>` — every `sqlite_master` table of the
   inspected file, the evidence the positive ownership check reads. It is a field
   of a public struct, so a literal spelling every field must add it
@@ -78,6 +80,14 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   committed — and reports this instead of a bare `Sqlite` error, so a caller can
   tell "reopen the path" from "a statement failed" (`073471e`, audit 2026-11-21
   F1).
+- `RebuildReason::SchemaDrift` and `OpenError::SchemaDrift { tables }` — a file
+  that proves it is this build's index but whose tables are not the schema this
+  build reads (a renamed or dropped column, a missing core table). A rebuild
+  policy replaces the drifted tables and reports the reason; only
+  `RebuildPolicy::Strict`, which never writes, returns the error. It is not
+  `OpenError::NotAnIndex`: that one means someone else's database, and only
+  `--force` overrides it (`073471e`, the ownership check audit 2026-11-21 F5
+  added).
 
 ### Changed
 
@@ -164,31 +174,57 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   with corpus A's statistics, frequency memo, alias map and title phrases. The
   refusal is **latched on the pool** and the epoch is committed only with a
   verdict: every later read on every reader keeps refusing until the path is
-  reopened (the first form of the guard assigned the epoch *before* the verdict,
-  so the second call on a connection found an unchanged epoch and served the
-  replaced file), and an identity that cannot be read is retried once, reported
-  as `QueryError::IndexUnreadable`, and leaves the guard armed. The handle's
-  memos are consulted only behind the guard — the frequency map, the open-time
-  statistics and the compiled alias pattern — so `frequency` cannot answer from
-  its memo and `expansion_terms`' memo-only path is checked too. The
-  `IndexReplaced.field` vocabulary is a signature component (`fingerprint`,
-  `chunk_chars`, `index_schema`, `source_dir`, `chunk_policy`,
+  reopened (the first query of a handle whose pool is still cold reports the
+  same refusal as `QueryError::Pool(OpenError::IndexReplaced)`, because it fails
+  while opening its readers), and the first form of the guard assigned the epoch
+  *before* the verdict, so the second call on a connection found an unchanged
+  epoch and served the replaced file. An identity that cannot be read is
+  retried once, reported as `QueryError::IndexUnreadable`, and leaves the guard
+  armed. The handle's memos are consulted only behind the guard — the frequency
+  map, the open-time statistics and the compiled alias pattern — so `frequency`
+  cannot answer from its memo and `expansion_terms`' memo-only path is checked
+  too. The `IndexReplaced.field` vocabulary is a signature component
+  (`fingerprint`, `chunk_chars`, `index_schema`, `source_dir`, `chunk_policy`,
   `plain_text_default`), `signature`, `rust_index_metadata[.<key>]` or
   `index_statistics`; a whole-file swap that lands with an identical 16-byte
   header region is invisible to SQLite's pager epoch and is documented as
   undetectable (`073471e`, audit 2026-11-21 F1).
 - The identity guard costs one snapshot per query, not one per helper call.
   `frequency` and `has_match` were first wrapped in their own read snapshot,
-  which put a `BEGIN` + `PRAGMA data_version` + `ROLLBACK` on every expansion
+  which added a `BEGIN` + `PRAGMA data_version` + `ROLLBACK` to every expansion
   probe: measured on the fixture corpus, `query --max-hops 2` p50 moved 1.516 →
-  1.568 ms (**+3.43 %**, 1.3 % band) from ≈1.6 µs per expansion query, while
-  the two queries that produce no expansion moved 0.0–0.5 µs — so the earlier
-  claim that the unchanged path adds no SQL was false for those two paths. The
-  pool now opens one session per public entry point (`expansion_terms`,
-  `retrieve_expansion`, `retrieve`, the memo-only paths, …): the snapshot is
-  pinned and the identity verified once, then every helper reuses it. Measured
-  after the change: see `reviews/b2l-index-health-and-parity/l1-fix.md`
-  (`073471e`, audit 2026-11-21 F1).
+  1.568 ms (**+3.43 %**, 1.3 % band) — +52 µs across a query's probe burst —
+  while the two queries that produce no expansion moved 0.0–0.5 µs, so the
+  earlier claim that the unchanged path adds no SQL was false for those two
+  paths. The pool now opens one session per public entry point
+  (`expansion_terms`, `retrieve_expansion`, `retrieve`, the memo-only paths, …):
+  the snapshot is pinned and the identity verified once, then every helper
+  reuses it.
+- Measured whole-path result of that hoist, with the revision pair named
+  (`crates/sag2-bench/ab.sh`, fixture corpus, `query --max-hops 2`, `--repeat
+  3`, three invocations per side, `index_workers` **8** and `index_bytes`
+  **135,168** on both sides of every pair): against the intermediate design
+  `b1a7e83..6c8e30f` — the hoist alone — p50 1.578 → 1.101 ms (**−30.2 %**) and
+  qps 632 → 906 (**+43.3 %**); against the L1 base `073471e..6c8e30f` — the net
+  — 1.515 → 1.093 ms (**−27.9 %**) and 657 → 913 (**+38.9 %**). A
+  `6c8e30f..6c8e30f` self-run bounds the run-to-run band at 1.8 % p50 (1.118 vs
+  1.105 ms), and six alternating ABAB invocations per side on one shared index
+  keep the sides disjoint (base 1.503–1.531 ms, head 1.090–1.115 ms), so
+  ordering does not explain the delta.
+- The mechanism is the lock cycle, not the SQL. In `073471e` every
+  `frequency`/`has_match` probe ran in autocommit, so each one re-acquired the
+  database's shared lock and stat-ed `<index>-journal` and `<index>-wal`: a
+  12-query pass issues 5,788 `fcntl` and 3,080 `newfstatat` calls, against 548
+  and 460 once one session covers each entry point's burst. `--max-hops 0`,
+  which stops after the first hop and issues no probes, is the control: 212 vs
+  228 `fcntl`, p50 0.147 vs 0.144 ms. `b1a7e83`'s per-probe explicit transaction
+  is the smaller effect — it keeps one lock but adds the `PRAGMA` and the two
+  transaction statements. The reports are
+  `target/bench-ab/073471e7fb7a..6c8e30f5f554/report.md` and
+  `target/bench-ab/b1a7e8380d06..6c8e30f5f554/report.md` (gitignored;
+  reproducible with `bash crates/sag2-bench/ab.sh <base> <head>`), and the raw
+  syscall counts are in the L1 fix report beside this checkout
+  (`reviews/b2l-index-health-and-parity/l1-fix2.md`, not in this repository).
 - A hot rollback journal is classified the way SQLite classifies it: any
   non-zero first byte is hot, so a header torn to 1..7 bytes (or overwritten by
   a foreign file) reaches the rebuild or the `Strict`
@@ -199,25 +235,49 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 - `build --output notes.db` refuses an existing SQLite database that is not a
   sag2 index instead of creating the index inside the user's file and replacing
   a same-shaped `metadata` row; the file is left byte-identical. Ownership is
-  proved **positively**, not by excluding unknown names: the file must consist
-  of sag2 tables, carry `metadata`, `chunks`, `chunk_fts` and
-  `index_statistics` with the columns this build writes, and — when a hot
-  journal hides the table list, since rolling it back is itself a write —
-  recover to that schema on a private copy, so a user database whose only table
-  is called `metadata` (or `chunks`) is refused as well and a refused hot pair
-  keeps its database *and* journal bytes. Only the writing decisions
-  (`Build`/`Rebuild`) are guarded, a file with no tables is an empty database
-  and is accepted, and `--force` / `IndexOptions::force` accepts the write
-  deliberately (`073471e`, audit 2026-11-21 F5).
+  proved **positively**, not by excluding unknown names, and three answers are
+  kept apart. A table whose name is neither sag2's nor SQLite's own bookkeeping
+  (`sqlite_*`: `sqlite_sequence`, and the `sqlite_stat*` tables `ANALYZE` or
+  `PRAGMA optimize` write — SQLite reserves that prefix, so a user table cannot
+  hide behind one) means a foreign database: refused, `--force` is the override.
+  Sag2 names without proven provenance — a `metadata.signature` of the
+  signature's shape, or this build's `rust_index_metadata.format_version` — are
+  the accidental shape (a user database whose only table is called `metadata`
+  or `chunks`, or four forged tables under a signature that is not a signature)
+  and are refused the same way. A file that proves origin but whose tables are
+  not the schema this build reads is **schema drift on a real index** and is
+  rebuilt instead of refused (`RebuildReason::SchemaDrift`): the build recreates
+  `chunks`, `chunk_fts`, `source_files`, `index_statistics` and
+  `rust_index_metadata` on every build, and `metadata` when its columns drifted,
+  so a renamed or dropped column or a missing core table is repaired rather than
+  sent to `--force`, which is for other people's databases. When a hot journal
+  hides the table list — rolling
+  it back is itself a write — the same verdict is taken on a private recovered
+  copy, so a refused hot pair keeps its database *and* journal bytes. Only the
+  writing decisions (`Build`/`Rebuild`) are guarded, a file with no tables is an
+  empty database and is accepted, and `--force` / `IndexOptions::force` accepts
+  the write deliberately (`073471e`, audit 2026-11-21 F5).
+- A genuine index that has been `ANALYZE`d no longer looks foreign.
+  `ANALYZE` (or an external tool's `PRAGMA optimize`) writes `sqlite_stat1`, a
+  `sqlite_master` table the ownership allowlist did not include, so a real index
+  was refused as `NotAnIndex { tables: ["sqlite_stat1"] }` — and `--rebuild`
+  could not repair that, only `--force`. SQLite reserves the `sqlite_` prefix
+  for its own tables (`CREATE TABLE sqlite_…` is rejected), so every such table
+  is bookkeeping and the check now accepts it: an analyzed index opens, reuses
+  and rebuilds normally. `inspect` also tolerates a drifted provenance table
+  (a renamed `metadata.signature`, or a `rust_index_metadata` without its
+  `key`/`value` columns) instead of failing with a bare SQL error, so the
+  rebuild below can repair it (`073471e`, audit 2026-11-21 F5).
 - A hot rollback journal is recovered instead of surfacing as a read-only pager
-  failure. `inspect` reports `<index>-journal` when it starts with SQLite's
-  journal magic (a zero-length journal from a clean `TRUNCATE`-mode commit is
-  not hot); `RebuildPolicy::OnCorpusChange`/`Always` rebuild and return
+  failure. `inspect` reports `<index>-journal` when its first byte is non-zero —
+  SQLite's own test, one byte rather than the eight-byte magic
+  (`sqlite3.c:63254-63257`; `a8054f6` started with the magic and `073471e`
+  widened it) — and a zero-length journal from a clean `TRUNCATE`-mode commit
+  is not hot; `RebuildPolicy::OnCorpusChange`/`Always` rebuild and return
   `OpenOutcome.rebuilt = Some(RebuildReason::HotJournal)`, while
   `RebuildPolicy::Strict` and the read-only entry points refuse with
   `OpenError::HotJournal { journal }` rather than a bare
-  `SQLITE_READONLY_ROLLBACK` (`a8054f6`). The header test has since been
-  widened to SQLite's one-byte rule (the entry above).
+  `SQLITE_READONLY_ROLLBACK` (`a8054f6`).
 - The build no longer pins `PRAGMA cache_size=-65536` (64 MiB). Both
   measurements kept it out: at 2000 documents it cost +9.69 MiB peak RSS and
   bought nothing (interleaved samples put dropping it 3.6 ms faster at the

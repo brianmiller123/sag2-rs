@@ -145,11 +145,16 @@ pub enum QueryError {
     /// handle.
     ///
     /// The refusal is latched on the handle: once any reader has observed a
-    /// replacement, every later read of this index returns this variant (with
-    /// the first observed field), whatever connection would have served it,
-    /// until the path is reopened.  Handle memos loaded at open (the statistics,
-    /// the frequency map, the alias pattern) are consulted only inside the
-    /// guarded snapshot, so no memo can answer after the corpus moved.
+    /// replacement, every later read through the pool's readers returns this
+    /// variant (with the first observed field), whatever connection would have
+    /// served it, until the path is reopened.  One shape reaches it through the
+    /// pool instead: a handle whose pool is still cold — one a builder entry
+    /// point returned, since a build never queries — fails while opening its
+    /// readers, so its reads return
+    /// [`QueryError::Pool`]`(`[`OpenError::IndexReplaced`](crate::OpenError::IndexReplaced)`)`.
+    /// Handle memos loaded at open (the statistics, the frequency map, the
+    /// alias pattern) are consulted only inside the guarded snapshot, so no
+    /// memo can answer after the corpus moved.
     ///
     /// # `field`
     ///
