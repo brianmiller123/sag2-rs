@@ -116,3 +116,78 @@ jobs:
         run: cargo run --locked -p sag2-cli -- verify --gate C --fixtures search --golden golden/
       - name: Gate D
         run: cargo run --locked -p sag2-cli -- verify --gate D --fixtures tokenizer,chunks,index --golden golden/
+
+  bench-determinism:
+    name: bench determinism (golden)
+    # Ubuntu-only on purpose: the index artifact's bytes are measured on Linux
+    # only, so macOS/Windows would gate on a platform nobody verified
+    # (crates/sag2-bench/README.md).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build the benchmark (release)
+        run: cargo build --release --locked -p sag2-bench
+      - name: three builds of the synthetic corpus, TSV captured
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/bench-determinism"
+          cargo run --release --locked -p sag2-bench -- build \
+            --synthetic docs=2000,words=400,seed=7 \
+            --output "$RUNNER_TEMP/bench-determinism/out" \
+            --repeat 3 --format tsv 2>&1 \
+            | tee "$RUNNER_TEMP/bench-determinism/build.tsv"
+      # Only machine-independent values are gated: the DETERMINISM verdict and
+      # the counts/bytes in the golden. wall_ms and rss_* stay in the artifact,
+      # never compared. `# index_workers` is deliberately absent from the
+      # golden because it follows the runner's core count.
+      - name: compare against the checked-in golden
+        run: |
+          set -euo pipefail
+          golden=crates/sag2-bench/golden/synthetic-2000.tsv
+          actual="$RUNNER_TEMP/bench-determinism/build.tsv"
+          test -s "$actual" || { echo "no TSV captured from the run"; exit 1; }
+          awk '
+            FNR == NR {
+              if ($0 == "metric\trepeat\tvalue") { headers[++hn] = $0; next }
+              if ($0 ~ /^#/) { headers[++hn] = $0; next }
+              if ($0 == "") next
+              want[$1 "\t" $2] = $3
+              keys[++kn] = $1 "\t" $2
+              next
+            }
+            {
+              blob = blob "\n" $0
+              if ($0 ~ /^DETERMINISM: OK/) verdict = 1
+              act[$1 "\t" $2] = $3
+            }
+            END {
+              failed = 0
+              if (!verdict) { print "MISSING: DETERMINISM: OK"; failed = 1 }
+              for (i = 1; i <= hn; i++)
+                if (!index(blob, "\n" headers[i] "\n")) {
+                  printf "MISSING header line: %s\n", headers[i]
+                  failed = 1
+                }
+              for (i = 1; i <= kn; i++) {
+                k = keys[i]
+                if (!(k in act)) {
+                  printf "MISSING metric: %s\n", k
+                  failed = 1
+                } else if (act[k] != want[k]) {
+                  printf "DRIFT %s: golden %s, run %s\n", k, want[k], act[k]
+                  failed = 1
+                }
+              }
+              if (failed) { print "GOLDEN: FAIL"; exit 1 }
+              printf "GOLDEN: OK (%d metrics, %d header lines)\n", kn, hn
+            }
+          ' "$golden" "$actual"
+      - name: keep the TSV for diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-determinism-tsv
+          path: ${{ runner.temp }}/bench-determinism/build.tsv
+          if-no-files-found: error

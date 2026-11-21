@@ -73,10 +73,11 @@ exact `Hit.title` values instead.
   never machines.
 - **No page-cache control, no CPU pinning, no isolation.** These are the
   caller's job (`taskset`, a quiet machine). The harness reports what it saw.
-- **No latency assertions and no CI gating.** Wall clock on a shared machine
-  moves by tens of percent between runs; a threshold would encode the machine,
-  not the code. Only the deterministic quantities (counts, bytes, metric maths)
-  are assertable, and only those are asserted in tests.
+- **No latency assertions and no timing thresholds.** Wall clock on a shared
+  machine moves by tens of percent between runs; a threshold would encode the
+  machine, not the code. Only the deterministic quantities (counts, bytes,
+  metric maths) are assertable — in tests, and in the CI gate below that
+  compares them against a checked-in golden.
 - **No single published number.** A lone timing is not a result. Protocol:
   discard one warmup pass, collect the `--repeat` measured samples — `--repeat`
   counts the warmup, so the default `--repeat 3` yields **two** — and report
@@ -86,6 +87,58 @@ exact `Hit.title` values instead.
   `1.0 - i/n` and makes no model call. `R@k` under it measures the search loop's
   ordering, not retrieval quality. `judge_candidates` (how many candidates were
   scored) is the honest judge-path counter; token and batch totals are not.
+
+## CI determinism gate
+
+The `bench-determinism` job in `.github/workflows/ci.yml` runs this on every
+push to `main` and every pull request:
+
+```bash
+cargo run --release --locked -p sag2-bench -- build \
+  --synthetic docs=2000,words=400,seed=7 \
+  --output "$RUNNER_TEMP/bench-determinism/out" --repeat 3 --format tsv
+```
+
+and compares the TSV against `golden/synthetic-2000.tsv`: the header lines the
+golden lists, and its deterministic metric rows. The job passes only when the
+run prints `DETERMINISM: OK` (the harness already exits `3` when a rebuild
+disagrees with its own warmup) **and** every gated row matches the golden:
+
+| metric | repeat | golden |
+|---|---|---|
+| `documents` | warmup, r1, r2 | `2000` |
+| `chunks` | warmup, r1, r2 | `2000` |
+| `freq_keys` | warmup, r1, r2 | `2011` |
+| `index_bytes` | warmup, r1, r2 | `20938752` |
+| `wall_ms` | `summary_n` | `2` (`--repeat 3` is one warmup + two measured samples) |
+
+Every gated row is machine-independent: counts, a byte size the code fixes,
+and a repeat count. `wall_ms`, `rss_peak_kib` and
+`rss_hwm_growth_kib` are printed and kept in the job's
+`bench-determinism-tsv` artifact, never compared — they describe the runner,
+not the index. `# index_workers` is printed by the run but absent from the
+golden for the same reason: it follows the runner's core count.
+
+**A deliberate index-format change updates the golden in the same commit.**
+Anything that changes the bytes the build writes — the index writer, the
+chunking default, the profile table — changes `index_bytes`, and usually the
+counts with it. `golden/synthetic-2000.tsv` *is* the record of the current
+format, so the commit that changes the format is the commit that moves the
+golden. To refresh it, run the command above and copy the header lines plus
+the `documents` / `chunks` / `freq_keys` / `index_bytes` / `wall_ms summary_n`
+rows; never copy `wall_ms` samples or `rss_*`. Copy them verbatim: the golden
+is a subset of the tool's own TSV, so a hand-written comment inside it would be
+reported as a missing line. A golden left behind turns every
+later pull request red for a change that was already accepted, and a golden
+edited to match an *accidental* drift deletes the regression test — if the
+drift was not intended, fix the code, not the golden.
+
+**Ubuntu-only, deliberately.** The job runs on `ubuntu-latest` alone: the
+artifact's `index_bytes` has only been measured on Linux, macOS and Windows
+artifact bytes are unverified, and gating on them would assert a platform
+nobody measured. The job is a format/intent gate for the platform the golden
+was taken on, not a cross-platform guarantee — the workspace tests still cover
+the other two operating systems.
 
 ## Why zero dependencies, and why no library counters
 
@@ -285,4 +338,7 @@ preparation failed, `5` a benchmark command failed or its output is incomplete,
 ```bash
 cargo test --offline -p sag2-bench          # metric maths, recall fixture, determinism
 bash crates/sag2-bench/ab.sh <base> <head>  # numbers in target/bench-ab/<base12>..<head12>/report.md
+# the CI gate's own command, locally (`--offline` where the registry is vendored):
+cargo run --release --offline -p sag2-bench -- build \
+  --synthetic docs=2000,words=400,seed=7 --output target/bench-ci --repeat 3
 ```

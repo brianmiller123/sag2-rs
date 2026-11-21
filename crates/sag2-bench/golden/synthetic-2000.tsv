@@ -1,0 +1,20 @@
+# sag2-bench build
+# corpus: synthetic docs=2000 words=400 seed=7
+# fingerprint: synthetic:docs=2000,words=400,seed=7
+# profile: sag2-zh-v1
+# chunk_chars: 2200
+# repeat: 3
+metric	repeat	value
+documents	warmup	2000
+chunks	warmup	2000
+freq_keys	warmup	2011
+index_bytes	warmup	20938752
+documents	r1	2000
+chunks	r1	2000
+freq_keys	r1	2011
+index_bytes	r1	20938752
+documents	r2	2000
+chunks	r2	2000
+freq_keys	r2	2011
+index_bytes	r2	20938752
+wall_ms	summary_n	2
