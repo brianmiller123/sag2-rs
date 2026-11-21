@@ -72,7 +72,7 @@ const BUILD_USAGE: &str =
                 [--index-workers N] [--keep] [--force] [--format tsv|md]\n\n\
 Each repeat builds into <output>/r<i> with RebuildPolicy::Always.  Repeat 0 is\n\
 warmup: it is reported but excluded from the summary.  Defaults: --repeat 3,\n\
---profile sag2-zh-v1, --index-workers <available parallelism capped at 8>,\n\
+--profile sag2-zh-v1, --index-workers <available parallelism capped at 16>,\n\
 --format tsv.  --force lets a build write into a database that is not a sag2\n\
 index; without it such a file is refused.  TSV lines starting with\n\
 `#` are metadata; the body has the columns metric, repeat, value.\n\n\

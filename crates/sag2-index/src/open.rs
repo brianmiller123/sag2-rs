@@ -170,22 +170,26 @@ pub enum RebuildPolicy {
 }
 
 /// The default [`IndexOptions::index_workers`]: the machine's available
-/// parallelism, clamped to `1..=8`.
+/// parallelism, clamped to `1..=16`.
 ///
 /// Chunking and tokenising in parallel changes no inserted row — the artifact
 /// is byte-identical for every worker count (design §2.5) — so this is a
 /// throughput knob, not a format one.  On the 8000-document corpus the measured
-/// speedup is 1.00× / 1.84× / 3.15× / 4.55× at 1 / 2 / 4 / 8 workers.  Eight is
-/// the largest count measured; beyond it the serial insert, `CREATE INDEX`,
-/// `optimize` and statistics phases dominate, and every extra worker still
-/// costs about 1.0 MiB of peak RSS overall (0.7 MiB at the 4→8 margin) — so
-/// the clamp stops at the edge of the measured range instead of guessing.  An
-/// explicit count still overrides.
+/// speedup is 1.00× / 1.84× / 3.15× / 4.55× at 1 / 2 / 4 / 8 workers.  Above
+/// eight, 12 and 16 workers build in 2,649 ms and 2,373 ms against 2,791 ms at
+/// eight (median of two measured samples, 16 CPUs), and 24 / 32 workers regress
+/// to 2,444 ms / 2,453 ms as the oversubscribed threads contend.  The serial
+/// insert, `CREATE INDEX`, `optimize` and statistics phases bound what the
+/// preparation threads can recover, and every extra worker costs about
+/// 1.0 MiB of peak RSS (0.83 MiB per worker over the 8→16 margin), so the clamp
+/// stops at the measured knee — 16 is the logical CPU count that knee sits on —
+/// instead of with the parallelism the machine reports.  An explicit count
+/// still overrides.
 pub fn default_index_workers() -> usize {
     std::thread::available_parallelism()
         .map(|parallelism| parallelism.get())
         .unwrap_or(1)
-        .clamp(1, 8)
+        .clamp(1, 16)
 }
 
 /// Options for [`open`].
@@ -195,7 +199,7 @@ pub struct IndexOptions {
     pub chunk_chars: usize,
     /// `index_workers` (`sag2.py:196`): documents are chunked and tokenised in
     /// this many threads.  Defaults to [`default_index_workers`] (available
-    /// parallelism clamped to `1..=8`).  The inserted rows are byte-identical
+    /// parallelism clamped to `1..=16`).  The inserted rows are byte-identical
     /// for every value (design §2.5), so this is a throughput knob, not a
     /// format one.
     pub index_workers: usize,

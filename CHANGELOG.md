@@ -116,7 +116,9 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   (`52d7f22`).
 - `default_index_workers()` — the default for `IndexOptions::index_workers`:
   `std::thread::available_parallelism()` clamped to `1..=8`, or `1` when the
-  platform does not report it (`64e67d7`).
+  platform does not report it (`64e67d7`). The clamp moved to `1..=16` once
+  9–32 workers were measured — see the `default_index_workers()` entry under
+  *Changed*.
 - `ExistingIndex::hot_journal: Option<PathBuf>` — `inspect` reports a live
   SQLite rollback journal (classified by SQLite's own one-byte test: any
   non-zero first byte is hot, `sqlite3.c:63254-63257`; `a8054f6` used the
@@ -176,6 +178,21 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Changed
 
+- `default_index_workers()` clamps at 16 instead of 8 (`1..=16`). The
+  8000-document corpus (`docs=8000,words=400,seed=7`, `chunk_chars=2200`)
+  builds in 2,791 ms at 8 workers and 2,373 ms at 16 (median of two measured
+  samples, 16 logical CPUs, **−15.0%**), for 123,948 → 130,712 KiB peak RSS
+  (**+6,764 KiB = +6.6 MiB**); 24 / 32 workers regress to 2,444 ms / 2,453 ms,
+  so the clamp stops at the measured knee rather than following the reported
+  parallelism. Every worker count in 8 / 10 / 12 / 16 / 24 / 32 built the same
+  artifact — `documents=8000 chunks=8000 freq_keys=2011 index_bytes=73007104`,
+  `DETERMINISM: OK`, whole-file `sha256` `dddbc75a…92c931` — so the default is
+  a throughput setting only. The 1.00× / 1.84× / 3.15× / 4.55× curve at
+  1 / 2 / 4 / 8 workers (`64e67d7`) is the old-default measurement, taken when
+  eight was the clamp and the largest count ever sampled. Recorded measurement
+  (in the `sag2` harness workspace next to this checkout, not in this
+  repository): `plans/index-workers-sweep.md` and
+  `reviews/index-workers-sweep/sweep.md`.
 - The query-result differential compares error *identity* instead of treating a
   two-sided error as agreement, so a port error is always a `query.error`
   divergence unless both sides failed with the same class and stable detail; it
@@ -213,13 +230,15 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   saturates the binding at `i64::MAX` and bounds the interleave by the longest
   per-term list, so a `usize::MAX` limit terminates with the real row set.
 - `IndexOptions::index_workers` defaults to the available parallelism clamped
-  to `1..=8` instead of `1` (`64e67d7`). Throughput only: the 8000-document
+  to `1..=8` instead of `1` (`64e67d7`; the clamp is now `1..=16` — see the
+  *Changed* entry). Throughput only: the 8000-document
   corpus (`docs=8000,words=400,seed=7`) builds 12,891.4 → 2,769.8 ms (median
-  of 2 measured samples, **4.65×**) at the default (8 on that machine) versus
-  `--index-workers 1`, for 116,308 → 123,268 KiB peak RSS, and every kept and
-  per-repeat artifact is the same whole-file `sha256` (`dddbc75a…`). The
+  of 2 measured samples, **4.65×**) at the then-default (8 on that machine)
+  versus `--index-workers 1`, for 116,308 → 123,268 KiB peak RSS, and every kept
+  and per-repeat artifact is the same whole-file `sha256` (`dddbc75a…`). The
   per-worker curve on the same corpus is 1.00× / 1.84× / 3.15× / 4.55× at
-  1 / 2 / 4 / 8 workers (`64e67d7`, doc comment of `default_index_workers`).
+  1 / 2 / 4 / 8 workers — the **old-value-8 measurement**, made before 9–32
+  were sampled (`64e67d7`, doc comment of `default_index_workers`).
   Recorded measurement (in the `sag2` harness workspace next to this
   checkout, not in this repository): `plans/b2i-index-workers-default.md` and
   `reviews/b2i-index-workers-default/i1.md`.

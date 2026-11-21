@@ -419,7 +419,7 @@ missing key writes the row position, an explicit `"idx": null` writes `"None"`,
 and a present string is split at its last `_`.  `--output` and `--index` name a
 file; a directory is reported as `is a directory` rather than SQLite's opaque
 `disk I/O error`.  `--index-workers <n>`
-(default: the machine's available parallelism, capped at 8) sets how many
+(default: the machine's available parallelism, capped at 16) sets how many
 workers chunk and tokenise the corpus; it is
 throughput-only, not an analysis option: Gate C builds the same golden corpus at
 `index_workers` 1 and 4 and compares the payload bytes and returned candidates,
