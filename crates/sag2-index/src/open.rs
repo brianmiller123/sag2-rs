@@ -231,10 +231,11 @@ pub struct IndexOptions {
     /// deliberately.
     ///
     /// This is not the switch for a drifted index: a file that proves it is
-    /// this build's (its signature shape or its `rust_index_metadata` keys) but
-    /// whose tables changed is rebuilt under a rebuild policy, and only
-    /// [`RebuildPolicy::Strict`] reports [`OpenError::SchemaDrift`].  `force`
-    /// means "someone else's file", drift means "our file, wrong schema".
+    /// this build's but whose tables changed is rebuilt under a rebuild policy,
+    /// and only [`RebuildPolicy::Strict`] reports [`OpenError::SchemaDrift`].
+    /// `force` means "someone else's file", drift means "our file, wrong
+    /// schema"; it overrides only the refusal of a foreign file and never
+    /// suppresses the drift verdict.
     pub force: bool,
 }
 
@@ -308,7 +309,9 @@ pub enum RebuildReason {
     /// build reads (a column was renamed or dropped, or a core table is
     /// missing).  A rebuild recreates the tables this build reads, so the drift
     /// is repaired instead of demanding `IndexOptions::force` — which is for
-    /// databases this build does not own.
+    /// databases this build does not own.  Reported when the decision table
+    /// chose `Reuse`; `Always` reports `CompiledIn` because it rebuilds every
+    /// file regardless of its schema.
     SchemaDrift,
 }
 
@@ -429,14 +432,15 @@ pub enum OpenError {
     /// [`IndexOptions::force`](crate::IndexOptions::force) says to write there
     /// deliberately.  Ownership is proved positively: the file must consist of
     /// sag2 tables and SQLite's own bookkeeping (`sqlite_*`, which `ANALYZE`
-    /// writes), prove sag2 origin (a well-shaped `metadata.signature` or this
-    /// build's `rust_index_metadata` keys), and carry `metadata`, `chunks`,
-    /// `chunk_fts` and `index_statistics` with the columns this build writes.
-    /// A file that proves origin but whose columns drifted is **not** this
-    /// error — it is [`OpenError::SchemaDrift`] under `Strict`, and a rebuild
-    /// otherwise.  A refused hot-journal file is verified on a private copy.  A
-    /// file with no tables at all is an empty database and is accepted.  The
-    /// file is left byte-identical.
+    /// writes), and prove sag2 origin — a `metadata.signature` of the
+    /// signature's shape *on a file that still has the four core tables*, or
+    /// this build's `rust_index_metadata.format_version` when one is missing.
+    /// A lone `metadata` table holding an array of the right types is the
+    /// accidental shape, not an index.  A file that proves origin but whose
+    /// columns drifted is **not** this error — it is [`OpenError::SchemaDrift`]
+    /// under `Strict`, and a rebuild otherwise.  A refused hot-journal file is
+    /// verified on a private copy.  A file with no tables at all is an empty
+    /// database and is accepted.  The file is left byte-identical.
     NotAnIndex {
         /// The tables that failed the check, in name order; empty when the
         /// file could not be verified (a hot journal it cannot be recovered
@@ -447,11 +451,19 @@ pub enum OpenError {
     /// build reads (a renamed or dropped column, a missing core table).
     ///
     /// Not a foreign database: the provenance proves the file is an index, and
-    /// a rebuild recreates every table this build reads.  Only
-    /// [`RebuildPolicy::Strict`] — the policy that never writes — reports this
-    /// instead of rebuilding; [`RebuildPolicy::OnCorpusChange`] and
-    /// [`RebuildPolicy::Always`] replace the drifted tables and report
-    /// [`RebuildReason::SchemaDrift`] in [`OpenOutcome::rebuilt`].
+    /// a rebuild recreates every table this build reads.
+    ///
+    /// [`RebuildPolicy::Strict`] — the policy that never writes — and the
+    /// read-only [`open`] report this instead of rebuilding.  A builder with
+    /// [`RebuildPolicy::OnCorpusChange`] rebuilds instead and reports
+    /// [`RebuildReason::SchemaDrift`] in [`OpenOutcome::rebuilt`], but only when
+    /// the decision table chose `Reuse` (the signature still matches); a
+    /// signature mismatch is reported as
+    /// [`RebuildReason::SignatureChanged`](crate::RebuildReason::SignatureChanged)
+    /// and rebuilds anyway.  [`RebuildPolicy::Always`] rebuilds every file for
+    /// its own policy reason
+    /// ([`RebuildReason::CompiledIn`](crate::RebuildReason::CompiledIn)) and
+    /// never reports `SchemaDrift`: the rebuild was not caused by the drift.
     SchemaDrift {
         /// The core tables that are missing and the other tables whose columns
         /// differ.
@@ -770,16 +782,27 @@ fn table_columns(db: &Connection, table: &str) -> Result<Vec<String>, rusqlite::
 /// Table names alone cannot: SQLite lets a user create a table called
 /// `metadata`.  Two facts are proof, and either is enough:
 ///
-/// * `metadata.signature` has the signature *shape* ([`signature`]'s array).
-///   Both this build and the reference write it (`sag2.py:211-220`), so a
-///   Python-built index proves origin this way;
+/// * `metadata.signature` has the signature *shape* ([`signature`]'s array)
+///   **and** the file has the four core tables.  Both this build and the
+///   reference write the shape (`sag2.py:211-220`), so a Python-built index
+///   proves origin this way; requiring the core tables too keeps an accidental
+///   `metadata(signature)` table from passing as an index on an 18-byte array,
+///   while a genuine index whose *columns* drifted still proves itself;
 /// * `rust_index_metadata.format_version` exists — only this build writes that
 ///   key set.
 ///
-/// The second keeps a real index whose `metadata` column drifted repairable: a
-/// rebuild recreates `metadata`, but the drift has to be proved ours first.
-fn proves_sag2(signature: Option<&str>, rust_metadata: Option<&BTreeMap<String, String>>) -> bool {
-    signature.is_some_and(has_expected_format)
+/// The second is what keeps a real index repairable when a core table is
+/// missing: a file that lost, say, `chunks` is not structurally an index any
+/// more, so only this build's own `format_version` row proves it is ours.  The
+/// `metadata` entry in [`CORE_TABLES`] needs no exception: a signature is read
+/// from that table, so `signature.is_some()` already implies it exists.
+fn proves_sag2(
+    tables: &BTreeSet<String>,
+    signature: Option<&str>,
+    rust_metadata: Option<&BTreeMap<String, String>>,
+) -> bool {
+    let core_tables_present = CORE_TABLES.iter().all(|name| tables.contains(*name));
+    (core_tables_present && signature.is_some_and(has_expected_format))
         || rust_metadata.is_some_and(|metadata| metadata.contains_key("format_version"))
 }
 
@@ -826,7 +849,9 @@ fn ownership(path: &Path, existing: &ExistingIndex) -> Result<Ownership, OpenErr
 /// 2. A file made only of sag2 names but without proven origin is the
 ///    accidental shape (a user table called `metadata`, or four forged tables
 ///    with a signature that is not a signature).  It is refused, naming its own
-///    tables as the evidence.
+///    tables as the evidence.  The signature *shape* counts as proof only on a
+///    file that still has the core tables (a genuine index with drifted
+///    columns); a missing core table needs this build's `format_version`.
 /// 3. A file that proves origin but whose tables are not the schema this build
 ///    reads is **drift on a real index**: the schema changed under the index
 ///    (a renamed or dropped column, a missing core table), and a rebuild
@@ -852,7 +877,7 @@ fn ownership_of(
     if !foreign.is_empty() {
         return Ok(Ownership::Foreign(foreign));
     }
-    if !proves_sag2(signature, rust_metadata) {
+    if !proves_sag2(tables, signature, rust_metadata) {
         // Our names without our provenance.  When the core shape is complete
         // the missing proof is the `metadata` row itself; otherwise the file's
         // own tables are the evidence.
@@ -1501,8 +1526,10 @@ impl CorpusIndex {
     /// write.  A file that *is* this build's index but whose tables drifted
     /// from the schema this build reads (a renamed or dropped column, a missing
     /// core table) is rebuilt under a rebuild policy and reported as
-    /// [`RebuildReason::SchemaDrift`]; only [`RebuildPolicy::Strict`], which
-    /// never writes, reports [`OpenError::SchemaDrift`].
+    /// [`RebuildReason::SchemaDrift`] when the policy chose `Reuse`;
+    /// [`RebuildPolicy::Strict`], which never writes, reports
+    /// [`OpenError::SchemaDrift`] instead, and [`RebuildPolicy::Always`]
+    /// rebuilds every file for its own policy reason (`CompiledIn`).
     pub fn open(
         path: &Path,
         corpus: &[Document<'_>],
@@ -1529,36 +1556,39 @@ impl CorpusIndex {
         );
         // An unrelated SQLite file is not an index output: writing there adds
         // the sag2 tables inside the user's database and replaces a same-shaped
-        // `metadata` row.  Only the writing decisions are guarded (reusing an
-        // index only reads its own tables).  Ownership is proved positively —
-        // sag2 tables and SQLite's own bookkeeping only, proven provenance, the
-        // columns this build reads — so a user file whose only table is called
-        // `metadata` is refused; a hot journal is decided on a recovered copy,
-        // because the table list cannot be read from the mid-write file itself
-        // and the original must stay byte-identical either way.
+        // `metadata` row.  Only the writing decisions refuse it (reusing an
+        // index only reads its own tables), and `--force` accepts the write.
+        // Ownership is proved positively — sag2 tables and SQLite's own
+        // bookkeeping only, provenance the signature shape can vouch for only
+        // on a file that still has the core tables (or this build's
+        // `format_version`), and the columns this build reads — so a user file
+        // whose only table is called `metadata` is refused; a hot journal is
+        // decided on a recovered copy, because the table list cannot be read
+        // from the mid-write file itself and the original must stay
+        // byte-identical either way.
         //
         // A proven index whose schema drifted is not foreign.  The decision
         // table saw only the signature, so it may have chosen `Reuse`, which
         // cannot work: the reader would fail on the first missing column.  A
         // rebuild recreates every table this build reads, so that is what a
         // rebuild policy does; `Strict` never writes and reports the drift.
-        if !options.force {
-            match ownership(path, &existing)? {
-                Ownership::Foreign(tables)
-                    if matches!(decision, Decision::Build | Decision::Rebuild(_)) =>
-                {
-                    return Err(OpenError::NotAnIndex { tables });
-                }
-                Ownership::Drift(tables) if matches!(decision, Decision::Reuse) => {
-                    decision = match options.rebuild {
-                        RebuildPolicy::Strict => return Err(OpenError::SchemaDrift { tables }),
-                        RebuildPolicy::OnCorpusChange | RebuildPolicy::Always => {
-                            Decision::Rebuild(RebuildReason::SchemaDrift)
-                        }
-                    };
-                }
-                Ownership::Owned | Ownership::Foreign(_) | Ownership::Drift(_) => {}
+        // `force` is checked inside the `Foreign` arm on purpose: it accepts
+        // someone else's file, but it does not switch off the drift verdict.
+        match ownership(path, &existing)? {
+            Ownership::Foreign(tables)
+                if !options.force && matches!(decision, Decision::Build | Decision::Rebuild(_)) =>
+            {
+                return Err(OpenError::NotAnIndex { tables });
             }
+            Ownership::Drift(tables) if matches!(decision, Decision::Reuse) => {
+                decision = match options.rebuild {
+                    RebuildPolicy::Strict => return Err(OpenError::SchemaDrift { tables }),
+                    RebuildPolicy::OnCorpusChange | RebuildPolicy::Always => {
+                        Decision::Rebuild(RebuildReason::SchemaDrift)
+                    }
+                };
+            }
+            Ownership::Owned | Ownership::Foreign(_) | Ownership::Drift(_) => {}
         }
         // P-8: a build returns the statistics it just wrote, so the read-only
         // open below does not re-parse the `index_statistics` JSON row.

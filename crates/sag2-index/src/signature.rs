@@ -71,9 +71,10 @@ fn resolve(path: &Path) -> PathBuf {
 /// source_dir|null, chunk_policy]`, plus the `"plain-text-default"` marker when
 /// `source_dir` is null (`sag2.py:211-220`).  Only the *shape* is checked: the
 /// values are a corpus fingerprint, chunk target and schema revision, so another
-/// corpus or an older schema is still a real index.  The ownership check uses
-/// this to refuse a file that merely reproduces four sag2-named tables: a file
-/// this build (or the reference) wrote always carries a signature of this shape.
+/// corpus or an older schema is still a real index.  The ownership check treats
+/// this shape as proof of origin only on a file that still has the four core
+/// tables; a lone `metadata` table holding an array of the right types is the
+/// accidental shape, not an index (the rule lives in `open`'s ownership check).
 pub fn has_expected_format(stored: &str) -> bool {
     let Ok(fields) = serde_json::from_str::<Vec<serde_json::Value>>(stored) else {
         return false;

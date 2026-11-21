@@ -82,9 +82,12 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   F1).
 - `RebuildReason::SchemaDrift` and `OpenError::SchemaDrift { tables }` — a file
   that proves it is this build's index but whose tables are not the schema this
-  build reads (a renamed or dropped column, a missing core table). A rebuild
-  policy replaces the drifted tables and reports the reason; only
-  `RebuildPolicy::Strict`, which never writes, returns the error. It is not
+  build reads (a renamed or dropped column, a missing core table). A builder
+  with `RebuildPolicy::OnCorpusChange` replaces the drifted tables and reports
+  the reason when the decision table chose `Reuse` (the signature still
+  matches); `RebuildPolicy::Strict`, which never writes, and the read-only
+  `open` return the error instead; `RebuildPolicy::Always` rebuilds every file
+  and reports its own reason (`CompiledIn`), never `SchemaDrift`. It is not
   `OpenError::NotAnIndex`: that one means someone else's database, and only
   `--force` overrides it (`073471e`, the ownership check audit 2026-11-21 F5
   added).
@@ -240,28 +243,31 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   (`sqlite_*`: `sqlite_sequence`, and the `sqlite_stat*` tables `ANALYZE` or
   `PRAGMA optimize` write — SQLite reserves that prefix, so a user table cannot
   hide behind one) means a foreign database: refused, `--force` is the override.
-  Sag2 names without proven provenance — a `metadata.signature` of the
-  signature's shape, or this build's `rust_index_metadata.format_version` — are
-  the accidental shape (a user database whose only table is called `metadata`
-  or `chunks`, or four forged tables under a signature that is not a signature)
-  and are refused the same way. A file that proves origin but whose tables are
-  not the schema this build reads is **schema drift on a real index** and is
-  rebuilt instead of refused (`RebuildReason::SchemaDrift`): the build recreates
-  `chunks`, `chunk_fts`, `source_files`, `index_statistics` and
+  Sag2 names without proven provenance are the accidental shape (a user database
+  whose only table is called `metadata` or `chunks`, or four forged tables under
+  a signature that is not a signature) and are refused the same way. Provenance
+  is structural: the signature *shape* proves origin only on a file that still
+  has the four core tables, and a missing core table needs this build's
+  `rust_index_metadata.format_version` — a lone `metadata` table holding an
+  18-byte array of the right types proves nothing. A file that proves origin but
+  whose tables are not the schema this build reads is **schema drift on a real
+  index** and is rebuilt instead of refused (`RebuildReason::SchemaDrift`): the
+  build recreates `chunks`, `chunk_fts`, `source_files`, `index_statistics` and
   `rust_index_metadata` on every build, and `metadata` when its columns drifted,
-  so a renamed or dropped column or a missing core table is repaired rather than
-  sent to `--force`, which is for other people's databases. When a hot journal
-  hides the table list — rolling
-  it back is itself a write — the same verdict is taken on a private recovered
-  copy, so a refused hot pair keeps its database *and* journal bytes. Only the
-  writing decisions (`Build`/`Rebuild`) are guarded, a file with no tables is an
-  empty database and is accepted, and `--force` / `IndexOptions::force` accepts
-  the write deliberately (`073471e`, audit 2026-11-21 F5).
+  so a renamed or dropped column, or a missing core table on a file that still
+  records `format_version`, is repaired rather than sent to `--force`, which is
+  for other people's databases. When a hot journal hides the table list —
+  rolling it back is itself a write — the same verdict is taken on a private
+  recovered copy, so a refused hot pair keeps its database *and* journal bytes.
+  Only the writing decisions (`Build`/`Rebuild`) are guarded, a file with no
+  tables is an empty database and is accepted, and `--force` /
+  `IndexOptions::force` accepts the write deliberately without switching off the
+  drift verdict (`073471e`, audit 2026-11-21 F5).
 - A genuine index that has been `ANALYZE`d no longer looks foreign.
   `ANALYZE` (or an external tool's `PRAGMA optimize`) writes `sqlite_stat1`, a
   `sqlite_master` table the ownership allowlist did not include, so a real index
-  was refused as `NotAnIndex { tables: ["sqlite_stat1"] }` — and `--rebuild`
-  could not repair that, only `--force`. SQLite reserves the `sqlite_` prefix
+  was refused as `NotAnIndex { tables: ["sqlite_stat1"] }` — and no rebuild
+  policy could repair that, only `--force`. SQLite reserves the `sqlite_` prefix
   for its own tables (`CREATE TABLE sqlite_…` is rejected), so every such table
   is bookkeeping and the check now accepts it: an analyzed index opens, reuses
   and rebuilds normally. `inspect` also tolerates a drifted provenance table

@@ -9,12 +9,14 @@
 //! * a table that is neither a sag2 table nor SQLite's own bookkeeping
 //!   (`sqlite_*`, which `ANALYZE` writes) means a foreign database — refused,
 //!   byte-identical, unless [`IndexOptions::force`] (`--force`) says otherwise;
-//! * sag2 names without proven provenance (a signature of the right shape, or
-//!   this build's `rust_index_metadata` keys) is the accidental shape — a user
-//!   table called `metadata`, or four forged tables — refused the same way;
+//! * sag2 names without proven provenance is the accidental shape — a user
+//!   table called `metadata`, or four forged tables — refused the same way.
+//!   The signature *shape* is proof only on a file that still has the four core
+//!   tables; a missing core table needs this build's `format_version`;
 //! * a proven index whose tables drifted from this build's schema (a renamed or
-//!   dropped column, a missing core table) is rebuilt rather than refused: it
-//!   is this build's data, and `--force` is for other people's.
+//!   dropped column, or a missing core table the `format_version` row still
+//!   proves) is rebuilt rather than refused: it is this build's data, and
+//!   `--force` is for other people's.
 //!
 //! A file with no tables is an empty database and is accepted.  A hot journal
 //! hides the table list from `inspect`, so that case is decided on a recovered
@@ -277,6 +279,51 @@ fn a_lone_sag2_named_table_is_not_an_index() {
     }
 }
 
+/// A lone `metadata` table with a **well-formed** signature is still foreign.
+///
+/// The signature's *shape* is all `["a",1,1,null,"b"]` reproduces, and it costs
+/// 18 bytes.  It proves origin only when the file also carries the four core
+/// tables (the ownership check's rule), so with `metadata` alone this is
+/// someone else's table that happens to look signed: a build must refuse it
+/// rather than replace the row.
+#[test]
+fn a_lone_metadata_table_with_a_signature_shape_is_refused() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("user.db");
+    let stored = r#"["a",1,1,null,"b"]"#;
+    {
+        let db = Connection::open(&path).expect("create the user's database");
+        db.execute_batch(&format!(
+            "CREATE TABLE metadata (signature TEXT NOT NULL);
+             INSERT INTO metadata VALUES ('{stored}');"
+        ))
+        .expect("the user's schema");
+    }
+    let before = fs::read(&path).expect("the database bytes");
+
+    match CorpusIndex::open(
+        &path,
+        &documents(),
+        "corpus-fingerprint",
+        options(RebuildPolicy::OnCorpusChange),
+    ) {
+        Err(OpenError::NotAnIndex { tables }) => {
+            assert_eq!(tables, vec!["metadata".to_owned()])
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok((_, outcome)) => panic!(
+            "a signature shape without the core tables must not prove ownership, got {outcome:?}"
+        ),
+    }
+
+    assert_eq!(
+        fs::read(&path).expect("the database bytes after the refusal"),
+        before,
+        "a refused build must not touch the user's database"
+    );
+    assert_user_row_intact(&path, "SELECT signature FROM metadata", stored);
+}
+
 #[test]
 fn a_hot_journal_does_not_hide_a_foreign_database() {
     // `inspect` cannot read a hot file's tables, and rolling the journal back
@@ -486,6 +533,45 @@ fn a_drifted_index_rebuilds_without_force() {
     );
 }
 
+/// A missing core table does not make this build's own index foreign.
+///
+/// The signature shape alone is not proof once a core table is gone, but
+/// `rust_index_metadata.format_version` is: only this build writes that key.
+/// A Rust-built index whose `index_statistics` was dropped is therefore drift,
+/// and rebuilds without `--force`.
+#[test]
+fn a_missing_core_table_is_rebuilt_when_format_version_proves_it() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("index.sqlite");
+    let (built, _) = CorpusIndex::open(
+        &path,
+        &documents(),
+        "corpus-fingerprint",
+        options(RebuildPolicy::Always),
+    )
+    .expect("build the index");
+    drop(built);
+    {
+        let db = Connection::open(&path).expect("reopen the index");
+        db.execute_batch("DROP TABLE index_statistics")
+            .expect("drop a core table");
+    }
+
+    let (index, outcome) = CorpusIndex::open(
+        &path,
+        &documents(),
+        "corpus-fingerprint",
+        options(RebuildPolicy::OnCorpusChange),
+    )
+    .expect("a file with this build's format_version is ours to rebuild");
+    assert_eq!(outcome.action, OpenAction::Rebuilt);
+    assert_eq!(outcome.rebuilt, Some(RebuildReason::SchemaDrift));
+    assert!(!index
+        .retrieve("\"alpha\"", &BTreeSet::new(), 10, None)
+        .expect("the repaired index answers")
+        .is_empty());
+}
+
 /// Drift in the provenance table itself: `metadata.signature` renamed.
 ///
 /// `inspect` cannot read a column that is gone, so it reports the provenance as
@@ -564,6 +650,82 @@ fn a_drifted_index_is_reported_under_strict() {
         before,
         "a strict refusal must not touch the index"
     );
+}
+
+/// `--force` overrides only the foreign-database refusal; it does not disable
+/// the drift verdict.  A drifted index under `Strict` still reports
+/// `SchemaDrift` and keeps its bytes.
+#[test]
+fn force_does_not_disable_the_schema_drift_verdict() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("index.sqlite");
+    let (built, _) = CorpusIndex::open(
+        &path,
+        &documents(),
+        "corpus-fingerprint",
+        options(RebuildPolicy::Always),
+    )
+    .expect("build the index");
+    drop(built);
+    {
+        let db = Connection::open(&path).expect("reopen the index");
+        db.execute_batch("ALTER TABLE chunks RENAME COLUMN content TO body_text")
+            .expect("drift the chunks schema");
+    }
+    let before = fs::read(&path).expect("the index bytes");
+
+    let force = IndexOptions {
+        force: true,
+        ..options(RebuildPolicy::Strict)
+    };
+    match CorpusIndex::open(&path, &documents(), "corpus-fingerprint", force) {
+        Err(OpenError::SchemaDrift { tables }) => assert_eq!(tables, vec!["chunks".to_owned()]),
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok((_, outcome)) => panic!("strict must not rewrite a drifted index: {outcome:?}"),
+    }
+    assert_eq!(
+        fs::read(&path).expect("the index bytes after the refusal"),
+        before,
+        "a strict refusal must not touch the index"
+    );
+}
+
+/// `Always` rebuilds every index for its own reason.
+///
+/// The drift verdict is consulted only when the decision table chose `Reuse`,
+/// so `Always` reports the policy's reason (`CompiledIn`), never
+/// `SchemaDrift` — the documented `Always` outcome.
+#[test]
+fn always_rebuilds_a_drifted_index_with_its_own_reason() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("index.sqlite");
+    let (built, _) = CorpusIndex::open(
+        &path,
+        &documents(),
+        "corpus-fingerprint",
+        options(RebuildPolicy::Always),
+    )
+    .expect("build the index");
+    drop(built);
+    {
+        let db = Connection::open(&path).expect("reopen the index");
+        db.execute_batch("ALTER TABLE chunks RENAME COLUMN content TO body_text")
+            .expect("drift the chunks schema");
+    }
+
+    let (index, outcome) = CorpusIndex::open(
+        &path,
+        &documents(),
+        "corpus-fingerprint",
+        options(RebuildPolicy::Always),
+    )
+    .expect("always rebuilds a drifted index");
+    assert_eq!(outcome.action, OpenAction::Rebuilt);
+    assert_eq!(outcome.rebuilt, Some(RebuildReason::CompiledIn));
+    assert!(!index
+        .retrieve("\"alpha\"", &BTreeSet::new(), 10, None)
+        .expect("the rebuilt index answers")
+        .is_empty());
 }
 
 /// A file with the four core tables' exact shape but a signature that is not a
