@@ -238,22 +238,57 @@ fn is_letter_or_number(character: char) -> bool {
 /// `IGNORECASE` alone is the `regex` module's default (V0) mode, i.e. *simple*
 /// case folding: one pattern character matches one input character, and
 /// `FULLCASE` is not set, so `ß`, `ẞ` and `ﬁ` never satisfy `ss`/`fi`
-/// (`reviews/b2m-audit-unverified/m1.md`, measured through the reference's own
-/// `repair_names`).  One character at a time is therefore the right fold unit.
+/// (measured through the reference's own `repair_names`).  One character at a
+/// time is therefore the right fold unit.
 ///
-/// The two sides can still disagree, in one direction only, where `regex`'s
-/// folding table equates a key character with an input character that
-/// `str.casefold` does not — the Turkic `İ`/`i` and `I`/`ı` pairs, plus new case
-/// pairs from a Unicode version newer than the CPython 3.12.11 tables this port
-/// pins.  Such a match cannot substitute: `sag2.py:411` looks the run up as
-/// `aliases[source.casefold()]`, and the run's casefold differs from the matched
-/// key at exactly that character, so the reference raises `KeyError` while this
-/// port reports no match and leaves the text unchanged.  Emulating it would mean
-/// embedding a second, version-dependent folding table — and its only outcome is
-/// that error — so the divergence is recorded rather than implemented.
+/// The two sides still disagree, in one direction only, where `regex`'s folding
+/// table equates a key character with an input character that `str.casefold`
+/// does not.  Measured in the reference's pinned environment — CPython 3.12.13,
+/// `regex` 2026.9.29 (`SAG-Benchmark/sag2/requirements.txt` pins that version
+/// and `pyproject.toml` requires Python `>=3.11`), `DEFAULT_VERSION` V0 — the
+/// reference relates 158 ordered (79 unordered) such pairs, and the port matches
+/// none of them; there is no reverse pair.  Six involve a multi-character
+/// `casefold`: `İ`↔`i` (U+0130/U+0069, both directions) and `ß`/`ẞ`↔U+1DF95
+/// (U+00DF/U+1E9E/U+1DF95, both directions), where `str.casefold` expands
+/// `ß`/`ẞ` to `ss` and leaves U+1DF95 unchanged.  The other 152 are one-to-one:
+/// 150 relate two code points that this port's Unicode 15.0 `casefold` folds to
+/// themselves, and 2 are the Turkic `I`↔`ı` pair.  These figures are
+/// version-specific: `regex.VERSION1` includes `FULLCASE`, and
+/// `regex.DEFAULT_VERSION` is a mutable module global, so a library bump or a
+/// `VERSION1` default would change the folding mode and the set.
+///
+/// Such a match cannot substitute a *different* target: `sag2.py:411` looks the
+/// run up as `aliases[source.casefold()]`, and the run's casefold differs from
+/// the matched key at exactly that character, so the reference raises
+/// `KeyError` while this port reports no match there and leaves the text
+/// unchanged.  One overlap can still differ: with aliases that overlap, the
+/// reference's longest-first alternation can match a longer run and then miss
+/// its casefold (`"Ƛ-z "` with keys `ƛ-z` and `Ƛ` raises `KeyError: 'Ƛ-z'`),
+/// while this port matches the shorter literal alias `Ƛ` and substitutes it.
+/// That is the substitution any overlapping alias map already implies; emulating
+/// the reference would mean embedding a second, version-dependent folding table
+/// whose only added outcome is that error — so the divergence is recorded rather
+/// than implemented.
 pub(crate) struct NamePattern {
     /// Each alias as its per-character `str.casefold()` sequence.
     aliases: Vec<Vec<String>>,
+}
+
+/// `self.aliases[source.casefold()]` (`sag2.py:411`): the one alias lookup, and
+/// the only source of [`ExpansionError::UnknownAlias`].
+///
+/// Split out from [`CorpusIndex::replacement`] so the miss is testable without a
+/// session: the reference raises `KeyError` here even when the pattern matched
+/// the exact spelling, and the replacement path must report the same condition
+/// as an error rather than a silent no-op.
+fn alias_target<'a>(
+    aliases: &'a BTreeMap<String, String>,
+    source: &str,
+) -> Result<&'a str, ExpansionError> {
+    aliases
+        .get(&sag2_core::casefold(source))
+        .map(String::as_str)
+        .ok_or_else(|| ExpansionError::UnknownAlias(source.to_owned()))
 }
 
 impl NamePattern {
@@ -456,17 +491,13 @@ impl CorpusIndex {
         )? {
             return Ok(source.to_owned());
         }
-        let target = self
-            .statistics
-            .aliases
-            .get(&sag2_core::casefold(source))
-            .ok_or_else(|| ExpansionError::UnknownAlias(source.to_owned()))?;
+        let target = alias_target(&self.statistics.aliases, source)?;
         if self.has_match_in(
             session,
             &quote_term(&tokenized_phrase(self, target)?),
             excluded,
         )? {
-            Ok(target.clone())
+            Ok(target.to_owned())
         } else {
             Ok(source.to_owned())
         }
@@ -968,14 +999,18 @@ mod tests {
     /// The reference's own answers for the aliases that expose case folding.
     ///
     /// `(text, alias key, match length)`; each expected value is what the
-    /// reference `CorpusIndex.repair_names` (`sag2.py:403-421`) decided, driven
-    /// under CPython 3.10.18 and `regex` 2026.9.3 with the pattern of
-    /// `sag2.py:314-326` (`IGNORECASE` only, default V0).  Its two `has_match`
-    /// probes were stubbed — the question here is where and how long the pattern
-    /// matches, not what a corpus contains — and the harness is in
-    /// `reviews/b2m-audit-unverified/m1.md`.  A leading or trailing letter or
-    /// number blocks the match, which is why every case is asked at offset 0 of
-    /// its whole run.
+    /// reference `CorpusIndex.repair_names` (`sag2.py:403-421`) decided when
+    /// driven through the pattern of `sag2.py:314-326` (`IGNORECASE` only,
+    /// default V0).  Measured in the reference's pinned environment — CPython
+    /// 3.12.13, `regex` 2026.9.29 (the pin in
+    /// `SAG-Benchmark/sag2/requirements.txt`; `pyproject.toml` requires Python
+    /// `>=3.11`) — and the same eight answers come out under the older CPython
+    /// 3.10.18 / `regex` 2026.9.3.  The two `has_match` probes were stubbed —
+    /// the question here is where and how long the pattern matches, not what a
+    /// corpus contains.  The *divergence set* is version-specific (158 ordered
+    /// pairs under the pin, 114 under 2026.9.3; see the `NamePattern` comment).
+    /// A leading or trailing letter or number blocks the match, which is why
+    /// every case is asked at offset 0 of its whole run.
     #[test]
     fn the_name_pattern_folds_exactly_like_the_reference_pattern() {
         use super::NamePattern;
@@ -1048,7 +1083,8 @@ mod tests {
     /// `casefold` is again a sequence (`ΐ`, `ΰ`, …), and the reference then
     /// raises `KeyError` out of `aliases[source.casefold()]` (`sag2.py:411`) even
     /// for the exact spelling; `replacement` misses the same lookup and reports
-    /// `ExpansionError::UnknownAlias`.
+    /// `ExpansionError::UnknownAlias`
+    /// (`a_run_that_is_not_its_own_casefold_reports_unknown_alias`).
     #[test]
     fn an_exact_spelling_always_matches_its_alias() {
         use super::NamePattern;
@@ -1069,5 +1105,91 @@ mod tests {
         // `ΐ` is the key that is not its own casefold: the alias lookup uses the
         // expanded form, which no compiled key holds.
         assert_eq!(sag2_core::casefold("ΐ"), "ι\u{308}\u{301}");
+    }
+
+    /// `compile` sorts by `(-chars().count(), value)`, so the longest alias wins
+    /// even when a shorter alias is a literal prefix whose own right boundary
+    /// would pass.  With aliases `new` and `new york` on `"new york"`,
+    /// longest-first matches 8 characters; shortest-first would stop at `new`
+    /// (the space is a boundary) and return 3.
+    #[test]
+    fn the_name_pattern_tries_the_longest_alias_first() {
+        use super::NamePattern;
+
+        let characters: Vec<char> = "new york".chars().collect();
+        let mut aliases = std::collections::BTreeMap::new();
+        aliases.insert("new".to_owned(), "«New»".to_owned());
+        aliases.insert("new york".to_owned(), "«New York»".to_owned());
+        let pattern = NamePattern::compile(&aliases).expect("two aliases");
+        assert_eq!(pattern.match_at(&characters, 0), Some(8));
+
+        // The prefix alone does pass the right lookahead at the space, so only
+        // the sort order can produce the longer match above.
+        let mut prefix_only = std::collections::BTreeMap::new();
+        prefix_only.insert("new".to_owned(), "«New»".to_owned());
+        let pattern = NamePattern::compile(&prefix_only).expect("one alias");
+        assert_eq!(pattern.match_at(&characters, 0), Some(3));
+    }
+
+    /// Overlapping aliases are the one case where the port's per-character fold
+    /// can substitute where the reference raises.
+    ///
+    /// Reference, measured under CPython 3.12.13 / `regex` 2026.9.29 with keys
+    /// `{"ƛ-z": "«LONG»", "Ƛ": "«SHORT»"}` and text `"Ƛ-z "`: the longest-first
+    /// alternation matches `"Ƛ-z"` (its `ƛ` alternative folds onto `Ƛ` in the
+    /// newer table), then `aliases[source.casefold()]` raises
+    /// `KeyError: 'Ƛ-z'`.  The port's `ƛ-z` alias does not fold (`ƛ` folds to
+    /// itself in the port's table), so it matches the shorter literal alias
+    /// `Ƛ`, whose casefold is itself a key, and `replacement` substitutes
+    /// `«SHORT»`.
+    #[test]
+    fn an_overlapping_alias_map_can_substitute_where_the_reference_raises() {
+        use super::{alias_target, ExpansionError, NamePattern};
+
+        let mut aliases = std::collections::BTreeMap::new();
+        aliases.insert("ƛ-z".to_owned(), "«LONG»".to_owned());
+        aliases.insert("Ƛ".to_owned(), "«SHORT»".to_owned());
+        let pattern = NamePattern::compile(&aliases).expect("two aliases");
+        let characters: Vec<char> = "Ƛ-z ".chars().collect();
+
+        // The port matches the one-character literal alias, not `ƛ-z`.
+        assert_eq!(pattern.match_at(&characters, 0), Some(1));
+        // The matched run resolves through its own casefold, as `replacement`
+        // does after its probe.
+        assert_eq!(alias_target(&aliases, "Ƛ").unwrap(), "«SHORT»");
+        // The reference's longer match has no key; it reaches `KeyError`.
+        assert!(matches!(
+            alias_target(&aliases, "Ƛ-z"),
+            Err(ExpansionError::UnknownAlias(source)) if source == "Ƛ-z"
+        ));
+
+        // Without the overlap the port does not match this input at all.
+        let mut long_only = std::collections::BTreeMap::new();
+        long_only.insert("ƛ-z".to_owned(), "«LONG»".to_owned());
+        let pattern = NamePattern::compile(&long_only).expect("one alias");
+        assert_eq!(pattern.match_at(&characters, 0), None);
+    }
+
+    /// The lookup that reports [`ExpansionError::UnknownAlias`] misses whenever
+    /// the matched run is not its own casefold — even on the exact spelling.
+    #[test]
+    fn a_run_that_is_not_its_own_casefold_reports_unknown_alias() {
+        use super::{alias_target, ExpansionError};
+
+        let mut aliases = std::collections::BTreeMap::new();
+        aliases.insert("ΐ".to_owned(), "«ΐ»".to_owned());
+        // Lookup keys are casefolded; `casefold("ΐ")` expands to `ι` plus two
+        // combining marks, which is not the key `ΐ` (`sag2.py:411` raises
+        // `KeyError` here).
+        assert_eq!(sag2_core::casefold("ΐ"), "ι\u{308}\u{301}");
+        assert!(matches!(
+            alias_target(&aliases, "ΐ"),
+            Err(ExpansionError::UnknownAlias(source)) if source == "ΐ"
+        ));
+
+        // A key that is its own casefold resolves, including a case pair.
+        let mut aliases = std::collections::BTreeMap::new();
+        aliases.insert("münchen".to_owned(), "«München»".to_owned());
+        assert_eq!(alias_target(&aliases, "MÜNCHEN").unwrap(), "«München»");
     }
 }

@@ -142,7 +142,7 @@ fn retrieve(
     expression: &str,
     limit: usize,
 ) -> Result<ExitCode, String> {
-    // `sag2.py:955` breaks out of `search_sag2` before retrieving when
+    // `sag2.py:956` breaks out of `search_sag2` before retrieving when
     // `match_query` produced nothing, so an empty query has no candidates; FTS5
     // rejects the empty expression itself (`fts5: syntax error near ""`), so
     // handing it to `retrieve` would report a syntax error for a legal query.

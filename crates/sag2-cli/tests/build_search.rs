@@ -138,7 +138,7 @@ fn an_empty_query_reports_no_hits_on_both_paths() {
     // is the empty FTS expression.  FTS5 rejects that expression
     // (`fts5: syntax error near ""`), so the retrieval path must not hand it to
     // SQLite: the reference breaks out of `search_sag2` before retrieving
-    // (`sag2.py:955`), and a legal query with no candidates is not a usage error.
+    // (`sag2.py:956`), and a legal query with no candidates is not a usage error.
     for query in ["", "?!"] {
         let plain = run(&["search", "--index", &index, "--query", query]);
         assert_eq!(
