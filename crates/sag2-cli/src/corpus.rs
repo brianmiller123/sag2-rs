@@ -26,8 +26,12 @@ pub struct Row {
     title: String,
     /// The document text.
     text: String,
-    /// The relative path, when the row has one.
-    path: Option<String>,
+    /// The row's `path` shape: `None` = key absent, `Some(None)` = JSON null,
+    /// `Some(Some(text))` = a present string.  `sag2.py:182` reads a missing
+    /// key as `"document.txt"` for the insert chunking, while a present null is
+    /// falsy in `chunking.py:67` and chunks as `document.md` - the same
+    /// distinction `idx` needs just below.
+    path: Option<Option<String>>,
     /// The row's `idx` shape: `None` = key absent, `Some(None)` = JSON null,
     /// `Some(Some(text))` = a present string.  Python's
     /// `doc.get("idx", position)` reads a missing key and an explicit null
@@ -47,8 +51,9 @@ pub struct Corpus {
 struct JsonRow {
     title: String,
     text: String,
-    #[serde(default)]
-    path: Option<String>,
+    /// `Option<Option<_>>` with [`present`]: see [`Row::path`].
+    #[serde(default, deserialize_with = "present")]
+    path: Option<Option<String>>,
     /// `Option<Option<_>>` with [`present`]: a missing key leaves the outer
     /// `None`, a present null gives `Some(None)`.
     #[serde(default, deserialize_with = "present")]
@@ -88,7 +93,15 @@ impl Corpus {
             .map(|row| Document {
                 title: &row.title,
                 text: &row.text,
-                path: row.path.as_deref(),
+                // A present null is falsy for `chunking.py:67` exactly like
+                // the empty string, so it becomes `Some("")`: the build then
+                // chunks it as `document.md` without taking the absent-key
+                // `"document.txt"` insert default.
+                path: match &row.path {
+                    None => None,
+                    Some(None) => Some(""),
+                    Some(Some(text)) => Some(text.as_str()),
+                },
                 idx: match &row.idx {
                     None => DocumentIdx::Absent,
                     Some(None) => DocumentIdx::Null,
@@ -158,7 +171,7 @@ impl Corpus {
             rows.push(Row {
                 title,
                 text,
-                path: Some(relative),
+                path: Some(Some(relative)),
                 idx: None,
             });
         }

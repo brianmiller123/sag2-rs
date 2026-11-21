@@ -55,6 +55,10 @@ pub struct Document<'a> {
     /// The document text.
     pub text: &'a str,
     /// The raw row path; `None` becomes `"document.txt"` at build time.
+    ///
+    /// An empty value is the reference's present null and present `""`: both
+    /// are falsy for `chunking.py:67`, so they chunk as `document.md` and do
+    /// **not** take the insert default.
     pub path: Option<&'a str>,
     /// `sag2.py:187`: `source_id` is `str(doc.get("idx", position)).rsplit("_", 1)[0]`.
     pub idx: DocumentIdx<'a>,
@@ -541,7 +545,10 @@ fn prepare_row(
     };
     // A path-bearing row resolves both chunk paths to the same value, so the
     // statistics chunking above is the insert chunking.  A pathless row does
-    // not (`"document.md"` versus `"document.txt"`), so it chunks again.
+    // not (`"document.md"` versus `"document.txt"`), so it chunks again.  A
+    // present null arrives as `Some("")` from the JSONL loader and therefore
+    // takes neither `document.txt` nor a second pass: both sides chunk it as
+    // `document.md`.
     let chunks = match row.path {
         Some(_) => chunks,
         None => chunk_document(&row.text, chunk_chars, Some("document.txt"))
@@ -1542,6 +1549,33 @@ mod tests {
             document_ids.iter().copied().collect::<BTreeSet<_>>().len(),
             total
         );
+    }
+
+    #[test]
+    fn empty_path_chunks_like_an_absent_path() {
+        // `chunking.py:67` is `Path(path) if path else Path("document.md")`,
+        // so a row whose `path` is `""` takes the markdown branch.  The
+        // differential harness found the port reading it as plain text.
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let corpus = [Document {
+            title: "doc",
+            text: "# heading\n\nbody",
+            path: Some(""),
+            idx: DocumentIdx::Absent,
+        }];
+        let (index, _) =
+            CorpusIndex::open(&path, &corpus, "fixture", materialised(2200)).expect("build");
+        drop(index);
+        let db = Connection::open(&path).expect("reopen");
+        let rows: Vec<(String, String)> = db
+            .prepare("SELECT heading, content FROM chunks ORDER BY id")
+            .expect("statement")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("values");
+        assert_eq!(rows, [("heading".to_owned(), "body".to_owned())]);
     }
 
     #[test]

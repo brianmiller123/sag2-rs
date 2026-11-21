@@ -5,9 +5,10 @@
 //! pairs straight into `chunks.spans` (`sag2.py:302`), and Gate A compares those
 //! serialised pairs byte for byte, so the unit is part of the contract.
 //!
-//! `path` follows `chunking.py:67`: `None` means `document.md`.  The index path
-//! has its own default (`document.txt`, `sag2.py:182`); callers there must pass
-//! it explicitly (design §9 R13).
+//! `path` follows `chunking.py:67`: `None` **and the empty string** mean
+//! `document.md`, because `Path(path) if path else Path("document.md")` treats
+//! `""` as falsy.  The index path has its own default (`document.txt`,
+//! `sag2.py:182`); callers there must pass it explicitly (design §9 R13).
 
 use std::ops::Range;
 
@@ -115,7 +116,9 @@ pub fn chunk_document(
 /// Split out of [`chunk_document`] so the equivalence test can hand the same
 /// blocks to the old two-pass grouping without duplicating the Markdown pass.
 fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
-    let file = path.unwrap_or("document.md");
+    let file = path
+        .filter(|value| !value.is_empty())
+        .unwrap_or("document.md");
     let suffix = suffix_lower(file);
     let markdown = suffix == ".md" || suffix == ".markdown";
     let code = CODE_SUFFIXES.contains(&suffix.as_str())
@@ -664,6 +667,19 @@ mod tests {
         assert_eq!(plain.len(), 1);
         assert_eq!(plain[0].heading, "");
         assert_eq!(plain[0].content, source);
+    }
+
+    #[test]
+    fn empty_path_falls_back_to_document_md() {
+        // `chunking.py:67` is `Path(path) if path else Path("document.md")`, so
+        // an empty string takes the markdown branch rather than the plain-text
+        // one: the headings are parsed.
+        let source = "# heading\nbody";
+        let empty = chunk_document(source, 512, Some("")).expect("a valid target");
+        let absent = chunk_document(source, 512, None).expect("a valid target");
+        assert_eq!(empty, absent);
+        assert_eq!(empty[0].heading, "heading");
+        assert_eq!(empty[0].content, "body");
     }
 
     #[test]

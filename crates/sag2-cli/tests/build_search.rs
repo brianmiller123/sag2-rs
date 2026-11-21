@@ -49,6 +49,38 @@ fn write_corpus(directory: &Path) -> String {
 }
 
 #[test]
+fn null_path_chunks_like_document_md() {
+    // `sag2.py:182` defaults the insert chunking only for a *missing* key;
+    // a present null is falsy in `chunking.py:67`, so the row is chunked as
+    // `document.md` and the Markdown heading is parsed.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = directory.path().join("corpus.jsonl");
+    fs::write(
+        &corpus,
+        "{\"title\":\"doc\",\"text\":\"# heading\\n\\nbody\",\"path\":null}\n",
+    )
+    .expect("corpus writes");
+    let index = directory.path().join("index.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        corpus.to_str().expect("corpus path"),
+        "--output",
+        index.to_str().expect("index path"),
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    let db = rusqlite::Connection::open(&index).expect("open index");
+    let rows: Vec<(String, String)> = db
+        .prepare("SELECT heading, content FROM chunks ORDER BY id")
+        .expect("statement")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("values");
+    assert_eq!(rows, [("heading".to_owned(), "body".to_owned())]);
+}
+
+#[test]
 fn build_then_search_round_trips() {
     let directory = tempfile::tempdir().expect("temp dir");
     let corpus = write_corpus(directory.path());
