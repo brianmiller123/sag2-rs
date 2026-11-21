@@ -508,8 +508,14 @@ cargo run -p sag2-linktest
 
 CI (`.github/workflows/ci.yml`) runs `fmt --check`, `clippy -D warnings`, the
 test suite on Linux/macOS/Windows, the `--no-default-features` build of every
-crate, the `multilingual` job (the fixture above plus the `lindera` build) and
-all four gates against the committed `golden/` fixtures.
+crate, the `multilingual` job (the fixture above plus the `lindera` build), all
+four gates against the committed `golden/` fixtures, and `bench-determinism`,
+which rebuilds the synthetic 2000×400 corpus three times and compares the
+deterministic rows against `crates/sag2-bench/golden/synthetic-2000.tsv`. A
+change that moves those rows owns the golden change in the same commit; the
+refresh command and the machine-dependent lines that must never enter the
+golden (`# index_workers`, `wall_ms` samples, `rss_*`) are in the crate's
+README under "CI determinism gate".
 
 
 ## Gate A (design §1.1)

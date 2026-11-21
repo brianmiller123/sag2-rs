@@ -94,15 +94,22 @@ The `bench-determinism` job in `.github/workflows/ci.yml` runs this on every
 push to `main` and every pull request:
 
 ```bash
-cargo run --release --locked -p sag2-bench -- build \
+cargo build --release --locked -p sag2-bench
+target/release/sag2-bench build \
   --synthetic docs=2000,words=400,seed=7 \
-  --output "$RUNNER_TEMP/bench-determinism/out" --repeat 3 --format tsv
+  --output "$RUNNER_TEMP/bench-determinism/out" --repeat 3 --format tsv \
+  > "$RUNNER_TEMP/bench-determinism/build.tsv" \
+  2> "$RUNNER_TEMP/bench-determinism/build.err"
 ```
 
-and compares the TSV against `golden/synthetic-2000.tsv`: the header lines the
-golden lists, and its deterministic metric rows. The job passes only when the
-run prints `DETERMINISM: OK` (the harness already exits `3` when a rebuild
-disagrees with its own warmup) **and** every gated row matches the golden:
+The job runs the built binary directly rather than `cargo run`, so cargo's
+`Finished`/`Running` chatter cannot land in the captured TSV: stdout is the
+table, stderr is the harness's own `index:`/`DETERMINISM:` lines, and both
+files are uploaded. It compares the TSV against `golden/synthetic-2000.tsv`:
+the header lines the golden lists, and its deterministic metric rows. The job
+passes only when the run prints `DETERMINISM: OK` (the harness already exits
+`3` when a rebuild disagrees with its own warmup) **and** every gated row
+matches the golden:
 
 | metric | repeat | golden |
 |---|---|---|
@@ -124,14 +131,64 @@ Anything that changes the bytes the build writes — the index writer, the
 chunking default, the profile table — changes `index_bytes`, and usually the
 counts with it. `golden/synthetic-2000.tsv` *is* the record of the current
 format, so the commit that changes the format is the commit that moves the
-golden. To refresh it, run the command above and copy the header lines plus
-the `documents` / `chunks` / `freq_keys` / `index_bytes` / `wall_ms summary_n`
-rows; never copy `wall_ms` samples or `rss_*`. Copy them verbatim: the golden
-is a subset of the tool's own TSV, so a hand-written comment inside it would be
-reported as a missing line. A golden left behind turns every
-later pull request red for a change that was already accepted, and a golden
-edited to match an *accidental* drift deletes the regression test — if the
-drift was not intended, fix the code, not the golden.
+golden. To refresh it, follow the section below; a golden left behind turns
+every later pull request red for a change that was already accepted, and a
+golden edited to match an *accidental* drift deletes the regression test — if
+the drift was not intended, fix the code, not the golden.
+
+### Refreshing the golden
+
+The golden is generated from a run, never hand-written. From the repository
+root, on the same commit that changes the format, run exactly:
+
+```bash
+cargo build --release --locked -p sag2-bench
+rm -rf target/bench-golden target/bench-golden.tsv target/bench-golden.err
+target/release/sag2-bench build \
+  --synthetic docs=2000,words=400,seed=7 \
+  --output target/bench-golden --repeat 3 --format tsv \
+  > target/bench-golden.tsv 2> target/bench-golden.err
+```
+
+Copy **from `target/bench-golden.tsv`**, verbatim and in this order, only:
+
+- the six `#` header lines the golden holds — `# sag2-bench build`,
+  `# corpus: synthetic docs=2000 words=400 seed=7`, `# fingerprint: …`,
+  `# profile: sag2-zh-v1`, `# chunk_chars: …`, `# repeat: 3`;
+- the column header `metric<TAB>repeat<TAB>value`;
+- `documents`, `chunks`, `freq_keys` and `index_bytes` for `warmup`, `r1`
+  and `r2`;
+- `wall_ms<TAB>summary_n<TAB><n>`.
+
+**Never copy `# index_workers`.** It is the worker count the run resolved — a
+throughput input, not a measured fact — so it follows the machine's core count.
+The refresh happens on the machine you are sitting at (say 8 workers); the
+runner may resolve 4. A golden that carries the line passes here and fails on
+every runner with a different core count, which is exactly the machine
+dependence this gate exists to exclude. For the same reason never copy the
+`wall_ms` samples (`warmup`/`r1`/`r2`), `wall_ms summary_{min,median,max,mean}`,
+`rss_peak_kib` or `rss_hwm_growth_kib`.
+
+The corpus parameters are part of the contract: `golden/synthetic-2000.tsv`
+records `--synthetic docs=2000,words=400,seed=7` with `--repeat 3`. A refresh
+from different `docs`/`words`/`seed`/`--repeat` measures a different corpus; it
+belongs in a different golden file (the `# corpus` and `# repeat` header checks
+reject it here), and the workflow comparison must move with it. After copying,
+update the table above to the new numbers.
+
+**The comparison is strict about the container, not just the values.** A metric
+key that appears twice, a second table (the `metric<TAB>repeat<TAB>value`
+header or a `#` banner appearing twice), a non-empty row that is neither a `#`
+header nor `metric<TAB>repeat<TAB>value`, and a metric name the emitter does not
+document (`wall_ms`, `documents`, `chunks`, `freq_keys`, `index_bytes`,
+`rss_peak_kib`, `rss_hwm_growth_kib`) each fail the job and print the offending
+line. The golden is therefore a subset of the tool's own TSV with exactly one
+table: a hand-written comment inside it is reported as a missing header line,
+and a stale table concatenated after a fresh one fails instead of winning
+last-write. A new metric in the emitter therefore needs the job's `known` list
+updated in the same commit (it sits in the `awk` program); until then the job
+reports the row as unexpected rather than quietly widening what the artifact
+may contain.
 
 **Ubuntu-only, deliberately.** The job runs on `ubuntu-latest` alone: the
 artifact's `index_bytes` has only been measured on Linux, macOS and Windows
@@ -139,6 +196,16 @@ artifact bytes are unverified, and gating on them would assert a platform
 nobody measured. The job is a format/intent gate for the platform the golden
 was taken on, not a cross-platform guarantee — the workspace tests still cover
 the other two operating systems.
+
+**The first run on `ubuntu-latest` is the calibration, not a verdict.** The
+checked-in `index_bytes` was captured on the author's Linux machine. The first
+`bench-determinism` run on the runner is what establishes that value for
+`ubuntu-latest`; if it disagrees, the red run is a platform page-allocation
+difference, not evidence that the code drifted. Record the run's value, name
+the platform here, and refresh the golden in that same commit. After that
+calibration a red `index_bytes` means the format moved. Never weaken the gate
+to "print only" to turn a red run green: the value is assertable because each
+repeat builds a fresh directory and the bundled SQLite is version-pinned.
 
 ## Why zero dependencies, and why no library counters
 
@@ -339,6 +406,8 @@ preparation failed, `5` a benchmark command failed or its output is incomplete,
 cargo test --offline -p sag2-bench          # metric maths, recall fixture, determinism
 bash crates/sag2-bench/ab.sh <base> <head>  # numbers in target/bench-ab/<base12>..<head12>/report.md
 # the CI gate's own command, locally (`--offline` where the registry is vendored):
-cargo run --release --offline -p sag2-bench -- build \
-  --synthetic docs=2000,words=400,seed=7 --output target/bench-ci --repeat 3
+cargo build --release --offline -p sag2-bench
+target/release/sag2-bench build \
+  --synthetic docs=2000,words=400,seed=7 --output target/bench-ci --repeat 3 \
+  > target/bench-ci.tsv 2> target/bench-ci.err
 ```
