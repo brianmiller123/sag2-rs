@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use sha2::Digest;
 
 /// `(file, sha256)` for every table `src/unicode.rs` embeds.
-const TABLES: [(&str, &str); 12] = [
+const TABLES: [(&str, &str); 13] = [
     (
         "lower.bin",
         "f71da8d2bc3ea70352cd84026ddda2f8f8a2bc7ae6aeaa8a74450aaf076f041e",
@@ -45,6 +45,10 @@ const TABLES: [(&str, &str); 12] = [
     (
         "marks.bin",
         "a5fb8321c31b284023318bdb49e097ef94d1c626b6db42c75be50a12be25a4fe",
+    ),
+    (
+        "alnum.bin",
+        "acab70133e387f38649d26352dc07cb83e80b2e57527baa7170fcbb4c264bcdc",
     ),
     (
         "cased.bin",

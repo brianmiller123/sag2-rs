@@ -1728,6 +1728,17 @@ UNICODE_TABLES = {
         ],
         "path": "unicode_categories.bin.gz",
     },
+    # `str.isalnum()` as CPython's Unicode 15.0.0 data answers it.  The
+    # `categories` table above comes from `regex`'s `\p{L}`/`\p{N}`, whose
+    # Unicode version tracks the `regex` release (2026.11.9 in the manifest)
+    # rather than CPython's; `diversity_tokens` is `[^\W_]`, i.e. `\w` minus
+    # `_`, so it needs the interpreter's answer, not `regex`'s.
+    "alnum": {
+        "magic": b"SAG2ALNM",
+        "record_bytes": 5,  # cp:u32le, isalnum:u8
+        "fields": ["cp:u32le", "isalnum:u8"],
+        "path": "unicode_alnum.bin.gz",
+    },
 }
 
 CATEGORY_PATTERNS = (
@@ -2051,6 +2062,7 @@ def export_unicode_tables():
         if ignorable[cp // 8] & (1 << (cp % 8)):
             mask |= 0b100000
         buffers["categories"] += struct.pack("<IB", cp, mask)
+        buffers["alnum"] += struct.pack("<IB", cp, int(char.isalnum()))
     for name, spec in UNICODE_TABLES.items():
         expected = 8 + CODEPOINTS * spec["record_bytes"]
         if len(buffers[name]) != expected:

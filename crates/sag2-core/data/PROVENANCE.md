@@ -95,7 +95,7 @@ stream and invalidates the pinned segmentations in
 
 # Generated data: `unicode/*.bin`
 
-`unicode/` holds the 12 compact tables `crates/sag2-core/src/unicode.rs`
+`unicode/` holds the 13 compact tables `crates/sag2-core/src/unicode.rs`
 `include_bytes!`s. They are derived data, not a third-party download: the only
 input is the exporter's exhaustive per-code-point dump (`golden/unicode_*.bin.gz`,
 `tools/export_golden.py` over CPython 3.12.11's `unicodedata`), which the
@@ -104,9 +104,9 @@ published package cannot reach.
 | field | value |
 | --- | --- |
 | generator | `cargo run -p sag2-unicode-tool` (`crates/sag2-unicode-tool`, `publish = false`) |
-| input | `golden/unicode_{lower,casefold,combining,categories,nfd,nfkd,compose}.bin.gz` |
+| input | `golden/unicode_{lower,casefold,combining,categories,alnum,nfd,nfkd,compose}.bin.gz` |
 | unicode version | 15.0.0 (`unicodedata.unidata_version` of the reference interpreter) |
-| total bytes | 1,396,153 |
+| total bytes | 1,535,417 |
 
 The crate ships the generated files so `cargo build` reads nothing outside its
 own directory: crates.io packages only the crate's files, and the old build
@@ -124,6 +124,7 @@ edit is a test failure rather than a silent re-tokenisation.
 | `numbers.bin` | 139,264 | `5859e116da73fc314b4cd8086eef93540e32ee73212998d8ea3b8f9d39415c4f` |
 | `uppercase.bin` | 139,264 | `fcebc3d5ac8e382eb46ae5c232e836cd87c41e454c1f71d626e48b42f174371b` |
 | `marks.bin` | 139,264 | `a5fb8321c31b284023318bdb49e097ef94d1c626b6db42c75be50a12be25a4fe` |
+| `alnum.bin` | 139,264 | `acab70133e387f38649d26352dc07cb83e80b2e57527baa7170fcbb4c264bcdc` |
 | `cased.bin` | 139,264 | `200d72f800f38cc0603f8f8a53756f4e3a2dabe0e6bfde3550bdfa8d4c6ec26f` |
 | `case_ignorable.bin` | 139,264 | `c0b4d8cc568e1d6eb9f7b330fee03706800ce8ca3b6ca782d35c9b52e86c2c8b` |
 | `nfd.bin` | 43,286 | `8cdb77c4e2b89c3fc801e04aa0820019b280b389173ac8ae09d31ee715ed393a` |

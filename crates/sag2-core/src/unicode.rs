@@ -13,6 +13,9 @@
 //!   `cp:u32le, class:u8`, holding only non-zero combining classes.
 //! * `letters.bin` / `numbers.bin` / `uppercase.bin` / `marks.bin`: one bit per
 //!   code point (LSB first) for `\p{L}`, `\p{N}`, `\p{Lu}` and `\p{M}`.
+//! * `alnum.bin`: one bit per code point for CPython's `str.isalnum()` (the
+//!   oracle behind stdlib `re`'s `\w`); its Unicode version is the
+//!   interpreter's 15.0.0, not the `regex` module's newer tables.
 //! * `cased.bin` / `case_ignorable.bin`: the two properties `str.lower()` uses
 //!   for Greek `Final_Sigma`, measured from `str.lower()` itself rather than
 //!   taken from a table whose Unicode version could differ from CPython's.
@@ -44,6 +47,7 @@ static LETTERS: &[u8] = table!("letters.bin");
 static NUMBERS: &[u8] = table!("numbers.bin");
 static UPPERCASE: &[u8] = table!("uppercase.bin");
 static MARKS: &[u8] = table!("marks.bin");
+static ALNUM: &[u8] = table!("alnum.bin");
 static CASED: &[u8] = table!("cased.bin");
 static CASE_IGNORABLE: &[u8] = table!("case_ignorable.bin");
 static NFKD: &[u8] = table!("nfkd.bin");
@@ -199,24 +203,39 @@ fn bit_is_set(bitset: &[u8], cp: u32) -> bool {
     }
 }
 
-/// `\p{L}` under the Python `regex` module's Unicode 15.0.0 tables.
+/// `\p{L}` under the Python `regex` module's tables.
+///
+/// `regex` tracks a newer Unicode release than CPython 3.12 (the generator
+/// records `regex` 2026.11.9 and Unicode 15.0.0), so a code point assigned
+/// after 15.0.0 can be a letter here and not in `is_alnum`.
 pub fn is_letter(cp: u32) -> bool {
     bit_is_set(LETTERS, cp)
 }
 
-/// `\p{N}` under the Python `regex` module's Unicode 15.0.0 tables.
+/// `\p{N}` under the Python `regex` module's tables.
 pub fn is_number(cp: u32) -> bool {
     bit_is_set(NUMBERS, cp)
 }
 
-/// `\p{Lu}` under the Python `regex` module's Unicode 15.0.0 tables.
+/// `\p{Lu}` under the Python `regex` module's tables.
 pub fn is_uppercase(cp: u32) -> bool {
     bit_is_set(UPPERCASE, cp)
 }
 
-/// `\p{M}` under the Python `regex` module's Unicode 15.0.0 tables.
+/// `\p{M}` under the Python `regex` module's tables.
 pub fn is_mark(cp: u32) -> bool {
     bit_is_set(MARKS, cp)
+}
+
+/// CPython 3.12's `str.isalnum()` (Unicode 15.0.0).
+///
+/// This is the oracle behind stdlib `re`'s `\w`, so `[^\W_]` - the reference's
+/// `diversity_tokens` - is exactly this predicate minus `_`.  It is a separate
+/// table on purpose: the category tables above follow `regex`, whose Unicode
+/// data is newer than the interpreter's, and `diversity_tokens` must follow the
+/// interpreter.
+pub fn is_alnum(cp: u32) -> bool {
+    bit_is_set(ALNUM, cp)
 }
 
 /// Unicode `Cased`, as CPython's `str.lower()` applies it to `Final_Sigma`.

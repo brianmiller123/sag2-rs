@@ -1,6 +1,6 @@
 //! Regenerates the compact Unicode tables `sag2-core` embeds.
 //!
-//! The crate's `src/unicode.rs` `include_bytes!`s the 12 files under
+//! The crate's `src/unicode.rs` `include_bytes!`s the 13 files under
 //! `crates/sag2-core/data/unicode/`; this tool is how those files are produced
 //! from the exporter's exhaustive per-code-point tables.  It is the only code
 //! that reads `golden/unicode_*.bin.gz`, so the published crate neither reaches
@@ -32,6 +32,7 @@ const LOWER: (&str, &[u8], usize) = ("unicode_lower", b"SAG2LOWR", 17);
 const CASEFOLD: (&str, &[u8], usize) = ("unicode_casefold", b"SAG2CASE", 17);
 const COMBINING: (&str, &[u8], usize) = ("unicode_combining", b"SAG2COMB", 5);
 const CATEGORIES: (&str, &[u8], usize) = ("unicode_categories", b"SAG2CATE", 5);
+const ALNUM: (&str, &[u8], usize) = ("unicode_alnum", b"SAG2ALNM", 5);
 const SPARSE: [(&str, &[u8]); 3] = [
     ("unicode_nfd", b"SAG2NFDD"),
     ("unicode_nfkd", b"SAG2NFKD"),
@@ -48,7 +49,7 @@ fn main() {
     fs::create_dir_all(&out_dir)
         .unwrap_or_else(|error| panic!("cannot create {}: {error}", out_dir.display()));
     write_unicode_tables(&golden, &out_dir);
-    println!("wrote the 12 compact tables to {}", out_dir.display());
+    println!("wrote the 13 compact tables to {}", out_dir.display());
 }
 
 fn gunzip(path: &Path) -> Vec<u8> {
@@ -158,6 +159,21 @@ fn write_unicode_tables(golden: &Path, out_dir: &Path) {
     {
         fs::write(out_dir.join(format!("{name}.bin")), bitset).expect("write category bitset");
     }
+
+    // `alnum.bin` is its own dense table (not a category mask bit): it is
+    // CPython's `str.isalnum()`, which `diversity_tokens` needs while the
+    // category tables stay `regex`-derived for the `\b` boundaries.
+    let (name, magic, width) = ALNUM;
+    let path = golden.join(format!("{name}.bin.gz"));
+    let data = gunzip(&path);
+    let body = table_body(&data, magic, width, &path);
+    let mut alnum = vec![0_u8; CODEPOINTS / 8];
+    for cp in 0..CODEPOINTS {
+        if body[cp * width + 4] != 0 {
+            alnum[cp / 8] |= 1 << (cp % 8);
+        }
+    }
+    fs::write(out_dir.join("alnum.bin"), alnum).expect("write alnum bitset");
 
     // Sparse tables keep the exporter's own header: the runtime walks them by
     // stride, so no generated Rust source is needed.

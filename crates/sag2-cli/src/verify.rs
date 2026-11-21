@@ -864,6 +864,7 @@ fn gate_d_tokenizer(
             "unicode_casefold.bin.gz",
             "unicode_combining.bin.gz",
             "unicode_categories.bin.gz",
+            "unicode_alnum.bin.gz",
             "unicode_nfkd.bin.gz",
             "unicode_nfkc.bin.gz",
             "unicode_compose.bin.gz",
@@ -912,7 +913,7 @@ fn gate_d_tokenizer(
             ));
         }
     }
-    for name in ["lower", "casefold", "combining", "categories"] {
+    for name in ["lower", "casefold", "combining", "categories", "alnum"] {
         let spec = manifest
             .unicode_tables
             .get(name)
@@ -3794,6 +3795,23 @@ fn gate_d_table(
                     actual |= 0b100000;
                 }
                 (mask.to_string(), actual.to_string())
+            }
+            "alnum" => {
+                let flag = data[base + 4] != 0;
+                if surrogate {
+                    if flag {
+                        counts.diffs += 1;
+                        push_table_failure(
+                            failures,
+                            name,
+                            cp,
+                            flag.to_string(),
+                            "<surrogate>".to_owned(),
+                        );
+                    }
+                    continue;
+                }
+                (flag.to_string(), sag2_core::is_alnum(scalar).to_string())
             }
             other => return Err(format!("unknown unicode table {other}")),
         };
