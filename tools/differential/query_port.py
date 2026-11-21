@@ -4,6 +4,14 @@ The dump is a development surface (`crates/sag2-bench/src/dump.rs`); parsing it
 back into the same record shape `query_reference` produces lets the comparator
 work on values, not on two text formats.  Floats were written with Rust's `{:?}`
 (shortest round-trip), so `float()` recovers the exact bits.
+
+Errors are parsed into `{"class", "detail"}` identities: the class is the
+dump's cross-implementation vocabulary (`sqlite`, `missing_chunk`, …), and the
+comparator compares identities rather than two languages' error spellings.  The
+`#` header is authoritative for the parameters the dump actually ran with
+(`limit`, `max_hops`, `seed_k`, `expansion_term_limit`); a dump without one is
+malformed, and `compare_query.compare_parameters` reports a driver/header
+mismatch as a comparison error.
 """
 
 from __future__ import annotations
@@ -13,6 +21,10 @@ from pathlib import Path
 
 # `sag2-bench` exit codes (`main.rs`): 0 success, 2 usage error, 3 runtime.
 PANIC_EXIT = 101
+
+# The `#` keys the query stage trusts; `compare_query` checks them against the
+# driver's parameters.
+HEADER_KEYS = ("limit", "max_hops", "seed_k", "expansion_term_limit")
 
 
 class PortError(RuntimeError):
@@ -82,24 +94,38 @@ def _record(qid: str, query: str) -> dict:
         "query": query,
         "expression": None,
         "expression_error": None,
+        "terms_error": None,
         "frequency": {},
         "frequency_errors": {},
         "hop0": [],
         "pruning": None,
         "retrieve_error": None,
         "expansion": [],
-        "expansion_error": None,
+        "expansion_terms_error": None,
+        "expansion_retrieve_error": None,
         "terms": [],
         "interleave": [],
     }
 
 
+def _error(payload: list[str]) -> dict:
+    if len(payload) != 2:
+        raise PortError(f"an error row needs a class and a detail, found {payload!r}")
+    return {"class": payload[0], "detail": payload[1]}
+
+
 def parse(text: str, queries: dict[str, str] | None = None) -> dict:
-    """Parse the dump TSV into `{qid: record}` (the reference record shape)."""
+    """Parse the dump TSV into `({qid: record}, header)`."""
     records: dict[str, dict] = {}
+    meta: dict[str, str] = {}
     queries = queries or {}
     for line in text.splitlines():
-        if not line or line.startswith("#"):
+        if not line:
+            continue
+        if line.startswith("#"):
+            key, _, value = line[1:].strip().partition(" ")
+            if key in HEADER_KEYS:
+                meta[key] = value.strip()
             continue
         fields = [unescape(field) for field in line.split("\t")]
         if len(fields) < 2:
@@ -110,21 +136,23 @@ def parse(text: str, queries: dict[str, str] | None = None) -> dict:
             apply(record, item, payload)
         except (IndexError, ValueError) as error:
             raise PortError(f"dump row malformed ({item}): {line!r}: {error}") from error
-    return records
+    missing = [key for key in HEADER_KEYS if key not in meta]
+    if missing:
+        raise PortError(f"dump header is missing {missing}")
+    return {"queries": records, "meta": meta}
 
 
 def apply(record: dict, item: str, payload: list[str]) -> None:
     if item == "expression":
         record["expression"] = payload[0]
     elif item == "expression.error":
-        record["expression_error"] = payload[0]
+        record["expression_error"] = _error(payload)
+    elif item == "terms.error":
+        record["terms_error"] = _error(payload)
     elif item == "frequency":
         record["frequency"][payload[0]] = int(payload[1])
     elif item == "frequency.error":
-        if len(payload) == 2:
-            record["frequency_errors"][payload[0]] = payload[1]
-        else:
-            record["frequency_errors"]["*"] = payload[0]
+        record["frequency_errors"][payload[0]] = _error(payload[1:])
     elif item == "hop0":
         record["hop0"].append(
             {
@@ -135,11 +163,13 @@ def apply(record: dict, item: str, payload: list[str]) -> None:
             }
         )
     elif item == "pruning":
-        ids = [int(value) for value in payload[1].split(",") if value]
-        record["pruning"] = {"decision": payload[0], "ids": ids}
+        record["pruning"] = {"decision": payload[0]}
     elif item == "retrieve.error":
-        record["retrieve_error"] = payload[0]
+        record["retrieve_error"] = _error(payload)
     elif item == "expansion.counts":
+        name_present = int(payload[6])
+        if name_present not in (0, 1):
+            raise PortError(f"expansion.counts name flag is not 0/1: {payload[6]!r}")
         record["expansion"].append(
             {
                 "term_rank": int(payload[0]),
@@ -148,7 +178,7 @@ def apply(record: dict, item: str, payload: list[str]) -> None:
                 "term_frequency": int(payload[3]),
                 "document_frequency": int(payload[4]),
                 "seed_document_id": int(payload[5]),
-                "name": None if payload[6] == "-" else payload[6],
+                "name": payload[7] if name_present else None,
             }
         )
     elif item == "expansion.floats":
@@ -159,6 +189,11 @@ def apply(record: dict, item: str, payload: list[str]) -> None:
         )
         if target is None:
             raise PortError(f"expansion.floats without counts for rank {rank}")
+        if target["term"] != payload[1]:
+            raise PortError(
+                f"expansion.floats term {payload[1]!r} does not match rank {rank} "
+                f"({target['term']!r})"
+            )
         target.update(
             {
                 "idf": float(payload[2]),
@@ -169,8 +204,10 @@ def apply(record: dict, item: str, payload: list[str]) -> None:
                 "seed_jev_score": float(payload[7]),
             }
         )
-    elif item == "expansion.error":
-        record["expansion_error"] = payload[0]
+    elif item == "expansion.terms.error":
+        record["expansion_terms_error"] = _error(payload)
+    elif item == "expansion.retrieve.error":
+        record["expansion_retrieve_error"] = _error(payload)
     elif item == "term.meta":
         record["terms"].append(
             {
@@ -200,12 +237,15 @@ def apply(record: dict, item: str, payload: list[str]) -> None:
             }
         )
     elif item == "term.error":
+        # A dropped error would make "the port errored" look like "the port
+        # succeeded"; an unresolvable row is a malformed dump, not silence.
         target = next(
             (entry for entry in record["terms"] if entry["term_rank"] == int(payload[0])),
             None,
         )
-        if target is not None:
-            target["error"] = payload[1]
+        if target is None:
+            raise PortError(f"term.error without meta for rank {payload[0]}")
+        target["error"] = _error(payload[1:])
     elif item == "interleave":
         record["interleave"].append(
             {

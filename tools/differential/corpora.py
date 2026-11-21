@@ -91,6 +91,17 @@ QUERIES = [
     "MÜNCHEN 内存",
 ]
 
+# The boundary shapes the query stage must reach: an empty expression (both
+# sides build `""` and SQLite refuses it), a single token, and a query with more
+# distinct tokens than `match_query`'s 80-term cap (the first 80 survive, so the
+# hop still ranks and expands).  `--limit 1` / `--limit 100` are separate runs
+# (`run.QUERY_LIMITS`), not queries.
+EMPTY_QUERY = ""
+SINGLE_TOKEN_QUERY = "Rust"
+CAP_QUERY = "Rust ownership " + " ".join(f"tok{index}" for index in range(100))
+CAP_QUERY_TOKENS = len(CAP_QUERY.split())
+CAP_QUERY_TERMS = 80
+
 # The queries the query-result differential replays on every seed corpus.  They
 # are anchored in the shared anchor rows (`_anchors`), so every seed answers
 # them from the same documents and a divergence is not seed-specific noise.
@@ -105,6 +116,9 @@ QUERY_SET = [
     "Markdown 文档 标题",
     "Café Ångström İstanbul",
     "differential corpus chunk ranking",
+    EMPTY_QUERY,
+    SINGLE_TOKEN_QUERY,
+    CAP_QUERY,
 ]
 
 # The pruning corpus (`sag2.py:500-520`).  The branch needs `limit >= 100`, at
@@ -112,6 +126,15 @@ QUERY_SET = [
 # eight two-character words three times, so every IDF sits on the 1e-6 floor
 # and the restricted ranking reaches the limit with a weakest score above
 # `2.2 * sum(unselected IDFs)`: the branch runs and accepts.
+#
+# The accepted result is provably the same ranking as the fallback whenever the
+# branch accepts and the restricted set has at least `limit` rows: the bound is
+# `2.2 * sum(unselected IDFs)`, and `2.2` is BM25's per-term ceiling (`k1 + 1`,
+# `sag_rank.c`), so a document matching only the unselected phrases scores at
+# most the bound while the 100th restricted document scores strictly above it.
+# No extra rows can therefore change the accepted ids/scores; the observable
+# contract of this corpus is the decision itself (`accepted`, and the other two
+# outcomes on the seed queries), which `run_prune` asserts.
 PRUNE_QUERY = "内存 安全 借用 编译 运行 并发 线程 事务"
 PRUNE_UNIT = "内存安全借用编译运行并发线程事务。"
 PRUNE_DOCUMENTS = 160

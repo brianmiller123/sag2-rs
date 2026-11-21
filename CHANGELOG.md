@@ -119,6 +119,21 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Changed
 
+- The query-result differential compares error *identity* instead of treating a
+  two-sided error as agreement, so a port error is always a `query.error`
+  divergence unless both sides failed with the same class and stable detail; it
+  anchors the documented `repair_names` refusal to
+  `sag2.py:672 retrieve_expansion -> sag2.py:418 repair_names -> sag2.py:411
+  replace` (an unrelated `KeyError` is `query.reference_error` and fails the
+  run), compares the refused query's already-produced expansion list, runs both
+  `--limit 100` and `--limit 1`, and adds the empty, single-token and
+  over-80-term query shapes.  `sag2-bench dump`'s error rows carry a
+  cross-implementation class, `expansion.counts` carries an explicit
+  name-presence flag, and the `pruning` row no longer repeats the hop-0 ids.
+  A pure tie-order difference under the reference's code-point collator stub is
+  recorded as reference-side `query.reference_collation`; the differential does
+  not evidence UCA parity (Gate B `sortkeys` does).  The previous differential
+  shape was introduced in `c6936f0` (`#Q-1`).
 - `Document::idx` is a [`DocumentIdx`] (`Absent`, `Null`, `Text`) instead of
   `Option<&str>`, and `chunk_document` returns `Result<_, ChunkError>`. The
   enum keeps a missing `idx` key and an explicit `"idx": null` apart: the

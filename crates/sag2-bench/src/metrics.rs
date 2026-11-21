@@ -166,7 +166,14 @@ fn is_data(line: &str) -> bool {
 }
 
 /// Parse a `qid<TAB>query` file.
-pub(crate) fn parse_queries(text: &str) -> Result<Vec<QueryRow>, String> {
+///
+/// `allow_empty_query` exists for `dump`, the differential harness's
+/// observation surface: the empty query is a boundary shape it must compare,
+/// and the reference driver is handed it directly.  A benchmark run keeps the
+/// stricter contract (an empty query has no metric to measure).  A row with
+/// only a qid is still an error unless it carries the tab, so a malformed line
+/// cannot be mistaken for an empty query.
+pub(crate) fn parse_queries(text: &str, allow_empty_query: bool) -> Result<Vec<QueryRow>, String> {
     let mut rows = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for (offset, line) in text.lines().enumerate() {
@@ -175,18 +182,22 @@ pub(crate) fn parse_queries(text: &str) -> Result<Vec<QueryRow>, String> {
             continue;
         }
         let columns = columns(line);
-        if columns.len() != 2 {
-            return Err(format!(
-                "line {number}: a query row is `qid<TAB>query` (found {} column(s))",
-                columns.len()
-            ));
-        }
-        let qid = columns[0].trim();
-        let query = columns[1].trim();
+        let (qid, query) = match columns.as_slice() {
+            [qid] if line.contains('\t') => (*qid, ""),
+            [qid, query] => (*qid, *query),
+            _ => {
+                return Err(format!(
+                    "line {number}: a query row is `qid<TAB>query` (found {} column(s))",
+                    columns.len()
+                ))
+            }
+        };
+        let qid = qid.trim();
+        let query = query.trim();
         if qid.is_empty() {
             return Err(format!("line {number}: the query id is empty"));
         }
-        if query.is_empty() {
+        if query.is_empty() && !allow_empty_query {
             return Err(format!("line {number}: the query text is empty"));
         }
         if !seen.insert(qid.to_owned()) {
@@ -380,7 +391,8 @@ mod tests {
 
     #[test]
     fn queries_skip_comments_and_accept_a_trailing_tab() {
-        let rows = parse_queries("# query set\n\nq1\tharbour light\t\nq2\tsnow\n").expect("rows");
+        let rows =
+            parse_queries("# query set\n\nq1\tharbour light\t\nq2\tsnow\n", false).expect("rows");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].qid, "q1");
         assert_eq!(rows[0].query, "harbour light");
@@ -388,8 +400,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_query_text_is_accepted_only_when_asked_for() {
+        let rows = parse_queries("q1\t\nq2\tRust\n", true).expect("rows");
+        assert_eq!(rows[0].query, "");
+        assert_eq!(rows[1].query, "Rust");
+        let error = parse_queries("q1\n", true).expect_err("a bare qid is malformed");
+        assert!(error.contains("found 1 column"), "{error}");
+        let error = parse_queries("q1\t\n", false).expect_err("benchmark rows need text");
+        assert!(error.contains("query text is empty"), "{error}");
+    }
+
+    #[test]
     fn duplicate_query_ids_name_the_line() {
-        let error = parse_queries("q1\ta\n# comment\nq1\tb\n").expect_err("duplicate");
+        let error = parse_queries("q1\ta\n# comment\nq1\tb\n", false).expect_err("duplicate");
         assert!(error.contains("line 3"), "{error}");
         assert!(error.contains("duplicate query id"), "{error}");
     }

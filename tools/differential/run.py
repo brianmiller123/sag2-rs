@@ -14,13 +14,23 @@ and compares every semantic row the plan names:
   `NEAR`, `*`, CJK, combining marks and mixed case).
 
 With `--with-queries` it also compares the *query results* against the reference
-run in-process with the real `native/sag_rank.c` extension:
+run in-process with the real `native/sag_rank.c` extension, at `--limit 100`
+and `--limit 1`:
 
 * hop-0 ranked chunk ids, document ids and `sag_bm25` scores (bit equality);
-* the hop-0 pruning decision and its ranked ids (`limit >= 100` only);
+* the hop-0 pruning decision (`limit >= 100` only);
 * `frequency(term)` per query term;
-* `expansion_terms` records (ids/counts/strings exactly, every float by bits);
+* `expansion_terms` records (ids/counts/strings exactly, every float by bits;
+  `idf` is recomputed by the reference driver);
 * `retrieve_expansion`'s per-term restricted lists and the interleaved hits.
+
+The query set includes the empty expression, a single token and a query over
+`match_query`'s 80-term cap.  Errors are compared by identity (class + stable
+detail), a port error is a divergence, the documented `repair_names` refusal is
+anchored to its call path, and the reference's code-point collation stub is
+recorded as `query.reference_collation` instead of pretending to evidence UCA
+parity.  A run is refused when a content-bearing item only ever compared two
+empty sequences.
 
 `--prune-corpus` adds a corpus built to make the pruning branch accept, and
 asserts that the reference dump records `accepted` for it.  Both flags default
@@ -79,8 +89,10 @@ DEFAULT_SEEDS = (1, 2, 3, 4, 5)
 
 # The query-result stage (`--with-queries`) runs one hop-0 retrieval and one
 # expansion retrieval per query, with `candidate_k = --limit`.  `100` is the
-# search default and the smallest limit that reaches the pruning branch.
-QUERY_LIMIT = 100
+# search default and the smallest limit that reaches the pruning branch; `1` is
+# the smallest legal limit, so both ends of the documented `limit` range are
+# compared.
+QUERY_LIMITS = (100, 1)
 QUERY_MAX_HOPS = 1
 
 # `main` returns this when the run compared something and found a difference —
@@ -210,16 +222,41 @@ def evaluate(
     if query_set is not None:
         if bench is None:
             raise HarnessError("--with-queries needs the sag2-bench path")
-        result["query"] = evaluate_query(
-            sag2,
-            bench,
-            rows,
-            corpus_bytes,
-            reference_index,
-            port_index,
-            work,
-            query_set,
-        )
+        measured = [
+            evaluate_query(
+                sag2,
+                bench,
+                rows,
+                corpus_bytes,
+                reference_index,
+                port_index,
+                work,
+                query_set,
+                limit,
+            )
+            for limit in QUERY_LIMITS
+        ]
+        coverage = compare_query.Coverage()
+        for entry in measured:
+            coverage.merge(compare_query.Coverage.from_dict(entry["coverage"]))
+        result["query"] = {
+            "environment": measured[0]["environment"],
+            "limits": {str(entry["limit"]): entry for entry in measured},
+            "divergences": [
+                divergence
+                for entry in measured
+                for divergence in entry["divergences"]
+            ],
+            "reference_side": [
+                divergence
+                for entry in measured
+                for divergence in entry["reference_side"]
+            ],
+            "records": {
+                str(entry["limit"]): entry["records"] for entry in measured
+            },
+            "coverage": coverage.as_dict(),
+        }
         result["divergences"] = result["divergences"] + result["query"]["divergences"]
 
     def canonical(raw: str) -> str:
@@ -249,35 +286,57 @@ def evaluate_query(
     port_index: Path,
     work: Path,
     query_set: list[str],
+    limit: int,
 ) -> dict:
-    """Dump both sides' query results and compare them item by item.
+    """Dump both sides' query results at `limit` and compare them item by item.
 
     The query set is written as `qid<TAB>query` with stable `q<position>` ids,
-    so both drivers label rows identically without depending on query text.
+    so both drivers label rows identically without depending on query text.  The
+    port runs first: its `#` header is authoritative for the parameters the
+    dump actually used, and `compare_parameters` reports a disagreement with the
+    driver's request or the reference's own defaults as a comparison error.
     """
     labelled = [(f"q{position}", query) for position, query in enumerate(query_set)]
-    queries_path = work / "queries.tsv"
+    queries_path = work / f"queries-{limit}.tsv"
     queries_path.write_text(
         "".join(f"{qid}\t{query}\n" for qid, query in labelled), encoding="utf-8"
-    )
-    reference_surface = query_reference.dump(
-        sag2, rows, corpus_bytes, reference_index, labelled, QUERY_LIMIT, QUERY_MAX_HOPS
     )
     port_surface = query_port.dump(
         bench,
         port_index,
         queries_path,
-        QUERY_LIMIT,
+        limit,
         QUERY_MAX_HOPS,
         dict(labelled),
     )
-    compared = compare_query.compare(reference_surface["queries"], port_surface)
-    divergences, reference_side = compare_query.split_reference_side(compared)
+    reference_surface = query_reference.dump(
+        sag2, rows, corpus_bytes, reference_index, labelled, limit, QUERY_MAX_HOPS
+    )
+    compared, coverage = compare_query.compare(
+        reference_surface["queries"],
+        port_surface["queries"],
+        reference_surface["environment"]["pyuca"],
+    )
+    parameters = compare_query.compare_parameters(
+        port_surface["meta"], reference_surface["environment"], limit, QUERY_MAX_HOPS
+    )
+    probe = compare_query.probe_port_error(
+        reference_surface["queries"],
+        port_surface["queries"],
+        reference_surface["environment"]["pyuca"],
+    )
+    divergences, reference_side = compare_query.split_reference_side(
+        compared + parameters
+    )
     return {
+        "limit": limit,
         "environment": reference_surface["environment"],
         "records": reference_surface["queries"],
         "divergences": divergences,
         "reference_side": reference_side,
+        "parameters": port_surface["meta"],
+        "probe": probe,
+        "coverage": coverage.as_dict(),
     }
 
 
@@ -411,6 +470,22 @@ def run_seed(
                 f"seed {seed}: the {side.removesuffix('_error')} build failed on the main "
                 f"corpus: {result[side]}"
             )
+    if "query" in result:
+        # The query set contains the documented refusal, so the port-error probe
+        # must have run at at least one limit: a run that never exercised the
+        # "port error is one divergence" contract is not acceptance evidence.
+        # The refusal is limit-dependent (the alias only enters the expansion
+        # walk at `--limit 100`), so requiring it at every limit would be wrong.
+        ran = [
+            entry["probe"]
+            for entry in result["query"]["limits"].values()
+            if entry["probe"].get("ran")
+        ]
+        if not ran:
+            raise HarnessError(
+                f"seed {seed}: the port-error probe did not run at any limit; "
+                "the query set must contain the documented reference refusal"
+            )
     work = Path(result["work"])
     probes = [
         evaluate_invalid(sag2, cli, invalid_rows, work, name)
@@ -426,6 +501,29 @@ def run_seed(
         item = table_item(divergence["family"])
         result["checks"][item] = result["checks"].get(item, 0) + 1
     return result
+
+
+def assert_coverage(results: list[dict]) -> None:
+    """Refuse a run where a content-bearing item only compared empty surfaces.
+
+    An item may be 0 because both sides produced nothing, which is not
+    evidence.  Every content-bearing item must have compared content at least
+    once across the run (or be declared `may_be_empty`).
+    """
+    coverage = compare_query.Coverage()
+    for result in results:
+        if "query" in result:
+            coverage.merge(
+                compare_query.Coverage.from_dict(result["query"]["coverage"])
+            )
+    missing = coverage.missing()
+    if missing:
+        raise HarnessError(
+            "vacuity: these compared items never saw a non-empty comparison: "
+            + ", ".join(
+                f"{item} ({count} empty)" for item, count in sorted(missing.items())
+            )
+        )
 
 
 def run_prune(sag2, cli: Path, bench: Path, root: Path) -> dict:
@@ -445,7 +543,7 @@ def run_prune(sag2, cli: Path, bench: Path, root: Path) -> dict:
             )
     decisions = {
         qid: record["pruning"]["decision"] if record["pruning"] else None
-        for qid, record in result["query"]["records"].items()
+        for qid, record in result["query"]["records"]["100"].items()
     }
     if "accepted" not in decisions.values():
         raise HarnessError(
@@ -655,31 +753,40 @@ def summary_markdown(results: list[dict], seeds: list[int]) -> str:
 
 
 def query_markdown(results: list[dict]) -> str:
-    """The query-result table: one row per comparison item, one column per corpus."""
-    columns = [
-        (
-            result["seed"],
-            result["query"]["divergences"] + result["query"].get("reference_side", []),
-        )
-        for result in results
-        if "query" in result
-    ]
-    if not columns:
+    """The query-result table: one row per item, one column per corpus and limit."""
+    columns_by_limit: dict[int, list[tuple[str, list[dict]]]] = {}
+    for result in results:
+        if "query" not in result:
+            continue
+        for limit, entry in result["query"]["limits"].items():
+            columns_by_limit.setdefault(int(limit), []).append(
+                (
+                    f"{result['seed']}@{limit}",
+                    entry["divergences"] + entry["reference_side"],
+                )
+            )
+    if not columns_by_limit:
         return ""
-    lines = [
-        "| compared item | "
-        + " | ".join(f"corpus {label}" for label, _ in columns)
-        + " | total |",
-        "|---|" + "---|" * (len(columns) + 1),
-    ]
-    for item in compare_query.TABLE_ITEMS:
-        cells = [
-            str(compare_query.counts_by_item(divergences).get(item, 0))
-            for _, divergences in columns
+    blocks = []
+    for limit in sorted(columns_by_limit, reverse=True):
+        columns = columns_by_limit[limit]
+        lines = [
+            f"### `--limit {limit}` (hop-0 + one expansion hop)",
+            "",
+            "| compared item | "
+            + " | ".join(f"corpus {label}" for label, _ in columns)
+            + " | total |",
+            "|---|" + "---|" * (len(columns) + 1),
         ]
-        total = sum(int(cell) for cell in cells)
-        lines.append(f"| `{item}` | " + " | ".join(cells) + f" | {total} |")
-    return "\n".join(lines) + "\n"
+        for item in compare_query.TABLE_ITEMS:
+            cells = [
+                str(compare_query.counts_by_item(divergences).get(item, 0))
+                for _, divergences in columns
+            ]
+            total = sum(int(cell) for cell in cells)
+            lines.append(f"| `{item}` | " + " | ".join(cells) + f" | {total} |")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
 
 
 def strip_internal(result: dict) -> dict:
@@ -689,11 +796,23 @@ def strip_internal(result: dict) -> dict:
     }
     if "query" in stripped:
         # The reference records are the comparison input, not evidence to keep:
-        # the divergences and the environment are what a reader needs.
+        # the divergences, parameters and probe results are what a reader needs.
+        query = stripped["query"]
         stripped["query"] = {
-            "environment": stripped["query"]["environment"],
-            "divergences": stripped["query"]["divergences"],
-            "reference_side": stripped["query"].get("reference_side", []),
+            "environment": query["environment"],
+            "limits": {
+                limit: {
+                    "limit": entry["limit"],
+                    "parameters": entry["parameters"],
+                    "probe": entry["probe"],
+                    "divergences": entry["divergences"],
+                    "reference_side": entry["reference_side"],
+                }
+                for limit, entry in query["limits"].items()
+            },
+            "divergences": query["divergences"],
+            "reference_side": query["reference_side"],
+            "coverage": query["coverage"],
         }
     return stripped
 
@@ -778,6 +897,7 @@ def main(argv=None) -> int:
         for divergence in result["divergences"]:
             item = table_item(divergence["family"])
             result["checks"][item] = result["checks"].get(item, 0) + 1
+        assert_coverage([result])
         (args.out / "corpus-result.json").write_text(
             json.dumps(strip_internal(result), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -857,6 +977,11 @@ def main(argv=None) -> int:
         case.update(remeasure(sag2, args.cli, case, build_root))
         write_repro(repro_root / f"{position:02d}", case)
 
+    # Non-vacuity: an item may be 0 because both sides produced nothing, which
+    # is not evidence.  Every content-bearing item must have compared content
+    # at least once across the run (or be declared `may_be_empty`).
+    assert_coverage(results)
+
     summary = {
         "seeds": seeds,
         "environment": next(
@@ -872,9 +997,21 @@ def main(argv=None) -> int:
         ),
         "checks": {str(result["seed"]): result["checks"] for result in results},
         "query_checks": {
-            str(result["seed"]): compare_query.counts_by_item(
-                result["query"]["divergences"] + result["query"].get("reference_side", [])
+            f"{result['seed']}@{limit}": compare_query.counts_by_item(
+                entry["divergences"] + entry["reference_side"]
             )
+            for result in results
+            if "query" in result
+            for limit, entry in result["query"]["limits"].items()
+        },
+        "query_probes": {
+            f"{result['seed']}@{limit}": entry["probe"]
+            for result in results
+            if "query" in result
+            for limit, entry in result["query"]["limits"].items()
+        },
+        "query_coverage": {
+            str(result["seed"]): result["query"]["coverage"]
             for result in results
             if "query" in result
         },
@@ -925,6 +1062,6 @@ def main(argv=None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except HarnessError as error:
+    except (HarnessError, query_port.PortError) as error:
         print(f"differential: {error}", file=sys.stderr)
         raise SystemExit(3) from error

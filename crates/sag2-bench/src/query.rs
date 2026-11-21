@@ -320,8 +320,8 @@ fn execute(config: &Config) -> Result<(), String> {
             config.queries.display()
         )
     })?;
-    let rows =
-        parse_queries(&text).map_err(|error| format!("{}: {error}", config.queries.display()))?;
+    let rows = parse_queries(&text, false)
+        .map_err(|error| format!("{}: {error}", config.queries.display()))?;
     let index = open_existing(&config.index, config.profile)
         .map_err(|error| format!("cannot open {}: {error}", config.index.display()))?;
     let options = SearchOptions {

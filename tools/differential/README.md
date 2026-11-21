@@ -38,19 +38,63 @@ python3 tools/differential/run.py --with-queries --seeds 1,2,3,4,5 --prune-corpu
 
 `--with-queries` compares the actual retrieval results (`sag2-bench dump`
 against an in-process reference run with the real `native/sag_rank.c`
-extension, `query_reference.py`): hop-0 chunk/document ids and `sag_bm25` scores,
-the pruning decision, `frequency(term)`, every `expansion_terms` field, the
+extension, `query_reference.py`) at both ends of the documented limit range
+(`--limit 100` and `--limit 1`): hop-0 chunk/document ids and `sag_bm25` scores,
+the pruning decision, `frequency(term)`, every `expansion_terms` field (the
+reference driver recomputes `idf`, which the reference does not return), the
 per-term restricted rankings and the `retrieve_expansion` interleave.  Ids,
 order, counts and strings are exact; every float is compared by `f64` bits and
 a mismatch reports its ULP distance (`compare_query.py`).  `--prune-corpus`
 adds a corpus built so the pruning branch accepts, and asserts that decision.
 `--bench` defaults to `target/debug/sag2-bench`.
 
-A reference-side `KeyError` from `repair_names` (the reference's `regex` V0
-folding matches an alias whose `str.casefold()` is not a key) is recorded as
-`query.reference_refusal` and does **not** fail the run; the port deliberately
-does not emulate that folding table, so the expansion surface is unverified for
-that query only.
+The comparison's query-shaped boundaries are deliberate and measured:
+
+* the empty query (`""`) gives both sides the empty expression, which SQLite
+  refuses (`fts5: syntax error near ""`); the error identities agree;
+* a single-token query;
+* a query with more distinct tokens than `match_query`'s 80-term cap (the
+  expression carries exactly 80 terms and still ranks/expands);
+* `--limit 1` and `--limit 100`, the smallest legal limit and the search
+  default (the smallest pruning-enabled limit);
+* `excluded` is empty for the hop-0 retrieval only; the expansion hop excludes
+  every hop-0 hit, and non-empty `excluded` sets are covered by Gate A
+  (`golden/retrieve.jsonl`, limits 1/7/99/100 and set sizes 0–160), not by this
+  stage.
+
+The dump's `#` header is authoritative: `compare_parameters` reports a
+mismatch between the requested/reference parameters (`limit`, `max_hops`,
+`seed_k`, `expansion_term_limit`) and the header as a `query.parameters`
+comparison error.  `expanded` terms with no alias name carry an explicit
+`name present` flag, so a literal `-` never collides with absence.
+
+Errors are compared by identity, not agreement: a port error is one
+`query.error` divergence unless *both* sides failed with the same class and
+stable detail.  A reference-side `KeyError` is recorded as
+`query.reference_refusal` only when its call path is the documented
+`sag2.py:672 retrieve_expansion -> sag2.py:418 repair_names -> sag2.py:411
+replace` and the key is a quoted string; any other reference `KeyError` (for
+example the int-keyed materialisation one) is `query.reference_error` and fails
+the run.  The refusal row names the anchor and the surfaces the reference never
+produced, and the expansion list it did produce is still compared.  A probe
+that injects a port error on that refused query must yield exactly one
+divergence; the harness runs it and records the result in
+`summary.json`'s `query_probes`.
+
+A reference-side collation difference is recorded as
+`query.reference_collation`: the reference's `pyuca` dependency is absent, so
+the driver sorts with the code-point stub while the port uses the DUCET 9.0.0
+table.  The row is emitted only when the term multiset and every per-term value
+agree and the order differs within exact-score ties; it is therefore a recorded
+reference-environment substitution, not port-side evidence.  This differential
+does **not** evidence collation parity — Gate B's `sortkeys` fixtures
+(`sk_cp.bin.gz` for every code point, `sk_pairs.bin.gz`, `sk_vocab.jsonl`, all
+from pyuca 1.2 / UCA 9.0.0 per `golden/manifest.json`) do.
+
+A run also fails when a content-bearing item only ever compared two empty
+sequences (unless the item is declared `may_be_empty`): a zero must be a
+measured comparison, not an empty one.  The per-item coverage counts are
+persisted in `summary.json`'s `query_coverage`.
 
 `--reference` and `--cli` default to `../SAG-Benchmark/sag2/scripts` and
 `target/debug/sag2-cli` relative to this repository.  The output directory

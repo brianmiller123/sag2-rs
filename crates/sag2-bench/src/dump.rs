@@ -19,14 +19,22 @@
 //! |---|---|---|---|---|
 //! | `expression` | the FTS5 expression | | | |
 //! | `hop0` | rank (0-based) | chunk id | document id | score |
-//! | `pruning` | `not_attempted`/`rejected`/`accepted` | ranked ids | | |
+//! | `pruning` | `not_attempted`/`rejected`/`accepted` | | | |
 //! | `frequency` | term | count | | |
-//! | `expansion.counts` | term rank (1-based) | term | kind | tf, df, seed document id, name |
+//! | `expansion.counts` | term rank (1-based) | term | kind, tf, df, seed document id, name present (0/1), name |
 //! | `expansion.floats` | term rank | term | idf, context, unweighted, score, weight, seed jev |
 //! | `term.meta` | term rank | term | kind, match expression, ranking expression, count |
 //! | `term` | term rank | rank (0-based) | chunk id | document id, score |
 //! | `interleave` | rank (0-based) | chunk id | document id, score, term, term rank, bm25 rank |
-//! | `retrieve.error` / `expansion.error` | error text | | | |
+//! | `expression.error` / `terms.error` / `retrieve.error` / `expansion.terms.error` / `expansion.retrieve.error` | error class | detail |
+//! | `frequency.error` | term | error class | detail |
+//! | `term.error` | term rank | error class | detail |
+//!
+//! An error class is a stable, cross-implementation name (`sqlite`,
+//! `unknown_alias`, `analysis`, …) so the comparator can compare identities
+//! instead of parsing two languages' error spellings.  A `name present` field
+//! of `0` means the term has no alias name; the following field is then empty,
+//! so absence never collides with a literal `-`.
 //!
 //! `--max-hops 0` stops after the hop-0 items (`expression`, `hop0`,
 //! `pruning`, `frequency`).  `--max-hops 1` adds `expansion_terms`,
@@ -43,8 +51,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 
 use sag2::{
-    open_recorded, CorpusIndex, Hit, QueryOptions, Seed, DEFAULT_EXPANSION_TERM_LIMIT,
-    DEFAULT_SEED_K,
+    open_recorded, CorpusIndex, ExpansionError, Hit, QueryError, QueryOptions, Seed,
+    DEFAULT_EXPANSION_TERM_LIMIT, DEFAULT_SEED_K,
 };
 
 use crate::metrics::parse_queries;
@@ -155,8 +163,8 @@ fn execute(config: &Config) -> Result<(), String> {
             config.queries.display()
         )
     })?;
-    let rows =
-        parse_queries(&text).map_err(|error| format!("{}: {error}", config.queries.display()))?;
+    let rows = parse_queries(&text, true)
+        .map_err(|error| format!("{}: {error}", config.queries.display()))?;
     // One reader: the dump is a single-threaded observation, so a round-robin
     // pool would only add connections.  The ranking and statistics caches are
     // shared across readers and never change a result.
@@ -212,7 +220,14 @@ fn dump_query(
     let expression = match index.match_query(query) {
         Ok(expression) => expression,
         Err(error) => {
-            emit(out, qid, "expression.error", &[error.to_string()]).map_err(io_text)?;
+            emit_error(
+                out,
+                qid,
+                "expression.error",
+                expansion_class(&error),
+                &error,
+            )
+            .map_err(io_text)?;
             return Ok(());
         }
     };
@@ -232,14 +247,19 @@ fn dump_query(
                         emit(out, qid, "frequency", &[term, count.to_string()]).map_err(io_text)?
                     }
                     Err(error) => {
-                        emit(out, qid, "frequency.error", &[term, error.to_string()])
-                            .map_err(io_text)?;
+                        emit(
+                            out,
+                            qid,
+                            "frequency.error",
+                            &[term, query_class(&error).to_owned(), error.to_string()],
+                        )
+                        .map_err(io_text)?;
                     }
                 }
             }
         }
         Err(error) => {
-            emit(out, qid, "frequency.error", &[error.to_string()]).map_err(io_text)?;
+            emit_error(out, qid, "terms.error", "analysis", &error).map_err(io_text)?;
         }
     }
 
@@ -247,26 +267,14 @@ fn dump_query(
     let hop0 = match index.retrieve_with_decision(&expression, &excluded, config.limit) {
         Ok(retrieval) => retrieval,
         Err(error) => {
-            emit(out, qid, "retrieve.error", &[error.to_string()]).map_err(io_text)?;
+            emit_error(out, qid, "retrieve.error", query_class(&error), &error).map_err(io_text)?;
             return Ok(());
         }
     };
     for (rank, hit) in hop0.hits.iter().enumerate() {
         emit_row(out, qid, "hop0", rank, hit).map_err(io_text)?;
     }
-    let ids = hop0
-        .hits
-        .iter()
-        .map(|hit| hit.id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    emit(
-        out,
-        qid,
-        "pruning",
-        &[hop0.pruning.as_str().to_owned(), ids],
-    )
-    .map_err(io_text)?;
+    emit(out, qid, "pruning", &[hop0.pruning.as_str().to_owned()]).map_err(io_text)?;
     if config.max_hops == 0 {
         return Ok(());
     }
@@ -275,12 +283,23 @@ fn dump_query(
     let terms = match index.expansion_terms(query, &seeds, DEFAULT_EXPANSION_TERM_LIMIT) {
         Ok(terms) => terms,
         Err(error) => {
-            emit(out, qid, "expansion.error", &[error.to_string()]).map_err(io_text)?;
+            emit_error(
+                out,
+                qid,
+                "expansion.terms.error",
+                expansion_class(&error),
+                &error,
+            )
+            .map_err(io_text)?;
             return Ok(());
         }
     };
     for (position, term) in terms.iter().enumerate() {
         let rank = (position + 1).to_string();
+        let (name_present, name) = match &term.name {
+            Some(name) => ("1".to_owned(), name.clone()),
+            None => ("0".to_owned(), String::new()),
+        };
         emit(
             out,
             qid,
@@ -292,7 +311,8 @@ fn dump_query(
                 term.term_frequency.to_string(),
                 term.document_frequency.to_string(),
                 term.seed_document_id.to_string(),
-                term.name.clone().unwrap_or_else(|| "-".to_owned()),
+                name_present,
+                name,
             ],
         )
         .map_err(io_text)?;
@@ -320,7 +340,14 @@ fn dump_query(
     let (hits, queries) = match index.retrieve_expansion(&expression, &terms, &seen, config.limit) {
         Ok(result) => result,
         Err(error) => {
-            emit(out, qid, "expansion.error", &[error.to_string()]).map_err(io_text)?;
+            emit_error(
+                out,
+                qid,
+                "expansion.retrieve.error",
+                expansion_class(&error),
+                &error,
+            )
+            .map_err(io_text)?;
             return Ok(());
         }
     };
@@ -370,7 +397,11 @@ fn dump_query(
                     out,
                     qid,
                     "term.error",
-                    &[query.term_rank.to_string(), error.to_string()],
+                    &[
+                        query.term_rank.to_string(),
+                        query_class(&error).to_owned(),
+                        error.to_string(),
+                    ],
                 )
                 .map_err(io_text)?;
             }
@@ -394,6 +425,42 @@ fn dump_query(
         .map_err(io_text)?;
     }
     Ok(())
+}
+
+/// The cross-implementation error class for a read-path failure.
+///
+/// The differential comparator compares identities, not two languages' error
+/// spellings, so this vocabulary is the port's half of the contract; the
+/// reference driver maps its exceptions onto the same names.
+fn query_class(error: &QueryError) -> &'static str {
+    match error {
+        QueryError::Sqlite(_) => "sqlite",
+        QueryError::InvalidRankStats => "invalid_rank_stats",
+        QueryError::MalformedRow { .. } => "malformed_row",
+        QueryError::MissingChunk(_) => "missing_chunk",
+        QueryError::IndexReplaced { .. } => "index_replaced",
+        QueryError::IndexUnreadable { .. } => "index_unreadable",
+        QueryError::Pool(_) => "pool",
+        _ => "other",
+    }
+}
+
+fn expansion_class(error: &ExpansionError) -> &'static str {
+    match error {
+        ExpansionError::Query(inner) => query_class(inner),
+        ExpansionError::UnknownAlias(_) => "unknown_alias",
+        ExpansionError::Analysis(_) => "analysis",
+    }
+}
+
+fn emit_error(
+    out: &mut impl Write,
+    qid: &str,
+    item: &str,
+    class: &str,
+    error: &impl std::fmt::Display,
+) -> io::Result<()> {
+    emit(out, qid, item, &[class.to_owned(), error.to_string()])
 }
 
 /// The expansion hop's seed set (`search_sag2`'s frontier, judge replaced).

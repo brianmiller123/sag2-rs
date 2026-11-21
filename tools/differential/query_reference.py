@@ -10,8 +10,10 @@ Two interpreter facts are pinned and recorded rather than assumed:
 * `pyuca` (the UCA 9.0.0 collator) is a pinned reference dependency that is
   absent here; without it `sag2.py` cannot be imported at all, so the driver
   falls back to the same `Collator` stub `reference.py` installs (it sorts by
-  code point).  A term-order divergence caused by that stub is a reference-side
-  mechanism, not a port defect.
+  code point).  A term-order difference that is purely within an exact-score
+  tie is therefore a reference-side substitution; the comparator records it as
+  `query.reference_collation` (never as a port divergence) and Gate B's
+  `sortkeys` fixtures remain the collation evidence.
 * the reference targets CPython 3.12, whose `sum()` over floats is Neumaier
   compensated.  On an older interpreter the driver shadows `sag2.sum` with that
   algorithm so the pruning bound is the one the reference implementation
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import builtins
 import hashlib
+import inspect
 import math
 import os
 import shlex
@@ -32,6 +35,7 @@ import sqlite3
 import subprocess
 import sys
 import sysconfig
+import traceback
 from pathlib import Path
 
 import reference
@@ -42,8 +46,51 @@ import reference
 PRUNED_SQL_FRAGMENT = "AND +rowid IN (SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH"
 BASE_SQL_FRAGMENT = "WITH top_hits AS MATERIALIZED"
 
-SEED_K = 10
-EXPANSION_TERM_LIMIT = 20
+def defaults(sag2) -> tuple[int, int]:
+    """The reference's own seed count and expansion cap.
+
+    Read from `search_sag2`'s signature, not copied here: the dump header is
+    the port's declaration of the same parameters, and the comparator reports a
+    disagreement as a comparison error instead of hiding it behind a second
+    literal.
+    """
+    parameters = inspect.signature(sag2.search_sag2).parameters
+    return (
+        int(parameters["seed_k"].default),
+        int(parameters["expansion_term_limit"].default),
+    )
+
+
+def error_identity(error: BaseException) -> dict:
+    """A cross-implementation error identity plus the `sag2.py` call path.
+
+    The class is the same vocabulary `sag2-bench dump` emits (`sqlite`,
+    `key_error`, …); the detail is the exception message with runs of
+    whitespace collapsed.  `call_path` is only used to anchor the documented
+    `repair_names` refusal, so an unrelated `KeyError` cannot be excused by its
+    exception type alone.
+    """
+    name = type(error).__name__
+    canonical = {
+        "OperationalError": "sqlite",
+        "DatabaseError": "sqlite",
+        "IntegrityError": "sqlite",
+        "KeyError": "key_error",
+    }.get(name, name)
+    call_path = [
+        f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+        for frame in (
+            traceback.extract_tb(error.__traceback__)
+            if error.__traceback__ is not None
+            else []
+        )
+        if Path(frame.filename).name == "sag2.py"
+    ]
+    return {
+        "class": canonical,
+        "detail": " ".join(str(error).split()),
+        "call_path": call_path,
+    }
 
 
 def _cpython312_sum(values, start=0):
@@ -113,7 +160,7 @@ def _compile_command(source: Path, output: Path) -> list[str]:
     ]
 
 
-def provenance(sag2, scripts: Path) -> dict:
+def provenance(sag2, scripts: Path, seed_k: int, expansion_term_limit: int) -> dict:
     """The ranking extension's build inputs and the interpreter pinning."""
     import jieba
     import pyuca
@@ -154,8 +201,8 @@ def provenance(sag2, scripts: Path) -> dict:
         ),
         "sum": "cpython312-compat" if sag2.sum is _cpython312_sum else "native",
         "query_workers": sag2.QUERY_WORKERS,
-        "seed_k": SEED_K,
-        "expansion_term_limit": EXPANSION_TERM_LIMIT,
+        "seed_k": seed_k,
+        "expansion_term_limit": expansion_term_limit,
     }
 
 
@@ -176,8 +223,8 @@ def pruning_decision(trace: list[str]) -> str:
     return "rejected" if fell_back else "accepted"
 
 
-def _seeds(hits: list[dict]) -> list[dict]:
-    """The expansion hop's seeds: the first `SEED_K` hop-0 hits.
+def _seeds(hits: list[dict], seed_k: int) -> list[dict]:
+    """The expansion hop's seeds: the first `seed_k` hop-0 hits.
 
     No judge runs, so `jev_score` is the hop-0 fusion score `1/(61+i)`
     (`sag2.py:976`); the port's `dump` uses the same rule.
@@ -188,7 +235,7 @@ def _seeds(hits: list[dict]) -> list[dict]:
             "jev_score": 1.0 / (61.0 + position),
             "content": hit["content"],
         }
-        for position, hit in enumerate(hits[:SEED_K])
+        for position, hit in enumerate(hits[:seed_k])
     ]
 
 
@@ -198,24 +245,35 @@ def _new_record(qid: str, query: str) -> dict:
         "query": query,
         "expression": None,
         "expression_error": None,
+        "terms_error": None,
         "frequency": {},
         "frequency_errors": {},
         "hop0": [],
         "pruning": None,
         "retrieve_error": None,
         "expansion": [],
-        "expansion_error": None,
+        "expansion_terms_error": None,
+        "expansion_retrieve_error": None,
         "terms": [],
         "interleave": [],
     }
 
 
-def query_record(sag2, index, qid: str, query: str, limit: int, max_hops: int) -> dict:
+def query_record(
+    sag2,
+    index,
+    qid: str,
+    query: str,
+    limit: int,
+    max_hops: int,
+    seed_k: int,
+    expansion_term_limit: int,
+) -> dict:
     record = _new_record(qid, query)
     try:
         expression = index.match_query(query)
     except Exception as error:  # noqa: BLE001 - the reference's own error is the datum
-        record["expression_error"] = f"{type(error).__name__}: {error}"
+        record["expression_error"] = error_identity(error)
         return record
     record["expression"] = expression
 
@@ -223,21 +281,18 @@ def query_record(sag2, index, qid: str, query: str, limit: int, max_hops: int) -
         try:
             record["frequency"][term] = index.frequency(term)
         except Exception as error:  # noqa: BLE001
-            record["frequency_errors"][term] = f"{type(error).__name__}: {error}"
+            record["frequency_errors"][term] = error_identity(error)
 
     trace: list[str] = []
     index.db.set_trace_callback(trace.append)
     try:
         hits = index.retrieve(expression, set(), limit, None)
     except Exception as error:  # noqa: BLE001
-        record["retrieve_error"] = f"{type(error).__name__}: {error}"
+        record["retrieve_error"] = error_identity(error)
         return record
     finally:
         index.db.set_trace_callback(None)
-    record["pruning"] = {
-        "decision": pruning_decision(trace),
-        "ids": [hit["id"] for hit in hits],
-    }
+    record["pruning"] = {"decision": pruning_decision(trace)}
     record["hop0"] = [
         {
             "rank": rank,
@@ -251,9 +306,11 @@ def query_record(sag2, index, qid: str, query: str, limit: int, max_hops: int) -
         return record
 
     try:
-        terms = index.expansion_terms(query, _seeds(hits), EXPANSION_TERM_LIMIT)
+        terms = index.expansion_terms(
+            query, _seeds(hits, seed_k), expansion_term_limit
+        )
     except Exception as error:  # noqa: BLE001
-        record["expansion_error"] = f"{type(error).__name__}: {error}"
+        record["expansion_terms_error"] = error_identity(error)
         return record
     for term in terms:
         frequency = term["document_frequency"]
@@ -280,7 +337,10 @@ def query_record(sag2, index, qid: str, query: str, limit: int, max_hops: int) -
     try:
         expansion_hits, queries = index.retrieve_expansion(expression, terms, seen, limit)
     except Exception as error:  # noqa: BLE001
-        record["expansion_error"] = f"{type(error).__name__}: {error}"
+        # `retrieve_expansion` is where the documented `repair_names` refusal
+        # surfaces; the expansion term list above is already recorded, so the
+        # comparator can still compare it.  Only `terms`/`interleave` are lost.
+        record["expansion_retrieve_error"] = error_identity(error)
         return record
     for item in queries:
         # The per-term restricted ranking is the list `retrieve_expansion`
@@ -302,7 +362,7 @@ def query_record(sag2, index, qid: str, query: str, limit: int, max_hops: int) -
             error = None
         except Exception as failure:  # noqa: BLE001
             row_records = []
-            error = f"{type(failure).__name__}: {failure}"
+            error = error_identity(failure)
         record["terms"].append(
             {
                 "term_rank": item["term_rank"],
@@ -354,12 +414,24 @@ def dump(
     distinct expressions per corpus; a future set with a repeated expression
     must deduplicate it or the decision would read `not_attempted`.
     """
+    seed_k, expansion_term_limit = defaults(sag2)
     index = sag2.CorpusIndex(db_path, rows, reference.fingerprint(corpus_bytes))
     try:
         return {
-            "environment": provenance(sag2, Path(sag2.__file__).parent),
+            "environment": provenance(
+                sag2, Path(sag2.__file__).parent, seed_k, expansion_term_limit
+            ),
             "queries": {
-                qid: query_record(sag2, index, qid, query, limit, max_hops)
+                qid: query_record(
+                    sag2,
+                    index,
+                    qid,
+                    query,
+                    limit,
+                    max_hops,
+                    seed_k,
+                    expansion_term_limit,
+                )
                 for qid, query in queries
             },
         }
