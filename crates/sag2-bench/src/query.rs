@@ -242,6 +242,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 if parsed == 0 {
                     return Err("--candidate-k must be at least 1".to_owned());
                 }
+                // SQLite takes a signed 64-bit LIMIT; above `i64::MAX` it wraps
+                // negative (unbounded) and the expansion interleave has no
+                // reachable end, so reject the value at parse time.
+                if parsed > i64::MAX as usize {
+                    return Err(format!(
+                        "--candidate-k must be at most {} (SQLite's LIMIT is a signed 64-bit integer)",
+                        i64::MAX
+                    ));
+                }
                 set_once(&mut candidate_k, "--candidate-k", QUERY_USAGE, parsed)?;
             }
             "--max-hops" => {
@@ -563,6 +572,26 @@ mod tests {
         ]))
         .expect_err("hops above two");
         assert!(error.contains("0, 1 or 2"), "{error}");
+    }
+
+    #[test]
+    fn a_candidate_k_beyond_sqlites_signed_range_is_a_usage_error() {
+        // SQLite binds a signed 64-bit LIMIT; above `i64::MAX` the old parse
+        // wrapped it negative ("no limit") and the expansion interleave had no
+        // reachable end.
+        let error = parse(&args(&[
+            "--index",
+            "index.sqlite",
+            "--queries",
+            "queries.tsv",
+            "--candidate-k",
+            "9223372036854775808",
+        ]))
+        .expect_err("a candidate count above i64::MAX is not a SQLite LIMIT");
+        assert!(
+            error.contains("--candidate-k must be at most 9223372036854775807"),
+            "{error}"
+        );
     }
 
     #[test]

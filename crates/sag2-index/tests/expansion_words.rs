@@ -24,7 +24,7 @@ fn document<'a>(title: &'a str, text: &'a str) -> Document<'a> {
         title,
         text,
         path: None,
-        idx: None,
+        idx: sag2_index::DocumentIdx::Absent,
     }
 }
 

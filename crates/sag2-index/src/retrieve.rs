@@ -304,6 +304,16 @@ pub(crate) fn top_idf_indices(idfs: &[f64]) -> Vec<usize> {
     order
 }
 
+/// The SQLite `LIMIT` for a `usize` request.
+///
+/// SQLite takes a **signed** 64-bit integer and reads a negative one as "no
+/// limit", so `usize as i64` above `i64::MAX` wraps to a negative value and
+/// turns a bounded request into an unbounded one.  Saturating means "as many
+/// rows as exist", which is what the caller asked for.
+pub(crate) fn sql_limit(limit: usize) -> i64 {
+    i64::try_from(limit).unwrap_or(i64::MAX)
+}
+
 /// Run one ranking query and collect `(rowid, score)` in result order.
 pub(crate) fn run_query(
     db: &Connection,
@@ -314,12 +324,11 @@ pub(crate) fn run_query(
     limit: usize,
     subset: Option<&str>,
 ) -> Result<Vec<(i64, f64)>, rusqlite::Error> {
+    let limit = sql_limit(limit);
     let mut statement = db.prepare_cached(sql)?;
     let mut rows = match subset {
-        Some(subset) => {
-            statement.query(params![stats, query, excluded_json, subset, limit as i64])?
-        }
-        None => statement.query(params![stats, query, excluded_json, limit as i64])?,
+        Some(subset) => statement.query(params![stats, query, excluded_json, subset, limit])?,
+        None => statement.query(params![stats, query, excluded_json, limit])?,
     };
     let mut ranked = Vec::new();
     while let Some(row) = rows.next()? {
@@ -426,7 +435,9 @@ pub(crate) fn rank_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_idfs, pruned_sql, quoted_phrases, top_idf_indices, BASE_SQL, PRUNE_NEEDLE};
+    use super::{
+        decode_idfs, pruned_sql, quoted_phrases, sql_limit, top_idf_indices, BASE_SQL, PRUNE_NEEDLE,
+    };
 
     #[test]
     fn phrases_keep_doubled_quotes() {
@@ -456,6 +467,18 @@ mod tests {
         assert_eq!(decode_idfs(&blob).expect("decodes"), vec![1.0, 2.0]);
         assert!(decode_idfs(&[0, 1, 2]).is_err());
         assert_eq!(decode_idfs(&[]).expect("empty"), Vec::<f64>::new());
+    }
+
+    #[test]
+    fn a_limit_above_i64_max_saturates_instead_of_wrapping_negative() {
+        // SQLite reads a negative LIMIT as "no limit": binding `usize as i64`
+        // would turn a huge bounded request into an unbounded one.  The
+        // saturation keeps it a positive, bounded request.
+        assert_eq!(sql_limit(0), 0);
+        assert_eq!(sql_limit(10), 10);
+        assert_eq!(sql_limit(i64::MAX as usize), i64::MAX);
+        assert_eq!(sql_limit(usize::MAX), i64::MAX);
+        assert_eq!(sql_limit(i64::MAX as usize + 1), i64::MAX);
     }
 
     #[test]

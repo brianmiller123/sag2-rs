@@ -797,11 +797,16 @@ impl CorpusIndex {
             .collect();
 
         // `sag2.py:734-753`: round-robin by rank, then by term.  The
-        // interleave only needs ids, so it records the survivors first.
+        // interleave only needs ids, so it records the survivors first.  Rank
+        // `r` reads `rows[r]` from every list, so no list has an entry past its
+        // own length: bounding the walk by the longest list is the same
+        // selection with no empty rounds, and it keeps a caller-supplied limit
+        // (up to `usize::MAX`) from spinning over ranks that cannot exist.
+        let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
         let mut selected: Vec<(usize, usize, RankedRow)> = Vec::new();
         let mut seen: BTreeSet<i64> = BTreeSet::new();
         let mut done = false;
-        for rank in 0..limit {
+        for rank in 0..limit.min(longest) {
             for (position, rows) in lists.iter().enumerate() {
                 if done {
                     break;

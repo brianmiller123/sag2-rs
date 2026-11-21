@@ -396,3 +396,140 @@ fn build_refuses_a_foreign_database_unless_forced() {
         .expect("the user's row survives");
     assert_eq!(body, "keep me");
 }
+
+/// The reference reads `str(doc.get("idx", position)).rsplit("_", 1)[0]`
+/// (`sag2.py:187`), so the three corpus shapes render `"0"`, `"None"` and
+/// `"src"` respectively.  A loader that treats an explicit null like a missing
+/// key silently writes the position instead (`"1"` here).
+#[test]
+fn a_null_idx_writes_the_reference_source_id() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = directory.path().join("idx.jsonl");
+    fs::write(
+        &corpus,
+        concat!(
+            "{\"title\":\"absent\",\"text\":\"alpha text.\"}\n",
+            "{\"title\":\"null\",\"text\":\"beta text.\",\"idx\":null}\n",
+            "{\"title\":\"present\",\"text\":\"gamma text.\",\"idx\":\"src_7\"}\n",
+        ),
+    )
+    .expect("corpus writes");
+    let index = directory.path().join("idx.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        corpus.to_str().expect("corpus path"),
+        "--output",
+        index.to_str().expect("index path"),
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+
+    let db = rusqlite::Connection::open(&index).expect("reopen the index");
+    let rows: Vec<(i64, String, String)> = db
+        .prepare("SELECT document_id, title, source_id FROM chunks ORDER BY id")
+        .expect("prepare")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(
+        rows,
+        vec![
+            (1, "absent".to_owned(), "0".to_owned()),
+            (2, "null".to_owned(), "None".to_owned()),
+            (3, "present".to_owned(), "src".to_owned()),
+        ],
+        "absent falls back to the position; a present null is str(None)"
+    );
+}
+
+#[test]
+fn a_chunk_target_below_two_is_rejected_before_the_output_exists() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let index = directory.path().join("out.sqlite");
+    let refused = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        index.to_str().expect("index path"),
+        "--chunk-chars",
+        "1",
+    ]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    let message = stderr(&refused);
+    assert!(
+        message.contains("--chunk-chars must be at least 2"),
+        "the refusal must name the floor: {message}"
+    );
+    assert!(
+        !index.exists(),
+        "a rejected argument must not create the output file"
+    );
+}
+
+#[test]
+fn a_directory_path_is_named_as_a_directory() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let as_directory = directory.path().join("not-an-index");
+    fs::create_dir(&as_directory).expect("create the directory");
+    let path = as_directory.to_str().expect("directory path");
+
+    let refused = run(&["build", "--input", &corpus, "--output", path]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("is a directory"),
+        "the diagnostic must name the real cause: {}",
+        stderr(&refused)
+    );
+
+    let refused = run(&["search", "--index", path, "--query", "harbour"]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("is a directory"),
+        "the diagnostic must name the real cause: {}",
+        stderr(&refused)
+    );
+}
+
+#[test]
+fn a_limit_beyond_sqlites_signed_range_is_rejected() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let missing = directory.path().join("missing.sqlite");
+    let path = missing.to_str().expect("index path");
+    let refused = run(&[
+        "search",
+        "--index",
+        path,
+        "--query",
+        "harbour",
+        "--limit",
+        "9223372036854775808",
+    ]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("--limit must be at most 9223372036854775807"),
+        "the refusal must name the SQLite ceiling: {}",
+        stderr(&refused)
+    );
+
+    // `i64::MAX` itself parses; the failure is then the missing index, not the
+    // limit, so the value is not rejected one below the ceiling.
+    let accepted = run(&[
+        "search",
+        "--index",
+        path,
+        "--query",
+        "harbour",
+        "--limit",
+        "9223372036854775807",
+    ]);
+    assert_eq!(accepted.status.code(), Some(3), "{}", stderr(&accepted));
+    assert!(
+        stderr(&accepted).contains("cannot open"),
+        "{}",
+        stderr(&accepted)
+    );
+}

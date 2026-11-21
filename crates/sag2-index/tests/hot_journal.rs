@@ -79,7 +79,7 @@ impl Corpus {
                 title,
                 text,
                 path: None,
-                idx: None,
+                idx: sag2_index::DocumentIdx::Absent,
             })
             .collect()
     }

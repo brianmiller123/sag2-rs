@@ -77,6 +77,15 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                 if limit == 0 {
                     return Err("--limit must be at least 1".to_owned());
                 }
+                // SQLite takes a signed 64-bit LIMIT; a larger value wraps to a
+                // negative (unbounded) one, so reject it instead of silently
+                // returning everything.
+                if limit > i64::MAX as usize {
+                    return Err(format!(
+                        "--limit must be at most {} (SQLite's LIMIT is a signed 64-bit integer)",
+                        i64::MAX
+                    ));
+                }
             }
             "--dict-dir" => {
                 dictionary_dir = Some(PathBuf::from(options::value(

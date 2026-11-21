@@ -50,7 +50,7 @@ fn documents<'a>(rows: &'a [(&'a str, &'a str)]) -> Vec<Document<'a>> {
             title,
             text,
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         })
         .collect()
 }

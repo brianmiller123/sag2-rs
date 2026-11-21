@@ -1249,7 +1249,7 @@ mod tests {
     use super::{label, QueryCache, QueryOptions, QueryPool, Seam, SharedQuery};
     use crate::open::OpenError;
     use crate::retrieve::{QueryError, RankKey, RankRequest, RankedRow};
-    use crate::{CorpusIndex, Document, IndexOptions, Profile, RebuildPolicy};
+    use crate::{CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, RebuildPolicy};
 
     /// The identity `open_readonly_with` would have built for `path`.
     ///
@@ -1272,7 +1272,7 @@ mod tests {
             title: "Anchor",
             text: "the anchor document with words",
             path: None,
-            idx: None,
+            idx: DocumentIdx::Absent,
         }];
         let (index, _) = CorpusIndex::open(
             &path,

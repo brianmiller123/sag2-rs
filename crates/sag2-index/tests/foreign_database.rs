@@ -35,13 +35,13 @@ fn documents() -> Vec<Document<'static>> {
             title: "Alpha",
             text: "alpha beta gamma delta",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
         Document {
             title: "Beta",
             text: "alpha alpha beta gamma",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
     ]
 }

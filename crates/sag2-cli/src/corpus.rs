@@ -16,7 +16,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sag2::Document;
+use sag2::{Document, DocumentIdx};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -28,8 +28,11 @@ pub struct Row {
     text: String,
     /// The relative path, when the row has one.
     path: Option<String>,
-    /// The raw `idx` value, when the row has one.
-    idx: Option<String>,
+    /// The row's `idx` shape: `None` = key absent, `Some(None)` = JSON null,
+    /// `Some(Some(text))` = a present string.  Python's
+    /// `doc.get("idx", position)` reads a missing key and an explicit null
+    /// differently (`"0"` versus `"None"`), so the loader keeps them apart.
+    idx: Option<Option<String>>,
 }
 
 /// A loaded corpus and the fingerprint its index records.
@@ -46,8 +49,24 @@ struct JsonRow {
     text: String,
     #[serde(default)]
     path: Option<String>,
-    #[serde(default)]
-    idx: Option<String>,
+    /// `Option<Option<_>>` with [`present`]: a missing key leaves the outer
+    /// `None`, a present null gives `Some(None)`.
+    #[serde(default, deserialize_with = "present")]
+    idx: Option<Option<String>>,
+}
+
+/// Keep a present value as `Some(..)`, including JSON null.
+///
+/// `Option<T>`'s own `Deserialize` maps both a missing key and a present null
+/// to `None`; that is exactly the distinction `sag2.py:187` depends on, so the
+/// field is `Option<Option<T>>` and this adapter makes the outer option mean
+/// "the key is present".
+fn present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 impl Corpus {
@@ -70,7 +89,11 @@ impl Corpus {
                 title: &row.title,
                 text: &row.text,
                 path: row.path.as_deref(),
-                idx: row.idx.as_deref(),
+                idx: match &row.idx {
+                    None => DocumentIdx::Absent,
+                    Some(None) => DocumentIdx::Null,
+                    Some(Some(text)) => DocumentIdx::Text(text),
+                },
             })
             .collect()
     }

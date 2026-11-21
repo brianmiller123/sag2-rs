@@ -69,8 +69,15 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                 chunk_chars = text
                     .parse()
                     .map_err(|_| format!("--chunk-chars: {text:?} is not a positive integer"))?;
-                if chunk_chars == 0 {
-                    return Err("--chunk-chars must be at least 1".to_owned());
+                // `chunking.py:66`: below two characters there is no valid
+                // grouping.  Rejecting here keeps the panic out of the library
+                // path and reports it as the documented usage failure (exit 3).
+                if chunk_chars < sag2_core::MIN_CHUNK_CHARS {
+                    return Err(format!(
+                        "--chunk-chars must be at least {} (the reference rejects a smaller \
+                         chunk target with ValueError)",
+                        sag2_core::MIN_CHUNK_CHARS
+                    ));
                 }
             }
             "--index-workers" => {

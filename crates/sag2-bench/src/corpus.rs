@@ -33,7 +33,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sag2::Document;
+use sag2::{Document, DocumentIdx};
 
 /// Words in a synthetic document title.
 const SYNTHETIC_TITLE_WORDS: usize = 4;
@@ -46,8 +46,11 @@ pub struct Row {
     pub text: String,
     /// The relative path the index records, when the row has one.
     pub path: Option<String>,
-    /// The raw `idx` value, when the row has one.
-    pub idx: Option<String>,
+    /// The row's `idx` shape: `None` = key absent, `Some(None)` = JSON null,
+    /// `Some(Some(text))` = a present string.  `sag2.py:187` renders the first
+    /// as the row position and the second as `str(None)` = `"None"`, so the
+    /// parser must not collapse them.
+    pub idx: Option<Option<String>>,
 }
 
 /// A loaded corpus and the fingerprint its index records.
@@ -116,7 +119,11 @@ impl Corpus {
                 title: &row.title,
                 text: &row.text,
                 path: row.path.as_deref(),
-                idx: row.idx.as_deref(),
+                idx: match &row.idx {
+                    None => DocumentIdx::Absent,
+                    Some(None) => DocumentIdx::Null,
+                    Some(Some(text)) => DocumentIdx::Text(text),
+                },
             })
             .collect()
     }
@@ -292,7 +299,8 @@ fn parse_row(line: &str) -> Result<Row, String> {
     let mut title = None;
     let mut text = None;
     let mut path = None;
-    let mut idx = None;
+    // Outer `None` = the key is absent; `Some(None)` = an explicit null.
+    let mut idx: Option<Option<String>> = None;
     parser.skip_whitespace();
     parser.expect('{')?;
     parser.skip_whitespace();
@@ -313,7 +321,7 @@ fn parse_row(line: &str) -> Result<Row, String> {
                 "title" => title = value,
                 "text" => text = value,
                 "path" => path = value,
-                "idx" => idx = value,
+                "idx" => idx = Some(value),
                 // Unknown keys are ignored; `serde` accepts them too.
                 _ => {}
             }
@@ -624,13 +632,23 @@ mod tests {
         let row = parse_row(r#"{"title":"t","text":"x","path":"a.txt","idx":"src_7"}"#)
             .expect("a complete row parses");
         assert_eq!(row.path.as_deref(), Some("a.txt"));
-        assert_eq!(row.idx.as_deref(), Some("src_7"));
+        assert_eq!(row.idx, Some(Some("src_7".to_owned())));
     }
 
     #[test]
     fn row_without_idx_leaves_it_none() {
         let row = parse_row(r#"{"title":"t","text":"x"}"#).expect("a row parses");
-        assert!(row.idx.is_none());
+        assert!(row.idx.is_none(), "an absent key is not a present null");
+    }
+
+    #[test]
+    fn an_explicit_null_idx_is_kept_apart_from_an_absent_key() {
+        let row = parse_row(r#"{"title":"t","text":"x","idx":null}"#).expect("a row parses");
+        assert_eq!(
+            row.idx,
+            Some(None),
+            "a present null must not read as the absent-key fallback"
+        );
     }
 
     #[test]

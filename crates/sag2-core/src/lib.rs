@@ -26,7 +26,10 @@ pub use analysis::{
     tokenize_with, tokenize_with_segmenter, AnalysisError, DictionaryAnalysis, Language, Profile,
     UnknownProfile,
 };
-pub use chunk::{chunk_document, source_content, utf16_length, Chunk, DEFAULT_CHUNK_CHARS};
+pub use chunk::{
+    chunk_document, source_content, utf16_length, Chunk, ChunkError, DEFAULT_CHUNK_CHARS,
+    MIN_CHUNK_CHARS,
+};
 pub use collate::sort_key;
 pub use dict::{
     anchor_every, contains as freq_contains, max_key_chars, short_entries, short_entry_count,

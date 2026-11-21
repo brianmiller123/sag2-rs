@@ -410,7 +410,15 @@ sag2-cli search --index <path> --query <text> \
 object per line) or a directory of UTF-8 files (title = file stem, `path` =
 relative path), and fingerprints the corpus: `sha256` of the file, or of the
 sorted `relpath\0sha256` list for a directory.  `--profile` defaults to
-`sag2-zh-v1`; the identifier is recorded in the index.  `--index-workers <n>`
+`sag2-zh-v1`; the identifier is recorded in the index.  `--chunk-chars <n>` must
+be at least 2: the reference raises `ValueError` below that (`chunking.py:66`),
+so the CLI rejects it with a usage failure instead of reaching a panic, and the
+library returns `ChunkError`.  A row's `idx` is copied the way
+`str(doc.get("idx", position)).rsplit("_", 1)[0]` renders it (`sag2.py:187`): a
+missing key writes the row position, an explicit `"idx": null` writes `"None"`,
+and a present string is split at its last `_`.  `--output` and `--index` name a
+file; a directory is reported as `is a directory` rather than SQLite's opaque
+`disk I/O error`.  `--index-workers <n>`
 (default: the machine's available parallelism, capped at 8) sets how many
 workers chunk and tokenise the corpus; it is
 throughput-only, not an analysis option: Gate C builds the same golden corpus at
@@ -426,8 +434,10 @@ index there would add the sag2 tables to the user's file and replace a
 same-shaped `metadata` row.  `--force` accepts that deliberately (also on
 `sag2-bench build`).  `search` opens the
 index **as the profile it records** and tokenises the query with that same
-pipeline.  Exit codes: `0` success, `3` a usage, build or open failure (the
-message is the typed error, never a panic).
+pipeline.  `--limit` is accepted up to `i64::MAX`: SQLite binds a signed 64-bit
+`LIMIT`, and a larger value would wrap negative ("no limit"), so it is a usage
+failure instead.  Exit codes: `0` success, `3` a usage, build or open failure
+(the message is the typed error, never a panic).
 
 ```
 $ cargo run --offline -q -p sag2-cli -- build \

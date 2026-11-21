@@ -1108,7 +1108,8 @@ fn gate_d_chunks(
     for entry in &entries {
         documents += 1;
         let actual =
-            sag2_core::chunk_document(&entry.source, entry.target, entry.chunk_path.as_deref());
+            sag2_core::chunk_document(&entry.source, entry.target, entry.chunk_path.as_deref())
+                .map_err(|error| format!("{}: {error}", entry.doc_id))?;
         if actual.len() != entry.chunks.len() {
             chunk_diffs += 1;
             push_gate_failure(
@@ -1346,7 +1347,14 @@ fn gate_d_index(
                 title: &entry.title,
                 text: &entry.source,
                 path: entry.path.as_deref(),
-                idx: entry.idx.as_deref(),
+                // `chunks.jsonl` writes `"idx": null` for a document whose
+                // corpus row had no `idx` key (`export_golden.py:1420`
+                // `document.get("idx")`), so in this derived artifact `None`
+                // means absent, not the reference's present null.
+                idx: match entry.idx.as_deref() {
+                    Some(text) => sag2_index::DocumentIdx::Text(text),
+                    None => sag2_index::DocumentIdx::Absent,
+                },
             })
             .collect();
         if documents.is_empty() {
@@ -4892,7 +4900,13 @@ fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
                 title: &document.title,
                 text: &document.text,
                 path: document.path.as_deref(),
-                idx: document.idx.as_deref(),
+                // `search_corpus.jsonl` only writes `idx` when the fixture
+                // corpus had the key (`export_golden.py:1188`), so `None`
+                // here is the absent-key shape.
+                idx: match document.idx.as_deref() {
+                    Some(text) => sag2_index::DocumentIdx::Text(text),
+                    None => sag2_index::DocumentIdx::Absent,
+                },
             })
             .collect();
         let path = directory.join(format!("{}-w{}.sqlite", case.fixture, case.index_workers));

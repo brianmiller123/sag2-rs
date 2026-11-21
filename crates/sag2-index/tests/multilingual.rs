@@ -287,14 +287,14 @@ fn build_index(directory: &Path, pack: &Pack) -> (CorpusIndex, usize) {
             title: &document.title,
             text: &document.text,
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         })
         .collect();
     documents.extend(decoys.iter().map(|(title, text)| Document {
         title,
         text,
         path: None,
-        idx: None,
+        idx: sag2_index::DocumentIdx::Absent,
     }));
     let (index, _) = CorpusIndex::open(
         &path,

@@ -19,31 +19,31 @@ fn corpus() -> [Document<'static>; 5] {
             title: "Anchor",
             text: "Anchor birthplace depicts the town.",
             path: None,
-            idx: None,
+            idx: sag2::DocumentIdx::Absent,
         },
         Document {
             title: "Multiple",
             text: "Multiple relates to Anchor directly.",
             path: None,
-            idx: None,
+            idx: sag2::DocumentIdx::Absent,
         },
         Document {
             title: "Bridge",
             text: "Bridge connects Multiple to the town.",
             path: None,
-            idx: None,
+            idx: sag2::DocumentIdx::Absent,
         },
         Document {
             title: "High",
             text: "High value passage about the town.",
             path: None,
-            idx: None,
+            idx: sag2::DocumentIdx::Absent,
         },
         Document {
             title: "Series",
             text: "Series orders the remaining passages.",
             path: None,
-            idx: None,
+            idx: sag2::DocumentIdx::Absent,
         },
     ]
 }

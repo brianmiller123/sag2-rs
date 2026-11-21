@@ -48,6 +48,36 @@ pub fn utf16_length(text: &str) -> usize {
         .sum()
 }
 
+/// `chunking.py:66`: a chunk target below this raises `ValueError`.
+pub const MIN_CHUNK_CHARS: usize = 2;
+
+/// Why [`chunk_document`] refused its arguments.
+///
+/// The reference raises `ValueError` for the same input (`chunking.py:66`); the
+/// port returns this error instead of panicking, so a caller that forwards a
+/// command-line value reports it and exits rather than aborting the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkError {
+    /// The requested target is below [`MIN_CHUNK_CHARS`].
+    TargetTooSmall {
+        /// The target that was requested.
+        target: usize,
+    },
+}
+
+impl std::fmt::Display for ChunkError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ChunkError::TargetTooSmall { target } => write!(
+                formatter,
+                "chunk target must be at least two characters (chunking.py:66), got {target}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ChunkError {}
+
 /// `chunking.py:53-60` `source_content`.
 pub fn source_content(source: &str, spans: &[(usize, usize)]) -> String {
     let characters: Vec<char> = source.chars().collect();
@@ -64,17 +94,20 @@ pub fn source_content(source: &str, spans: &[(usize, usize)]) -> String {
 
 /// `chunking.py:63-178` `chunk_document`.
 ///
-/// # Panics
-///
-/// Panics when `target < 2`, mirroring the reference `ValueError`
-/// (`chunking.py:66`); the public signature is the design §2.5 contract.
-pub fn chunk_document(source: &str, target: usize, path: Option<&str>) -> Vec<Chunk> {
-    assert!(
-        target >= 2,
-        "chunk target must be at least two characters (chunking.py:66)"
-    );
+/// Fails with [`ChunkError::TargetTooSmall`] when `target < MIN_CHUNK_CHARS`,
+/// the input the reference rejects with `ValueError` (`chunking.py:66`).  The
+/// error is part of the design §2.5 contract: a target below two characters has
+/// no valid grouping, so it is reported rather than clamped or panicked on.
+pub fn chunk_document(
+    source: &str,
+    target: usize,
+    path: Option<&str>,
+) -> Result<Vec<Chunk>, ChunkError> {
+    if target < MIN_CHUNK_CHARS {
+        return Err(ChunkError::TargetTooSmall { target });
+    }
     let (characters, blocks) = split_blocks(source, path);
-    group_chunks(&characters, &blocks, target)
+    Ok(group_chunks(&characters, &blocks, target))
 }
 
 /// `chunking.py:63-118`: the characters and the flushed blocks.
@@ -624,8 +657,8 @@ mod tests {
     #[test]
     fn path_default_is_document_md_not_document_txt() {
         let source = "# heading\nbody";
-        let markdown = chunk_document(source, 512, None);
-        let plain = chunk_document(source, 512, Some("document.txt"));
+        let markdown = chunk_document(source, 512, None).expect("a valid target");
+        let plain = chunk_document(source, 512, Some("document.txt")).expect("a valid target");
         assert_eq!(markdown.len(), 1);
         assert_eq!(markdown[0].heading, "heading");
         assert_eq!(plain.len(), 1);
@@ -639,7 +672,7 @@ mod tests {
         let long = "超长句子".repeat(150) + "。";
         let last = "只有满足上述条件才能发布。".to_owned();
         let source = format!("# 发布指南\n## 生产环境\n{first}{long}{last}");
-        let chunks = chunk_document(&source, 512, None);
+        let chunks = chunk_document(&source, 512, None).expect("a valid target");
         let contents: Vec<&str> = chunks.iter().map(|chunk| chunk.content.as_str()).collect();
         assert_eq!(
             contents,
@@ -657,7 +690,7 @@ mod tests {
     #[test]
     fn chunk_length_counts_returned_text_not_the_gap() {
         let source = format!("# A\nfirst.\n{}second.", "\n".repeat(10000));
-        let chunks = chunk_document(&source, 2200, Some("guide.md"));
+        let chunks = chunk_document(&source, 2200, Some("guide.md")).expect("a valid target");
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].content, "first.\n\nsecond.");
         assert_eq!(utf16_length(&chunks[0].content), 15);
@@ -665,9 +698,19 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "at least two characters")]
-    fn target_below_two_panics_like_the_reference() {
-        let _ = chunk_document("body", 1, None);
+    fn target_below_two_is_the_reference_value_error() {
+        // `chunking.py:66` raises ValueError; the port reports it, and neither
+        // target has a valid grouping.
+        assert_eq!(
+            chunk_document("body", 1, None),
+            Err(ChunkError::TargetTooSmall { target: 1 })
+        );
+        assert_eq!(
+            chunk_document("body", 0, Some("a.md")),
+            Err(ChunkError::TargetTooSmall { target: 0 })
+        );
+        // Two is the smallest accepted target: the reference only rejects `< 2`.
+        assert!(chunk_document("body", MIN_CHUNK_CHARS, None).is_ok());
     }
 
     /// The pre-#H1 two-pass assembly, copied verbatim from `chunk_document` at
@@ -773,7 +816,7 @@ mod tests {
     /// chunk count so a caller can prove the corpus is not vacuous.
     fn assert_matches_two_pass(source: &str, target: usize, path: Option<&str>) -> usize {
         let expected = chunk_document_two_pass(source, target, path);
-        let actual = chunk_document(source, target, path);
+        let actual = chunk_document(source, target, path).expect("a valid target");
         let head: String = source.chars().take(120).collect();
         let label = format!("path {path:?}, target {target}, source {head:?}");
         assert_eq!(actual.len(), expected.len(), "chunk count: {label}");
@@ -1039,13 +1082,15 @@ mod tests {
         let path = Some("guide.md");
         let rounds = 20_u32;
 
-        let _ = chunk_document(&source, target, path);
+        let _ = chunk_document(&source, target, path).expect("a valid target");
         let _ = chunk_document_two_pass(&source, target, path);
 
         let start = Instant::now();
         let mut chunks = 0_usize;
         for _ in 0..rounds {
-            chunks += chunk_document(&source, target, path).len();
+            chunks += chunk_document(&source, target, path)
+                .expect("a valid target")
+                .len();
         }
         let new = start.elapsed();
         let start = Instant::now();

@@ -18,7 +18,7 @@ fn build() -> (tempfile::TempDir, CorpusIndex) {
         title: "Anchor",
         text: "the anchor document with words",
         path: None,
-        idx: None,
+        idx: sag2_index::DocumentIdx::Absent,
     }];
     let (index, _) = CorpusIndex::open(
         &path,

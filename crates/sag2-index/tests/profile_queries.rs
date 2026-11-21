@@ -24,13 +24,13 @@ fn corpus() -> [Document<'static>; 2] {
             title: "Straße",
             text: "Die Straße ist alt und ruhig.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
         Document {
             title: "Guide",
             text: "The harbour town guide describes the old street.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
     ]
 }
@@ -196,13 +196,13 @@ fn a_word_token_is_what_makes_the_diacritic_free_query_match() {
             title: "Bibliothèque",
             text: "La bibliothèque est ouverte ce matin.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
         Document {
             title: "Port",
             text: "Le port ouvre tôt le matin.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
     ];
     let (_directory, index) = build_documents(FRENCH, &documents);
@@ -237,13 +237,13 @@ fn both_german_ascii_spellings_reach_the_umlaut_document() {
             title: "Profil",
             text: "Müller arbeitet am Bahnhof.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
         Document {
             title: "Hafen",
             text: "Der Hafen öffnet früh am Morgen.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
     ];
     let (_directory, index) = build_documents(GERMAN, &documents);
@@ -290,13 +290,13 @@ fn vietnamese_keeps_its_diacritics_and_answers_a_diacritic_free_query() {
             title: "Trường",
             text: "Trường đại học ở Hà Nội mở cửa sớm.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
         Document {
             title: "Cảng",
             text: "Bến cảng mở cửa sớm vào buổi sáng.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
     ];
     let (_directory, index) = build_documents(VIETNAMESE, &documents);
@@ -331,7 +331,7 @@ fn vietnamese_keeps_its_diacritics_and_answers_a_diacritic_free_query() {
         title: "Trường",
         text: &decomposed,
         path: None,
-        idx: None,
+        idx: sag2_index::DocumentIdx::Absent,
     }];
     let (_directory, index) = build_documents(VIETNAMESE, &documents);
     let expression = index

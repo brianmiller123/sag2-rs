@@ -64,6 +64,11 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   byte-identical (audit 2026-11-21 F5; the accepting behaviour at `073471e`).
 - `OpenError::NotAnIndex { tables }` — the build refusal above names the
   foreign tables it would have written around.
+- `OpenError::Directory(PathBuf)`, `ChunkError`, `DocumentIdx` and
+  `MIN_CHUNK_CHARS` — the typed inputs behind F2/F3/F6 above. `Directory`
+  carries the path and displays `is a directory`; `ChunkError::TargetTooSmall`
+  is the reference `ValueError` (`chunking.py:66`); `DocumentIdx` is the
+  absent/null/present `idx` model.
 - `OpenError::IndexReplaced { field }` and `QueryError::IndexReplaced
   { field }` — a live handle whose file was rebuilt from another corpus fails
   instead of answering (`073471e`, the mixed-state behaviour F1 found).
@@ -76,6 +81,27 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Changed
 
+- `Document::idx` is a [`DocumentIdx`] (`Absent`, `Null`, `Text`) instead of
+  `Option<&str>`, and `chunk_document` returns `Result<_, ChunkError>`. The
+  enum keeps a missing `idx` key and an explicit `"idx": null` apart: the
+  reference renders `str(doc.get("idx", position))` (`sag2.py:187`), so absent
+  falls back to the row position (`"0"`) while null is `str(None)` = `"None"`
+  — a serde `Option` collapsed them and wrote the position for both
+  (audit 2026-11-21 F3). The CLI and bench loaders parse the two shapes
+  distinctly; the gate replay keeps reading `chunks.jsonl`/`search_corpus.jsonl`
+  where an absent key is exported as null (`export_golden.py:1420`), so no
+  golden row changes. `chunk_document` now reports
+  `ChunkError::TargetTooSmall` for a target below `MIN_CHUNK_CHARS` (2,
+  `chunking.py:66`) instead of panicking (audit 2026-11-21 F2). `BuildError`
+  gains `Chunk(ChunkError)`; it is not `#[non_exhaustive]`, so a downstream
+  exhaustive match needs the new arm.
+- `sag2-cli build`/`sag2-bench build` reject `--chunk-chars` below 2 (exit 3,
+  exit 2) and `sag2-cli search --limit`/`sag2-bench query --candidate-k` reject
+  values above `i64::MAX`: SQLite binds a signed 64-bit `LIMIT`, so the old
+  `usize as i64` wrapped negative ("no limit") and the expansion interleave
+  then walked ranks toward `usize::MAX` (audit 2026-11-21 F7). The library path
+  saturates the binding at `i64::MAX` and bounds the interleave by the longest
+  per-term list, so a `usize::MAX` limit terminates with the real row set.
 - `IndexOptions::index_workers` defaults to the available parallelism clamped
   to `1..=8` instead of `1` (`64e67d7`). Throughput only: the 8000-document
   corpus (`docs=8000,words=400,seed=7`) builds 12,891.4 → 2,769.8 ms (median
@@ -123,6 +149,11 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Fixed
 
+- A directory passed as `--index`/`--output` is reported as `is a directory`
+  (the documented exit code) instead of SQLite's `disk I/O error`, which named
+  neither the path's shape nor a fix. The diagnosis is `OpenError::Directory`
+  from `inspect`, so every open entry point and both CLIs share it
+  (audit 2026-11-21 F6).
 - A live `CorpusIndex` no longer mixes two corpora. `refresh_epoch` compares
   the persisted `metadata.signature`, `rust_index_metadata` and
   `index_statistics` with the facts the handle validated at open (a pool that

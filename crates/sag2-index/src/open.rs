@@ -232,6 +232,25 @@ pub struct IndexOptions {
     pub force: bool,
 }
 
+impl IndexOptions {
+    /// Reject options no build can honour, before any file or dictionary is
+    /// touched.
+    ///
+    /// A target below [`sag2_core::MIN_CHUNK_CHARS`] is the reference
+    /// `ValueError` (`chunking.py:66`); reporting it here keeps a rejected
+    /// invocation from creating or truncating the output file.
+    fn validate(&self) -> Result<(), OpenError> {
+        if self.chunk_chars < sag2_core::MIN_CHUNK_CHARS {
+            return Err(OpenError::Build(BuildError::Chunk(
+                sag2_core::ChunkError::TargetTooSmall {
+                    target: self.chunk_chars,
+                },
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for IndexOptions {
     fn default() -> Self {
         IndexOptions {
@@ -308,6 +327,12 @@ impl OpenOutcome {
 pub enum OpenError {
     /// The index file does not exist.
     MissingDatabase(PathBuf),
+    /// The path exists but is a directory; an index is a file.
+    ///
+    /// Diagnosed before SQLite sees the path, whose own error for a directory
+    /// is the opaque `disk I/O error`.  The path is kept so a library caller
+    /// can name it; [`Display`](std::fmt::Display) reports the OS cause.
+    Directory(PathBuf),
     /// The database has no `metadata` row, so its provenance is unknown.
     MissingSignature,
     /// The stored signature is not the one this corpus produces.
@@ -433,6 +458,7 @@ impl std::fmt::Display for OpenError {
             OpenError::MissingDatabase(path) => {
                 write!(formatter, "index not found: {}", path.display())
             }
+            OpenError::Directory(_) => write!(formatter, "is a directory"),
             OpenError::MissingSignature => {
                 write!(
                     formatter,
@@ -1189,6 +1215,9 @@ fn is_hot_journal(journal: &Path) -> bool {
 
 /// Read the open-relevant facts about `path` without writing anything.
 pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
+    if path.is_dir() {
+        return Err(OpenError::Directory(path.to_owned()));
+    }
     if !path.exists() {
         return Ok(ExistingIndex::default());
     }
@@ -1275,6 +1304,7 @@ pub fn open(
     options: &IndexOptions,
     fingerprint: &str,
 ) -> Result<(CorpusIndex, OpenOutcome), OpenError> {
+    options.validate()?;
     let dictionary =
         DictionaryAnalysis::resolve(options.profile, options.dictionary_dir.as_deref())?
             .map(Arc::new);
@@ -1321,6 +1351,7 @@ impl CorpusIndex {
         fingerprint: &str,
         options: IndexOptions,
     ) -> Result<(Self, OpenOutcome), OpenError> {
+        options.validate()?;
         let dictionary =
             DictionaryAnalysis::resolve(options.profile, options.dictionary_dir.as_deref())?
                 .map(Arc::new);

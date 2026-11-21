@@ -19,13 +19,13 @@ fn corpus() -> [Document<'static>; 2] {
             title: "Anchor",
             text: "Alice Paul birthplace depicts a bridge.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
         Document {
             title: "Bridge",
             text: "The target is the bridge near the harbour.",
             path: None,
-            idx: None,
+            idx: sag2_index::DocumentIdx::Absent,
         },
     ]
 }

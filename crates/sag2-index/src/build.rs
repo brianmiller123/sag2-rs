@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Transaction};
 use sag2_core::{
     chunk_document, diversity_tokens, tokenize_with_segmenter, utf16_length, AnalysisError,
-    DictionaryAnalysis, Profile,
+    ChunkError, DictionaryAnalysis, Profile,
 };
 use sag2_json::{compact_json, Object, Value};
 use sha2::{Digest, Sha256};
@@ -23,6 +23,24 @@ use sha2::{Digest, Sha256};
 use crate::open::{IndexOptions, RuntimeVersions};
 use crate::signature::signature;
 use crate::statistics::Statistics;
+
+/// The corpus row's `idx` value, distinguishing a missing key from JSON null.
+///
+/// `sag2.py:187` renders `str(doc.get("idx", position))`, and the two shapes
+/// have different results: a **missing** key falls back to the row position
+/// (`"0"`, `"1"`, …) while a present `null` becomes `str(None)` = `"None"`.
+/// A serde `Option` collapses both into `None`, so the loaders keep the
+/// distinction here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DocumentIdx<'a> {
+    /// The row has no `idx` key: the corpus position is rendered.
+    #[default]
+    Absent,
+    /// The row has `"idx": null`: `str(None)` is the literal `"None"`.
+    Null,
+    /// The row has a string `idx`, used verbatim (before the `"_"` split).
+    Text(&'a str),
+}
 
 /// One corpus row (`sag2.py:182-187`, design §2.5).
 ///
@@ -39,7 +57,7 @@ pub struct Document<'a> {
     /// The raw row path; `None` becomes `"document.txt"` at build time.
     pub path: Option<&'a str>,
     /// `sag2.py:187`: `source_id` is `str(doc.get("idx", position)).rsplit("_", 1)[0]`.
-    pub idx: Option<&'a str>,
+    pub idx: DocumentIdx<'a>,
 }
 
 /// The `source_dir` build requires the corpus row to name its file.
@@ -72,6 +90,8 @@ pub enum BuildError {
     /// The analysis pipeline failed while tokenising (a dictionary profile
     /// whose dictionary could not be read at segmentation time).
     Analysis(AnalysisError),
+    /// Chunking refused the configured target (`chunking.py:66`).
+    Chunk(ChunkError),
 }
 
 impl std::fmt::Display for BuildError {
@@ -93,6 +113,7 @@ impl std::fmt::Display for BuildError {
                 "corpus row {position} needs non-empty title and text"
             ),
             BuildError::Analysis(error) => write!(formatter, "{error}"),
+            BuildError::Chunk(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -277,9 +298,12 @@ pub fn build(
             continue;
         }
 
+        // `sag2.py:187`: `str(doc.get("idx", position))`.  A present null is
+        // `str(None)` = "None", which is not the position fallback.
         let source_index = match document.idx {
-            Some(idx) => idx.to_owned(),
-            None => position.to_string(),
+            DocumentIdx::Absent => position.to_string(),
+            DocumentIdx::Null => "None".to_owned(),
+            DocumentIdx::Text(idx) => idx.to_owned(),
         };
         let source_id = source_index
             .rsplit_once('_')
@@ -470,7 +494,8 @@ fn prepare_row(
     profile: Profile,
     dictionary: Option<&DictionaryAnalysis>,
 ) -> Result<(Option<PreparedDocument>, BTreeSet<String>), BuildError> {
-    let chunks = chunk_document(&row.text, chunk_chars, row.path.as_deref());
+    let chunks =
+        chunk_document(&row.text, chunk_chars, row.path.as_deref()).map_err(BuildError::Chunk)?;
     let mut terms: BTreeSet<String> = diversity_tokens(&row.text).into_iter().collect();
     for chunk in &chunks {
         terms.extend(diversity_tokens(&chunk.content));
@@ -483,7 +508,8 @@ fn prepare_row(
     // not (`"document.md"` versus `"document.txt"`), so it chunks again.
     let chunks = match row.path {
         Some(_) => chunks,
-        None => chunk_document(&row.text, chunk_chars, Some("document.txt")),
+        None => chunk_document(&row.text, chunk_chars, Some("document.txt"))
+            .map_err(BuildError::Chunk)?,
     };
     Ok((
         Some(PreparedDocument {
@@ -987,19 +1013,19 @@ mod tests {
                 title: " Anchor ",
                 text: "Alice Paul birthplace.",
                 path: None,
-                idx: None,
+                idx: DocumentIdx::Absent,
             },
             Document {
                 title: "Project Aurora",
                 text: "Bob Smith bridge target.",
                 path: None,
-                idx: Some("dsid_1"),
+                idx: DocumentIdx::Text("dsid_1"),
             },
             Document {
                 title: "Project Aurora",
                 text: "Bob Smith bridge target.",
                 path: None,
-                idx: Some("duplicate"),
+                idx: DocumentIdx::Text("duplicate"),
             },
         ];
         let (index, outcome) =
@@ -1109,7 +1135,7 @@ mod tests {
             title: "Guide",
             text: "Alice Paul birthplace.",
             path: None,
-            idx: None,
+            idx: DocumentIdx::Absent,
         }];
         let mut options = materialised(2200);
         options.profile = MULTILINGUAL;
@@ -1171,7 +1197,7 @@ mod tests {
             title: "Markt",
             text: "Der Markt öffnet früh am Morgen.",
             path: None,
-            idx: None,
+            idx: DocumentIdx::Absent,
         }];
         let mut options = materialised(2200);
         options.profile = MULTILINGUAL;
@@ -1217,7 +1243,7 @@ mod tests {
             title: "Markt",
             text: "Der Markt öffnet früh am Morgen.",
             path: None,
-            idx: None,
+            idx: DocumentIdx::Absent,
         }];
         let mut options = materialised(2200);
         options.profile = MULTILINGUAL;
@@ -1271,7 +1297,7 @@ mod tests {
             title: "Markt",
             text: "Der Markt öffnet früh am Morgen.",
             path: None,
-            idx: None,
+            idx: DocumentIdx::Absent,
         }];
         let mut options = materialised(2200);
         options.profile = MULTILINGUAL;
@@ -1311,7 +1337,7 @@ mod tests {
             title: "Guide",
             text: "ignored",
             path: Some("dsid_1__Guide.md"),
-            idx: Some("dsid_1"),
+            idx: DocumentIdx::Text("dsid_1"),
         }];
         let path = directory.path().join("index.sqlite");
         let options = IndexOptions {
@@ -1380,7 +1406,7 @@ mod tests {
                 title: "Guide",
                 text,
                 path: None,
-                idx: None,
+                idx: DocumentIdx::Absent,
             })
             .collect();
         let mut snapshots = Vec::new();
@@ -1453,7 +1479,7 @@ mod tests {
                 title: "Guide",
                 text,
                 path: None,
-                idx: None,
+                idx: DocumentIdx::Absent,
             })
             .collect();
         let statistics = build(

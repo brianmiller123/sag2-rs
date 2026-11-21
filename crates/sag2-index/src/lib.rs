@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::retrieve::RankRequest;
 
-pub use build::{BuildError, Document};
+pub use build::{BuildError, Document, DocumentIdx};
 pub use expand::{
     ExpansionError, ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Seed, Selected,
 };
@@ -44,7 +44,8 @@ pub use pool::{register_rank, QueryOptions, QUERY_CACHE_ENTRIES, QUERY_WORKERS};
 pub use py312::sum as py312_sum;
 pub use retrieve::{Hit, QueryError, BASE_SQL, SAG_STATS_SQL};
 pub use sag2_core::{
-    AnalysisError, DictionaryAnalysis, Language, Profile, QueryMode, DEFAULT_CHUNK_CHARS,
+    AnalysisError, ChunkError, DictionaryAnalysis, Language, Profile, QueryMode,
+    DEFAULT_CHUNK_CHARS, MIN_CHUNK_CHARS,
 };
 pub use signature::{changed_field, signature, CHUNK_POLICY, INDEX_SCHEMA};
 pub use statistics::{Statistics, StatisticsError};
@@ -338,7 +339,8 @@ impl CorpusIndex {
 #[cfg(test)]
 mod tests {
     use super::{
-        open_recorded, CorpusIndex, Document, IndexOptions, Profile, QueryOptions, RebuildPolicy,
+        open_recorded, CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, QueryOptions,
+        RebuildPolicy,
     };
 
     #[test]
@@ -350,13 +352,13 @@ mod tests {
                 title: "Anchor",
                 text: "the anchor document",
                 path: None,
-                idx: None,
+                idx: DocumentIdx::Absent,
             },
             Document {
                 title: "Birthplace",
                 text: "a birthplace of things",
                 path: None,
-                idx: None,
+                idx: DocumentIdx::Absent,
             },
         ];
         let (built, _) = CorpusIndex::open(

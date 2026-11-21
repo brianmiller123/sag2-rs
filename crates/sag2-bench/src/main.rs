@@ -245,8 +245,12 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
                 let parsed: usize = text
                     .parse()
                     .map_err(|_| format!("--chunk-chars: {text:?} is not a positive integer"))?;
-                if parsed == 0 {
-                    return Err("--chunk-chars must be at least 1".to_owned());
+                // Same floor as the CLI and `chunking.py:66`.
+                if parsed < sag2::MIN_CHUNK_CHARS {
+                    return Err(format!(
+                        "--chunk-chars must be at least {}",
+                        sag2::MIN_CHUNK_CHARS
+                    ));
                 }
                 set_once(&mut chunk_chars, "--chunk-chars", BUILD_USAGE, parsed)?;
             }
@@ -687,6 +691,26 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_target_below_two_is_a_usage_error() {
+        // `chunking.py:66`: no grouping exists below two characters.  The
+        // bench answers it as a usage error (exit 2), never as a panic.
+        let Err(error) = parse_build(&args(&[
+            "--synthetic",
+            "docs=1,words=1",
+            "--output",
+            "a",
+            "--chunk-chars",
+            "1",
+        ])) else {
+            panic!("a target below two must be rejected");
+        };
+        assert!(
+            error.contains("--chunk-chars must be at least 2"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn repeated_output_is_rejected() {
         let Err(error) = parse_build(&args(&[
             "--synthetic",
@@ -713,6 +737,8 @@ mod tests {
             let value = match flag {
                 "--format" => "tsv",
                 "--profile" => "sag2-zh-v1",
+                // Below two is rejected on its own, before the duplicate check.
+                "--chunk-chars" => "2",
                 _ => "1",
             };
             let Err(error) = parse_build(&args(&[
