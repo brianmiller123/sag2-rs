@@ -52,7 +52,11 @@ pub fn signature(fingerprint: &str, chunk_chars: usize, source_dir: Option<&Path
 }
 
 /// `Path.resolve()` (`pathlib`): absolute, symlinks resolved where they exist.
-fn resolve(path: &Path) -> PathBuf {
+///
+/// The contentless read path calls this once at open, so its stored source tree
+/// is absolute and independent of a later working-directory change, matching
+/// the reference's construction-time `source_dir.resolve()` (`sag2.py:203`).
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     if let Ok(resolved) = std::fs::canonicalize(path) {
         return resolved;
     }

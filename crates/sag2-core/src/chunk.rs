@@ -82,15 +82,7 @@ impl std::error::Error for ChunkError {}
 /// `chunking.py:53-60` `source_content`.
 pub fn source_content(source: &str, spans: &[(usize, usize)]) -> String {
     let characters: Vec<char> = source.chars().collect();
-    let mut result = String::new();
-    for &(start, end) in spans {
-        let part: String = characters[start..end].iter().collect();
-        if !result.is_empty() && !result.ends_with('\n') && !part.starts_with('\n') {
-            result.push_str("\n\n");
-        }
-        result.push_str(&part);
-    }
-    result
+    source_content_from(&characters, spans)
 }
 
 /// `chunking.py:63-178` `chunk_document`.
@@ -500,7 +492,12 @@ fn needs_gap(filled: bool, ends_with_newline: bool, part: &[char]) -> bool {
     filled && !ends_with_newline && part.first() != Some(&'\n')
 }
 
-/// Content assembly for the already-collected character vector.
+/// `chunking.py:53-60` `source_content` over an already-collected character
+/// vector.
+///
+/// This is the slicing unit both the build and the contentless read path use:
+/// spans are code-point offsets into `characters`, so a caller that keeps one
+/// document's vector for several chunks slices it instead of re-collecting it.
 ///
 /// The buffer is sized to the exact UTF-8 length of the content before it is
 /// filled.  Filling it directly with [`String::extend`] over-reserves:
@@ -508,7 +505,7 @@ fn needs_gap(filled: bool, ends_with_newline: bool, part: &[char]) -> bool {
 /// character makes its push loop double the capacity, and a chunk's content
 /// stays alive until the build's insert loop ends — one slack buffer per
 /// document stays resident.
-fn source_content_from(characters: &[char], spans: &[(usize, usize)]) -> String {
+pub fn source_content_from(characters: &[char], spans: &[(usize, usize)]) -> String {
     let mut capacity = 0_usize;
     let mut filled = false;
     let mut ends_with_newline = false;

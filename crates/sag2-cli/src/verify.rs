@@ -2004,12 +2004,27 @@ fn compare_index(
 /// materialises with the row the direct-SQL oracle reads (`sag2.py:533-558`).
 ///
 /// The gate has already compared the file with the Python golden; this compares
-/// the port's **read path** with the same file's rows, field for field.  The
-/// body the reader rebuilds from `spans` must equal the body the gate rebuilds
-/// from the row plus the source file, which catches a wrong document, a wrong
-/// source tree, a skipped digest check and a bad span splice.  The union of the
+/// the port's **read path** with the same file's rows, field for field: the
+/// projection (document id, title, heading, spans, characters, source id, and
+/// the absence of `full_doc`) and the span→body splice.  The union of the
 /// golden's probe expressions must reach every `chunks` row; a partial read is
 /// a gate failure, not a smaller comparison.
+///
+/// The oracle is deliberately **not** independent of the read path, so this
+/// check has a bounded power: it rebuilds the expected body with the same
+/// [`sag2_core::source_content`] and resolves `source_files.path` with the same
+/// `source_dir.join` the reader uses, and both sides read the same tree.  A
+/// defect inside that slicer or that join is therefore invisible here, and so
+/// is a reader that skipped the sha256 comparison — for an unchanged tree it
+/// would produce byte-identical output.  What this catches is a wrong row
+/// projection, a bad span splice, a missing/extra materialised chunk and a
+/// silent coverage loss.
+///
+/// The independent cross-implementation check is the `golden-source` replay
+/// (`tools/differential/ci_check.py --source-golden`), whose rows come from the
+/// Python reference; the source-integrity refusals (`source_changed`,
+/// `source_io`, `source_not_utf8`, `source_missing`, `source_spans`) are pinned
+/// there by its mutation probes.  Do not claim this gate proves them.
 fn cross_check_source_reader(
     index: &sag2_index::CorpusIndex,
     db: &Connection,

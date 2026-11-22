@@ -219,12 +219,15 @@ pub enum QueryError {
         /// The path the reader resolved.
         path: PathBuf,
     },
-    /// `chunks.spans` points outside the source text.
+    /// `chunks.spans` is malformed: an end past the source, or `start > end`.
     ///
     /// The reference slices with Python's `source[start:end]`
-    /// (`chunking.py:53-60`), which silently clamps and can return empty or
-    /// truncated content; the port refuses instead of serving a chunk the
-    /// source cannot produce (see `tools/differential/README.md`).
+    /// (`chunking.py:53-60`), which silently clamps an over-long end and returns
+    /// `""` when `start > end`; the port refuses instead of serving a chunk the
+    /// source cannot produce.  A negative span is refused earlier as
+    /// [`MalformedRow`](Self::MalformedRow) because `Vec<(u64, u64)>` cannot
+    /// carry it, whereas Python would index from the end.  Both are the
+    /// documented divergence in `tools/differential/README.md`.
     SourceSpans {
         /// The `chunks.id` whose spans are out of range.
         id: i64,
@@ -494,13 +497,17 @@ pub(crate) struct RankedRow {
 ///
 /// A materialised index needs no state: the row already carries `content`.
 /// A contentless one (`sag2.py:533-558`) reads each document's source file once
-/// per query, verifies it against `source_files.sha256` and rebuilds the chunk
-/// with [`sag2_core::source_content`] — never with a second slicer.
+/// per query, verifies it against `source_files.sha256`, and rebuilds each chunk
+/// from the document's cached character vector with
+/// [`sag2_core::source_content_from`] — never with a second slicer.
 ///
 /// The cache is keyed by `document_id` because that is the reference's unit:
 /// `_retrieve_snapshot` reads a document the first time it materialises one of
 /// its chunks (`sag2.py:536-545`).  A `Session` is one public query, so every
-/// materialisation inside it shares the cache.
+/// materialisation inside it shares the cache.  Keeping the characters (not
+/// just the text) makes a chunk's body cost proportional to its spans rather
+/// than to the whole document, which is what the reference's `str[start:end]`
+/// costs.
 pub(crate) struct Materializer<'a> {
     /// The source tree, or `None` for a materialised index.
     source_dir: Option<&'a Path>,
@@ -512,10 +519,9 @@ pub(crate) struct Materializer<'a> {
     reads: usize,
 }
 
-/// One document's source text and its length in code points.
+/// One document's source text as code points (the slicing unit).
 struct SourceDocument {
-    text: String,
-    characters: u64,
+    characters: Vec<char>,
 }
 
 impl<'a> Materializer<'a> {
@@ -610,14 +616,15 @@ impl<'a> Materializer<'a> {
             .documents
             .get(&document_id)
             .expect("the document was just read");
+        let characters = document.characters.len() as u64;
         let mut ranges = Vec::with_capacity(spans.len());
         for &(start, end) in spans {
-            if start > end || end > document.characters {
+            if start > end || end > characters {
                 return Err(QueryError::SourceSpans {
                     id,
                     start,
                     end,
-                    characters: document.characters,
+                    characters,
                 });
             }
             ranges.push((
@@ -625,7 +632,10 @@ impl<'a> Materializer<'a> {
                 usize::try_from(end).unwrap_or(usize::MAX),
             ));
         }
-        Ok(sag2_core::source_content(&document.text, &ranges))
+        Ok(sag2_core::source_content_from(
+            &document.characters,
+            &ranges,
+        ))
     }
 
     /// Read and verify one document's source file (`sag2.py:543-549`).
@@ -660,8 +670,9 @@ impl<'a> Materializer<'a> {
             return Err(QueryError::SourceChanged { path });
         }
         let text = String::from_utf8(bytes).map_err(|_| QueryError::SourceNotUtf8 { path })?;
-        let characters = text.chars().count() as u64;
-        Ok(SourceDocument { text, characters })
+        Ok(SourceDocument {
+            characters: text.chars().collect(),
+        })
     }
 }
 

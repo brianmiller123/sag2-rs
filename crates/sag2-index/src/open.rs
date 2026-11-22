@@ -51,7 +51,7 @@ use sag2_core::{
 
 use crate::build::{self, BuildError, Document};
 use crate::pool::{QueryOptions, QueryPool};
-use crate::signature::{changed_field, has_expected_format, signature, CHUNK_POLICY};
+use crate::signature::{changed_field, has_expected_format, resolve, signature, CHUNK_POLICY};
 use crate::statistics::{self, Statistics, StatisticsError};
 use crate::CorpusIndex;
 
@@ -1796,14 +1796,18 @@ fn open_readonly_with(
     // A contentless index rebuilds every chunk from the source tree, so it
     // cannot be read without one; a materialised index ignores the value the
     // caller passed, so a wrong directory cannot change a result.
+    //
+    // The tree is resolved once, here, exactly like `sag2.py:203`'s
+    // `source_dir.resolve()`: the stored handle then joins absolute paths, so a
+    // later `chdir` or symlink retargeting cannot change what it reads and the
+    // error messages name the same path the reference would.
     let mut options = options;
     match chunks_layout(&db)? {
         ChunksLayout::Materialised => options.source_dir = None,
-        ChunksLayout::Contentless => {
-            if options.source_dir.is_none() {
-                return Err(OpenError::SourceDirRequired);
-            }
-        }
+        ChunksLayout::Contentless => match options.source_dir.as_deref() {
+            None => return Err(OpenError::SourceDirRequired),
+            Some(tree) => options.source_dir = Some(resolve(tree)),
+        },
     }
     // P-8: on the build path the statistics come from `build()`, which wrote
     // the row from exactly these values; every other path parses the row.

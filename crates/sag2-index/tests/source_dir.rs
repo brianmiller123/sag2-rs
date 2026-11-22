@@ -247,6 +247,161 @@ fn a_missing_source_files_row_is_refused() {
 }
 
 #[test]
+fn a_contentless_read_with_the_wrong_tree_is_refused() {
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    let wrong = fixture._directory.path().join("wrong");
+    fs::create_dir_all(&wrong).expect("dir");
+    fs::write(wrong.join("alpha.txt"), "Gamma delta epsilon.").expect("wrong source");
+    let index = open(&fixture.index, Some(&wrong)).expect("open");
+    let error = retrieve(&index, "alpha").expect_err("a wrong tree must be refused");
+    match error {
+        QueryError::SourceChanged { path } => {
+            assert!(path.ends_with("alpha.txt"), "got {}", path.display());
+        }
+        other => panic!("expected SourceChanged, got {other}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_source_is_a_source_io_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    let path = fixture.tree.join("alpha.txt");
+    let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+    permissions.set_mode(0o000);
+    fs::set_permissions(&path, permissions).expect("chmod");
+    let index = open(&fixture.index, Some(&fixture.tree)).expect("open");
+    let restore = || {
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&path, permissions).expect("restore mode");
+    };
+    // Root (and a filesystem that ignores the mode) can read a `000` file; the
+    // unreadable path then cannot be produced, so skip instead of asserting a
+    // behaviour the process cannot exercise.
+    if fs::read(&path).is_ok() {
+        restore();
+        return;
+    }
+    let error = retrieve(&index, "alpha").expect_err("an unreadable source must be refused");
+    restore();
+    match error {
+        QueryError::SourceIo { path, error } => {
+            assert!(path.ends_with("alpha.txt"), "got {}", path.display());
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("expected SourceIo, got {other}"),
+    }
+}
+
+#[test]
+fn inverted_spans_are_refused_not_served_as_empty() {
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    rewrite(&fixture.index, "UPDATE chunks SET spans = '[[9,5]]'", &[]);
+    let index = open(&fixture.index, Some(&fixture.tree)).expect("open");
+    let error = retrieve(&index, "alpha").expect_err("inverted spans must be refused");
+    match error {
+        QueryError::SourceSpans {
+            id,
+            start,
+            end,
+            characters,
+        } => {
+            assert_eq!((id, start, end, characters), (1, 9, 5, 11));
+        }
+        other => panic!("expected SourceSpans, got {other}"),
+    }
+}
+
+#[test]
+fn negative_spans_are_a_malformed_row_not_python_indexing() {
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    rewrite(&fixture.index, "UPDATE chunks SET spans = '[[-5,-1]]'", &[]);
+    let index = open(&fixture.index, Some(&fixture.tree)).expect("open");
+    let error = retrieve(&index, "alpha").expect_err("negative spans must not index from the end");
+    assert!(
+        matches!(error, QueryError::MalformedRow { column: "spans" }),
+        "got {error}"
+    );
+}
+
+#[test]
+fn a_source_changed_between_two_queries_is_refused_by_the_second() {
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    let index = open(&fixture.index, Some(&fixture.tree)).expect("open");
+    let first = retrieve(&index, "alpha").expect("the first query");
+    assert_eq!(first[0].content, "Alpha beta.");
+    fs::write(fixture.tree.join("alpha.txt"), "Alpha beta!").expect("mutate");
+    // The cache is per public query, not per handle: the second query must
+    // re-read the file, verify the digest again and refuse.
+    let error = retrieve(&index, "alpha").expect_err("the second query must refuse the change");
+    assert!(
+        matches!(error, QueryError::SourceChanged { .. }),
+        "got {error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relative_or_symlinked_tree_resolves_to_the_same_source_dir() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let directory = tempfile::Builder::new()
+        .prefix("sag2-source-rel-")
+        .tempdir_in(&cwd)
+        .expect("temp dir under cwd");
+    let relative_tree = directory
+        .path()
+        .strip_prefix(&cwd)
+        .expect("under cwd")
+        .join("sources");
+    let absolute_tree = cwd.join(&relative_tree);
+    fs::create_dir_all(&absolute_tree).expect("tree");
+    fs::write(absolute_tree.join("alpha.txt"), "Alpha beta.").expect("source");
+    let index = directory.path().join("index.sqlite");
+    let documents = [Document {
+        title: "alpha.txt",
+        text: "",
+        path: Some("alpha.txt"),
+        idx: DocumentIdx::Absent,
+    }];
+    CorpusIndex::open(
+        &index,
+        &documents,
+        "relative-fixture",
+        IndexOptions {
+            source_dir: Some(relative_tree.clone()),
+            rebuild: RebuildPolicy::Always,
+            ..IndexOptions::default()
+        },
+    )
+    .expect("build with a relative tree");
+    let symlink = directory.path().join("sources-link");
+    std::os::unix::fs::symlink(&absolute_tree, &symlink).expect("symlink");
+    let from_relative = open(&index, Some(&relative_tree)).expect("open relative");
+    let from_absolute = open(&index, Some(&absolute_tree)).expect("open absolute");
+    let from_symlink = open(&index, Some(&symlink)).expect("open symlink");
+    let canonical = fs::canonicalize(&absolute_tree).expect("canonical tree");
+    for handle in [&from_relative, &from_absolute, &from_symlink] {
+        assert_eq!(
+            handle.source_dir(),
+            Some(canonical.as_path()),
+            "a caller path must resolve to the same absolute tree"
+        );
+    }
+    let expected = retrieve(&from_absolute, "alpha").expect("retrieve absolute");
+    assert_eq!(
+        retrieve(&from_relative, "alpha").expect("retrieve relative"),
+        expected
+    );
+    assert_eq!(
+        retrieve(&from_symlink, "alpha").expect("retrieve symlink"),
+        expected
+    );
+}
+
+#[test]
 fn a_materialised_index_ignores_a_source_dir() {
     let directory = tempfile::tempdir().expect("temp dir");
     let index_path = directory.path().join("index.sqlite");

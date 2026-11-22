@@ -27,8 +27,8 @@ pub use analysis::{
     UnknownProfile,
 };
 pub use chunk::{
-    chunk_document, source_content, utf16_length, Chunk, ChunkError, DEFAULT_CHUNK_CHARS,
-    MIN_CHUNK_CHARS,
+    chunk_document, source_content, source_content_from, utf16_length, Chunk, ChunkError,
+    DEFAULT_CHUNK_CHARS, MIN_CHUNK_CHARS,
 };
 pub use collate::sort_key;
 pub use dict::{
