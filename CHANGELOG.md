@@ -178,6 +178,21 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Changed
 
+- The `source_dir` (contentless) layout is now a supported read path. A
+  contentless index needs `QueryOptions::source_dir` (`--source-dir` on
+  `sag2-cli search`, `sag2-bench dump`, `sag2-bench search-dump`, and
+  `sag2-bench build`); without it the open is the new
+  `OpenError::SourceDirRequired`, replacing `OpenError::SourceDirUnsupported`.
+  Reads rebuild each chunk with `sag2_core::source_content(spans)` after
+  reading and sha256-checking its document **once per query**; failures are the
+  typed `QueryError::SourceMissing` / `SourceIo` / `SourceChanged` /
+  `SourceNotUtf8` / `SourceSpans`, never empty or lossy content. A materialised
+  index clears the option at open, so a source tree supplied to it changes
+  nothing. Gate D's `C6-source` fixture now also reads through the new path and
+  compares every hit field with the direct-SQL oracle, and
+  `tools/differential/source_dir.py` compares the reference and the port in
+  both directions plus six source-mutation probes (out-of-range spans is the
+  one documented divergence: Python clamps, the port refuses).
 - `default_index_workers()` clamps at 16 instead of 8 (`1..=16`). The
   8000-document corpus (`docs=8000,words=400,seed=7`, `chunk_chars=2200`)
   builds in 2,791 ms at 8 workers and 2,373 ms at 16 (median of two measured

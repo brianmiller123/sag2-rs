@@ -403,8 +403,15 @@ sag2-cli build --input <jsonl|dir> --output <index> \
                [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
                [--index-workers <n>] [--force]
 sag2-cli search --index <path> --query <text> \
-                [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>]
+                [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
+                [--source-dir <dir>]
 ```
+
+`--source-dir` is the source tree of a contentless (`source_dir`) index: such an
+index stores character spans instead of chunk text, so every read rebuilds the
+body from the file and verifies it against `source_files.sha256`
+(`tools/differential/README.md`, "Contentless (`source_dir`) read path").  A
+materialised index ignores the flag.
 
 `build` takes either a JSONL file (one `{"title", "text", "path"?, "idx"?}`
 object per line) or a directory of UTF-8 files (title = file stem, `path` =

@@ -5,10 +5,13 @@
 //! itself part of the contract (`MATERIALIZED` and `+rowid` are load-bearing).
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use sag2_json::{compact_json, Value};
+use sha2::{Digest, Sha256};
 
 /// The ranking query (`sag2.py:484-490`), byte for byte.
 pub const BASE_SQL: &str = concat!(
@@ -30,6 +33,12 @@ pub const SAG_STATS_SQL: &str =
 
 const CHUNKS_SQL: &str = "SELECT id,document_id,title,heading,content,full_doc,spans,characters,\
                           source_id FROM chunks WHERE id IN (SELECT value FROM json_each(?))";
+
+/// The contentless projection: `start_char`/`end_char` replace the row body
+/// (`sag2.py:236-252`).  The body is materialised from the source file below.
+const CHUNKS_CONTENTLESS_SQL: &str =
+    "SELECT id,document_id,title,heading,start_char,end_char,spans,characters,\
+     source_id FROM chunks WHERE id IN (SELECT value FROM json_each(?))";
 
 /// The projection `retrieve_expansion` needs to interleave on, without the row
 /// body (`retrieve.rs` Q-1).
@@ -179,8 +188,53 @@ pub enum QueryError {
         /// The column that failed to decode.
         column: &'static str,
     },
-    /// A ranked id has no `chunks` row (Python would raise `KeyError`).
+    /// The ranked id has no `chunks` row (Python would raise `KeyError`).
     MissingChunk(i64),
+    /// A contentless index has no `source_files` row for a document
+    /// (`sag2.py:543-545`); the reference would raise `TypeError` on `None`.
+    SourceMissing {
+        /// The document the retrieval asked for.
+        document_id: i64,
+    },
+    /// A contentless index's source file could not be read — deleted, moved, or
+    /// unreadable (`path.read_bytes()`, `sag2.py:544`).
+    SourceIo {
+        /// The path the reader resolved (`source_dir / source_files.path`).
+        path: PathBuf,
+        /// The underlying I/O error.
+        error: std::io::Error,
+    },
+    /// A source file no longer hashes to the digest `source_files` recorded.
+    ///
+    /// The reference raises `ValueError("Source changed since indexing; rebuild
+    /// the index: <path>")` (`sag2.py:546-549`); the message is the reference's,
+    /// so the two implementations name the same remedy.
+    SourceChanged {
+        /// The path the reader resolved.
+        path: PathBuf,
+    },
+    /// A source file is not valid UTF-8, which the reference refuses at
+    /// `read_bytes().decode("utf-8")` (`sag2.py:355`).  Never lossy.
+    SourceNotUtf8 {
+        /// The path the reader resolved.
+        path: PathBuf,
+    },
+    /// `chunks.spans` points outside the source text.
+    ///
+    /// The reference slices with Python's `source[start:end]`
+    /// (`chunking.py:53-60`), which silently clamps and can return empty or
+    /// truncated content; the port refuses instead of serving a chunk the
+    /// source cannot produce (see `tools/differential/README.md`).
+    SourceSpans {
+        /// The `chunks.id` whose spans are out of range.
+        id: i64,
+        /// The offending span start (code points).
+        start: u64,
+        /// The offending span end (code points).
+        end: u64,
+        /// The source length in code points.
+        characters: u64,
+    },
     /// The file behind this handle was rebuilt from another corpus.
     ///
     /// A reader observed a commit and the persisted signature, provenance or
@@ -265,6 +319,34 @@ impl std::fmt::Display for QueryError {
                 write!(formatter, "chunks.{column} does not decode")
             }
             QueryError::MissingChunk(id) => write!(formatter, "ranked chunk id {id} has no row"),
+            QueryError::SourceMissing { document_id } => write!(
+                formatter,
+                "source_files has no row for document {document_id}; the index cannot \
+                 rebuild this chunk's text"
+            ),
+            QueryError::SourceIo { path, error } => write!(
+                formatter,
+                "cannot read the source file {}: {error}",
+                path.display()
+            ),
+            QueryError::SourceChanged { path } => write!(
+                formatter,
+                "Source changed since indexing; rebuild the index: {}",
+                path.display()
+            ),
+            QueryError::SourceNotUtf8 { path } => {
+                write!(formatter, "{} is not valid UTF-8", path.display())
+            }
+            QueryError::SourceSpans {
+                id,
+                start,
+                end,
+                characters,
+            } => write!(
+                formatter,
+                "chunks.spans of chunk {id} points outside the source \
+                 ({start}..{end} of {characters} characters)"
+            ),
             QueryError::IndexReplaced { field } => write!(
                 formatter,
                 "the index was rebuilt while this handle was open: {field} changed; \
@@ -407,55 +489,202 @@ pub(crate) struct RankedRow {
     pub(crate) score: f64,
 }
 
-/// `sag2.py:525-532`: read the `chunks` rows for `ranked` and attach scores.
-pub(crate) fn materialize(db: &Connection, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
-    if ranked.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ids: Vec<Value> = ranked.iter().map(|(id, _)| Value::Int(*id)).collect();
-    let ids_json = compact_json(&Value::Array(ids));
-    let mut statement = db.prepare_cached(CHUNKS_SQL)?;
-    let mut rows = statement.query([ids_json])?;
-    let mut by_id = HashMap::with_capacity(ranked.len());
-    while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
-        let spans: String = row.get(6)?;
-        let characters: i64 = row.get(7)?;
-        let hit = Hit {
-            id,
-            document_id: row.get(1)?,
-            title: row.get(2)?,
-            heading: row.get(3)?,
-            content: row.get(4)?,
-            full_doc: Some(row.get(5)?),
-            spans: serde_json::from_str(&spans)
-                .map_err(|_| QueryError::MalformedRow { column: "spans" })?,
-            characters: u32::try_from(characters).map_err(|_| QueryError::MalformedRow {
-                column: "characters",
-            })?,
-            source_id: row.get(8)?,
-            score: 0.0,
-        };
-        by_id.insert(id, hit);
-    }
-    let mut hits = Vec::with_capacity(ranked.len());
-    for (id, score) in ranked {
-        let mut hit = by_id.remove(id).ok_or(QueryError::MissingChunk(*id))?;
-        hit.score = *score;
-        hits.push(hit);
-    }
-    Ok(hits)
+/// Materialises chunk bodies for one query, reading a `source_dir` index's text
+/// from the source tree.
+///
+/// A materialised index needs no state: the row already carries `content`.
+/// A contentless one (`sag2.py:533-558`) reads each document's source file once
+/// per query, verifies it against `source_files.sha256` and rebuilds the chunk
+/// with [`sag2_core::source_content`] — never with a second slicer.
+///
+/// The cache is keyed by `document_id` because that is the reference's unit:
+/// `_retrieve_snapshot` reads a document the first time it materialises one of
+/// its chunks (`sag2.py:536-545`).  A `Session` is one public query, so every
+/// materialisation inside it shares the cache.
+pub(crate) struct Materializer<'a> {
+    /// The source tree, or `None` for a materialised index.
+    source_dir: Option<&'a Path>,
+    /// Documents already read and verified in this query.
+    documents: HashMap<i64, SourceDocument>,
+    /// How many source files were read (the "one read per document per query"
+    /// probe).
+    #[cfg(test)]
+    reads: usize,
 }
 
-/// [`materialize`] without the row body: the interleaver needs only
+/// One document's source text and its length in code points.
+struct SourceDocument {
+    text: String,
+    characters: u64,
+}
+
+impl<'a> Materializer<'a> {
+    /// A materialiser for a materialised index (`source_dir = None`) or a
+    /// contentless one.
+    pub(crate) fn new(source_dir: Option<&'a Path>) -> Self {
+        Materializer {
+            source_dir,
+            documents: HashMap::new(),
+            #[cfg(test)]
+            reads: 0,
+        }
+    }
+
+    /// How many source files this query read (`#[cfg(test)]`).
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        self.reads
+    }
+
+    /// `sag2.py:525-532`: read the `chunks` rows for `ranked` and attach scores.
+    ///
+    /// The contentless branch replaces the row body with the source text
+    /// (`sag2.py:533-558`): those hits carry `full_doc = None` and a `content`
+    /// rebuilt from `spans`.
+    pub(crate) fn materialize(
+        &mut self,
+        db: &Connection,
+        ranked: &[(i64, f64)],
+    ) -> Result<Vec<Hit>, QueryError> {
+        if ranked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Value> = ranked.iter().map(|(id, _)| Value::Int(*id)).collect();
+        let ids_json = compact_json(&Value::Array(ids));
+        let sql = match self.source_dir {
+            None => CHUNKS_SQL,
+            Some(_) => CHUNKS_CONTENTLESS_SQL,
+        };
+        let mut statement = db.prepare_cached(sql)?;
+        let mut rows = statement.query([ids_json])?;
+        let mut by_id = HashMap::with_capacity(ranked.len());
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let document_id: i64 = row.get(1)?;
+            let spans: String = row.get(6)?;
+            let spans: Vec<(u64, u64)> = serde_json::from_str(&spans)
+                .map_err(|_| QueryError::MalformedRow { column: "spans" })?;
+            let characters: i64 = row.get(7)?;
+            let (content, full_doc) = match self.source_dir {
+                None => (row.get(4)?, Some(row.get(5)?)),
+                Some(_) => (self.content(db, document_id, id, &spans)?, None),
+            };
+            let hit = Hit {
+                id,
+                document_id,
+                title: row.get(2)?,
+                heading: row.get(3)?,
+                content,
+                full_doc,
+                spans,
+                characters: u32::try_from(characters).map_err(|_| QueryError::MalformedRow {
+                    column: "characters",
+                })?,
+                source_id: row.get(8)?,
+                score: 0.0,
+            };
+            by_id.insert(id, hit);
+        }
+        let mut hits = Vec::with_capacity(ranked.len());
+        for (id, score) in ranked {
+            let mut hit = by_id.remove(id).ok_or(QueryError::MissingChunk(*id))?;
+            hit.score = *score;
+            hits.push(hit);
+        }
+        Ok(hits)
+    }
+
+    /// The chunk body a contentless row's spans select from its document.
+    fn content(
+        &mut self,
+        db: &Connection,
+        document_id: i64,
+        id: i64,
+        spans: &[(u64, u64)],
+    ) -> Result<String, QueryError> {
+        if !self.documents.contains_key(&document_id) {
+            let document = self.read_document(db, document_id)?;
+            self.documents.insert(document_id, document);
+        }
+        let document = self
+            .documents
+            .get(&document_id)
+            .expect("the document was just read");
+        let mut ranges = Vec::with_capacity(spans.len());
+        for &(start, end) in spans {
+            if start > end || end > document.characters {
+                return Err(QueryError::SourceSpans {
+                    id,
+                    start,
+                    end,
+                    characters: document.characters,
+                });
+            }
+            ranges.push((
+                usize::try_from(start).unwrap_or(usize::MAX),
+                usize::try_from(end).unwrap_or(usize::MAX),
+            ));
+        }
+        Ok(sag2_core::source_content(&document.text, &ranges))
+    }
+
+    /// Read and verify one document's source file (`sag2.py:543-549`).
+    fn read_document(
+        &mut self,
+        db: &Connection,
+        document_id: i64,
+    ) -> Result<SourceDocument, QueryError> {
+        let row: Option<(String, String)> = db
+            .query_row(
+                "SELECT path, sha256 FROM source_files WHERE document_id = ?1",
+                [document_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (relative, expected) = row.ok_or(QueryError::SourceMissing { document_id })?;
+        let root = self
+            .source_dir
+            .expect("a contentless materializer has a source directory");
+        // Python's `Path.__truediv__`: an absolute `path` replaces the source
+        // directory instead of appending to it (`sag2.py:543`).
+        let path = root.join(relative);
+        let bytes = fs::read(&path).map_err(|error| QueryError::SourceIo {
+            path: path.clone(),
+            error,
+        })?;
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        if sha256_hex(&bytes) != expected {
+            return Err(QueryError::SourceChanged { path });
+        }
+        let text = String::from_utf8(bytes).map_err(|_| QueryError::SourceNotUtf8 { path })?;
+        let characters = text.chars().count() as u64;
+        Ok(SourceDocument { text, characters })
+    }
+}
+
+/// The lowercase hex sha256 of `bytes`, the form `source_files.sha256` stores.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// [`Materializer::materialize`] without the row body: the interleaver needs only
 /// `id`/`document_id`/`score`.
 ///
 /// The light `chunks` projection keeps the ranked order and still reports a
 /// ranked id that has no row as [`QueryError::MissingChunk`], exactly like
-/// [`materialize`]; only the columns that would be discarded are never read.
+/// [`Materializer::materialize`]; only the columns that would be discarded are never read.
 /// A ranked row this projection discards is therefore never decoded, so
 /// [`QueryError::MalformedRow`] is not raised for it: that error reaches a
-/// caller only for the rows [`materialize`] is later handed.
+/// caller only for the rows [`Materializer::materialize`] is later handed.
 pub(crate) fn rank_rows(
     db: &Connection,
     ranked: &[(i64, f64)],
@@ -486,7 +715,8 @@ pub(crate) fn rank_rows(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_idfs, pruned_sql, quoted_phrases, sql_limit, top_idf_indices, BASE_SQL, PRUNE_NEEDLE,
+        decode_idfs, pruned_sql, quoted_phrases, sha256_hex, sql_limit, top_idf_indices,
+        Materializer, BASE_SQL, PRUNE_NEEDLE,
     };
 
     #[test]
@@ -535,5 +765,81 @@ mod tests {
     fn selection_is_stable_and_takes_fifty_five_percent() {
         let idfs = [1.0, 3.0, 3.0, 2.0, 0.5, 0.5, 0.5, 0.5, 0.5];
         assert_eq!(top_idf_indices(&idfs), vec![1, 2, 3, 0, 4]);
+    }
+
+    /// A contentless DB with two documents of two chunks each.
+    fn contentless_db(directory: &std::path::Path) -> rusqlite::Connection {
+        for (name, text) in [("a.txt", "abcdef"), ("b.txt", "ghijkl")] {
+            std::fs::write(directory.join(name), text).expect("source file");
+        }
+        let db = rusqlite::Connection::open_in_memory().expect("memory db");
+        db.execute_batch(
+            "CREATE TABLE chunks (id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL, \
+             title TEXT NOT NULL, heading TEXT NOT NULL, start_char INTEGER NOT NULL, \
+             end_char INTEGER NOT NULL, spans TEXT NOT NULL, characters INTEGER NOT NULL, \
+             source_id TEXT NOT NULL);
+             CREATE TABLE source_files (document_id INTEGER PRIMARY KEY, path TEXT NOT NULL, \
+             sha256 TEXT NOT NULL);",
+        )
+        .expect("schema");
+        for (id, document_id, path, start, end, text) in [
+            (1_i64, 1_i64, "a.txt", 0_i64, 2_i64, "abcdef"),
+            (2, 1, "a.txt", 3, 6, "abcdef"),
+            (3, 2, "b.txt", 0, 2, "ghijkl"),
+        ] {
+            db.execute(
+                "INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?)",
+                rusqlite::params![
+                    id,
+                    document_id,
+                    path,
+                    "",
+                    start,
+                    end,
+                    format!("[[{start},{end}]]"),
+                    text.chars().count() as i64,
+                    path
+                ],
+            )
+            .expect("chunk row");
+        }
+        for (document_id, path, text) in [(1_i64, "a.txt", "abcdef"), (2, "b.txt", "ghijkl")] {
+            db.execute(
+                "INSERT INTO source_files VALUES(?,?,?)",
+                rusqlite::params![document_id, path, sha256_hex(text.as_bytes())],
+            )
+            .expect("source row");
+        }
+        db
+    }
+
+    #[test]
+    fn one_source_read_per_document_per_query() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let db = contentless_db(directory.path());
+        let mut materializer = Materializer::new(Some(directory.path()));
+        let hits = materializer
+            .materialize(&db, &[(1, 0.0), (2, 0.0), (3, 0.0)])
+            .expect("materialise");
+        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            materializer.reads(),
+            2,
+            "two chunks of document 1 share one read; document 2 adds one"
+        );
+        let again = materializer
+            .materialize(&db, &[(2, 0.0)])
+            .expect("materialise again");
+        assert_eq!(again[0].content, "def");
+        assert_eq!(
+            materializer.reads(),
+            2,
+            "the query's cache still holds both documents"
+        );
+        let mut next_query = Materializer::new(Some(directory.path()));
+        next_query
+            .materialize(&db, &[(3, 0.0)])
+            .expect("materialise");
+        assert_eq!(next_query.reads(), 1, "a new query reads its document once");
     }
 }

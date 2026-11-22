@@ -163,6 +163,10 @@ pub struct CorpusIndex {
     path: PathBuf,
     signature: String,
     profile: Profile,
+    /// The source tree this handle materialises chunk text from, or `None` for
+    /// a materialised index.  Cleared at open for a materialised index, so it
+    /// reports the *effective* mode, not the caller's request.
+    source_dir: Option<PathBuf>,
     /// The dictionary the profile segments with, opened once by
     /// [`CorpusIndex::open`].  Every query-side tokenisation uses it, so the
     /// query stream and the stored stream come from one dictionary.
@@ -187,6 +191,7 @@ impl CorpusIndex {
         path: PathBuf,
         signature: String,
         profile: Profile,
+        source_dir: Option<PathBuf>,
         dictionary: Option<Arc<DictionaryAnalysis>>,
         statistics: Arc<Statistics>,
         pool: pool::QueryPool,
@@ -201,6 +206,7 @@ impl CorpusIndex {
             path,
             signature,
             profile,
+            source_dir,
             dictionary,
             statistics,
             pool,
@@ -229,6 +235,16 @@ impl CorpusIndex {
     /// array; a hand-built [`CorpusIndex`] with another string returns `None`.
     pub fn corpus_fingerprint(&self) -> Option<String> {
         crate::signature::fingerprint(&self.signature)
+    }
+
+    /// The source tree this handle materialises chunk text from, or `None` for
+    /// a materialised index.
+    ///
+    /// This is the **effective** mode: a materialised index clears the value at
+    /// open, so a caller that passed a tree to it sees `None` here and gets
+    /// exactly the rows it would get without one.
+    pub fn source_dir(&self) -> Option<&Path> {
+        self.source_dir.as_deref()
     }
 
     /// The analysis profile this index was built and opened with

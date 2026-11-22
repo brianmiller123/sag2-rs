@@ -153,6 +153,7 @@ fn workers_one_and_eight_produce_identical_hits() {
         QueryOptions {
             workers: 1,
             cache_entries: 256,
+            source_dir: None,
         },
     )
     .expect("single reader");
@@ -163,6 +164,7 @@ fn workers_one_and_eight_produce_identical_hits() {
         QueryOptions {
             workers: 8,
             cache_entries: 256,
+            source_dir: None,
         },
     )
     .expect("eight readers");

@@ -69,12 +69,15 @@ Run `sag2-bench <command> --help` for a command's options.";
 const BUILD_USAGE: &str =
     "sag2-bench build (--input <jsonl|dir> | --synthetic docs=N,words=M[,seed=S])\n\
                 --output <dir> [--repeat N] [--profile <id>] [--chunk-chars N]\n\
-                [--index-workers N] [--keep] [--force] [--format tsv|md]\n\n\
+                [--index-workers N] [--keep] [--force] [--source-dir <dir>]\n\
+                [--format tsv|md]\n\n\
 Each repeat builds into <output>/r<i> with RebuildPolicy::Always.  Repeat 0 is\n\
 warmup: it is reported but excluded from the summary.  Defaults: --repeat 3,\n\
 --profile sag2-zh-v1, --index-workers <available parallelism capped at 16>,\n\
 --format tsv.  --force lets a build write into a database that is not a sag2\n\
-index; without it such a file is refused.  TSV lines starting with\n\
+index; without it such a file is refused.  --source-dir builds the contentless\n\
+`source_dir` layout, reading each row's `path` from that tree (the JSONL corpus\n\
+rows must carry `path`).  TSV lines starting with\n\
 `#` are metadata; the body has the columns metric, repeat, value.\n\n\
 Determinism compares documents, chunks, freq_keys and index_bytes against the\n\
 warmup.  --repeat 1 has nothing to compare: it prints\n\
@@ -159,6 +162,8 @@ struct Config {
     index_workers: usize,
     keep: bool,
     force: bool,
+    /// Build the contentless `source_dir` layout against this tree.
+    source_dir: Option<PathBuf>,
     format: Format,
 }
 
@@ -203,6 +208,7 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
     let mut index_workers: Option<usize> = None;
     let mut keep = false;
     let mut force = false;
+    let mut source_dir: Option<PathBuf> = None;
     let mut format: Option<Format> = None;
     let mut index = 0;
     while index < args.len() {
@@ -277,6 +283,10 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
             }
             "--keep" => keep = true,
             "--force" => force = true,
+            "--source-dir" => {
+                let path = PathBuf::from(value(args, &mut index, "--source-dir", BUILD_USAGE)?);
+                set_once(&mut source_dir, "--source-dir", BUILD_USAGE, path)?;
+            }
             "--format" => {
                 let text = value(args, &mut index, "--format", BUILD_USAGE)?;
                 let parsed = match text {
@@ -304,6 +314,7 @@ fn parse_build(args: &[String]) -> Result<Parsed, String> {
         index_workers: index_workers.unwrap_or(defaults.index_workers),
         keep,
         force,
+        source_dir,
         format: format.unwrap_or(Format::Tsv),
     }))
 }
@@ -387,6 +398,7 @@ fn run_build(config: &Config) -> Result<(), String> {
         profile: config.profile,
         rebuild: RebuildPolicy::Always,
         force: config.force,
+        source_dir: config.source_dir.clone(),
         ..IndexOptions::default()
     };
     fs::create_dir_all(&config.output).map_err(|error| {

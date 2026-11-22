@@ -36,9 +36,9 @@ use sag2_core::quote_term;
 use crate::open::{IndexIdentity, OpenError};
 use crate::py312;
 use crate::retrieve::{
-    decode_idfs, materialize, pruned_sql, quoted_phrases, rank_rows, run_query, top_idf_indices,
-    Hit, PruningDecision, QueryError, RankKey, RankRequest, RankedRow, Retrieval, BASE_SQL,
-    SAG_STATS_SQL,
+    decode_idfs, pruned_sql, quoted_phrases, rank_rows, run_query, top_idf_indices, Hit,
+    Materializer, PruningDecision, QueryError, RankKey, RankRequest, RankedRow, Retrieval,
+    BASE_SQL, SAG_STATS_SQL,
 };
 
 /// `sag2.py:35` `QUERY_WORKERS`.
@@ -58,13 +58,21 @@ const HAS_MATCH_SQL: &str = "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?
 const DATA_VERSION_SQL: &str = "PRAGMA data_version";
 
 /// Read-path parallelism and cache size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryOptions {
     /// Number of read-only connections; clamped to at least one.
     pub workers: usize,
     /// `QUERY_CACHE_ENTRIES`: per-worker entries, summed into the pool's one
     /// shared ranking LRU and statistics map (`cache_entries × workers`).
     pub cache_entries: usize,
+    /// The source tree a `source_dir` (contentless) index rebuilds chunk text
+    /// from (`sag2.py:533-558`).
+    ///
+    /// A contentless index opened without it is
+    /// [`OpenError::SourceDirRequired`](crate::OpenError::SourceDirRequired).
+    /// A materialised index **ignores** it: the rows already carry `content`,
+    /// so the value is cleared at open and cannot change a result.
+    pub source_dir: Option<PathBuf>,
 }
 
 impl Default for QueryOptions {
@@ -72,6 +80,7 @@ impl Default for QueryOptions {
         QueryOptions {
             workers: QUERY_WORKERS,
             cache_entries: QUERY_CACHE_ENTRIES,
+            source_dir: None,
         }
     }
 }
@@ -1012,6 +1021,9 @@ pub(crate) struct Session<'a> {
     /// back on drop.  A session is never nested — it owns the reader's mutex —
     /// so this is `true` unless a caller already held a transaction.
     own_transaction: bool,
+    /// The chunk-body materialiser for this query: a materialised index reads
+    /// the row, a contentless one reads each document's source file once.
+    materializer: Materializer<'a>,
 }
 
 impl Session<'_> {
@@ -1023,7 +1035,7 @@ impl Session<'_> {
     ) -> Result<Vec<Hit>, QueryError> {
         let key = request.key(term);
         let ranked = self.reader.ranked(self.shared, &key, request, term)?;
-        materialize(&self.reader.db, &ranked.rows)
+        self.materializer.materialize(&self.reader.db, &ranked.rows)
     }
 
     /// [`retrieve`](Self::retrieve) plus the hop-0 pruning decision.
@@ -1038,7 +1050,9 @@ impl Session<'_> {
         let key = request.key(None);
         let ranked = self.reader.ranked(self.shared, &key, request, None)?;
         Ok(Retrieval {
-            hits: materialize(&self.reader.db, &ranked.rows)?,
+            hits: self
+                .materializer
+                .materialize(&self.reader.db, &ranked.rows)?,
             pruning: ranked.pruning,
         })
     }
@@ -1057,7 +1071,7 @@ impl Session<'_> {
     /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
     /// selects rows from several per-term rankings and reads their bodies once.
     pub(crate) fn materialize(&mut self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
-        materialize(&self.reader.db, ranked)
+        self.materializer.materialize(&self.reader.db, ranked)
     }
 
     /// `self.frequency(term)` (`sag2.py:582-591`): the body column's row count.
@@ -1135,12 +1149,13 @@ impl QueryPool {
     /// No I/O, no error: the connections are opened by [`warm`](Self::warm) or
     /// the first query.
     pub(crate) fn new(path: &Path, options: QueryOptions, identity: IndexIdentity) -> Self {
+        let entries = options.cache_entries.saturating_mul(options.workers.max(1));
         QueryPool {
             path: path.to_owned(),
             options,
             readers: OnceLock::new(),
             init: Mutex::new(()),
-            shared: SharedQuery::new(options.cache_entries.saturating_mul(options.workers.max(1))),
+            shared: SharedQuery::new(entries),
             identity,
             next: AtomicUsize::new(0),
         }
@@ -1235,6 +1250,7 @@ impl QueryPool {
             reader,
             shared: &self.shared,
             own_transaction,
+            materializer: Materializer::new(self.options.source_dir.as_deref()),
         };
         let shared = session.shared;
         session.reader.refresh_epoch(shared, &self.identity)?;
@@ -1605,6 +1621,7 @@ mod tests {
             QueryOptions {
                 workers: 1,
                 cache_entries: 4,
+                source_dir: None,
             },
         );
         pool.warm().expect("warm the reference pool");
@@ -1842,6 +1859,7 @@ mod tests {
             QueryOptions {
                 workers: 2,
                 cache_entries: 0,
+                source_dir: None,
             },
         );
         let request = RankRequest::new("\"anchor\"", &BTreeSet::new(), 10);
@@ -1965,6 +1983,7 @@ mod tests {
             QueryOptions {
                 workers: READERS,
                 cache_entries: 2,
+                source_dir: None,
             },
         ));
         pool.warm().expect("warm the pool");

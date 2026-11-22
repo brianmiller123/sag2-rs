@@ -19,9 +19,12 @@ use crate::options;
 
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli search --index <path> --query <text> \
-[--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>]\n\
+[--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
+[--source-dir <dir>]\n\
 --query-mode phrase3 is opt-in: phrase terms are added to the query-side \
-expression, the index is unchanged (default lexical)";
+expression, the index is unchanged (default lexical).  --source-dir is the \
+source tree of a contentless (`source_dir`) index; a materialised index \
+ignores it.";
 
 /// Run `search`.  Errors are returned as text; the caller prints them and
 /// exits with code 3.
@@ -29,6 +32,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut path: Option<PathBuf> = None;
     let mut query: Option<String> = None;
     let mut dictionary_dir: Option<PathBuf> = None;
+    let mut source_dir: Option<PathBuf> = None;
     let mut mode = QueryMode::Lexical;
     let mut judge = false;
     let mut limit = 10_usize;
@@ -95,6 +99,14 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                     USAGE,
                 )?))
             }
+            "--source-dir" => {
+                source_dir = Some(PathBuf::from(options::value(
+                    args,
+                    &mut index,
+                    "--source-dir",
+                    USAGE,
+                )?))
+            }
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -113,8 +125,15 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         None => dictionary_dir,
     };
 
-    let opened = open_recorded(&path, dictionary_dir.as_deref(), QueryOptions::default())
-        .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
+    let opened = open_recorded(
+        &path,
+        dictionary_dir.as_deref(),
+        QueryOptions {
+            source_dir,
+            ..QueryOptions::default()
+        },
+    )
+    .map_err(|error| format!("cannot open {}: {error}", path.display()))?;
 
     println!("index:      {}", path.display());
     println!("profile:    {}", opened.profile());

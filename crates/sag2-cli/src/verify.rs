@@ -1391,19 +1391,14 @@ fn gate_d_index(
                 force: false,
             },
         );
-        let outcome = match opened {
+        let (outcome, reader) = match opened {
             Ok((index, outcome)) => {
-                drop(index);
-                outcome
-            }
-            // The P0 reader refuses the contentless `chunks` layout
-            // (`OpenError::SourceDirUnsupported`) *after* the build wrote the
-            // file; Gate D compares that file, so the refusal is expected.
-            Err(sag2_index::OpenError::SourceDirUnsupported) if source_dir.is_some() => {
-                sag2_index::OpenOutcome {
-                    action: sag2_index::OpenAction::Built,
-                    rebuilt: None,
-                }
+                // A contentless build's returned handle reads the chunk text
+                // back from the source tree, so the `index` fixtures can
+                // cross-check the reader against the same file after the SQL
+                // comparison below.
+                let reader = source_dir.as_ref().map(|_| index);
+                (outcome, reader)
             }
             Err(error) => {
                 gate.push(
@@ -1436,6 +1431,12 @@ fn gate_d_index(
             &mut subchecks,
             &mut gate,
         )?;
+        if let Some(reader) = &reader {
+            let tree = source_dir
+                .as_deref()
+                .expect("a contentless fixture resolved a source tree");
+            cross_check_source_reader(reader, &db, golden, tree, &mut subchecks, &mut gate)?;
+        }
         if gate.diffs == before {
             fixtures_equal += 1;
         }
@@ -1460,6 +1461,7 @@ fn gate_d_index(
         ("D3 source_files rows", subchecks.d3_source_files),
         ("D4 probes", subchecks.d4_probes),
         ("D4 ranked rows", subchecks.d4_rows),
+        ("D4 source-dir reader rows", subchecks.d4_reader_rows),
     ] {
         if count == 0 {
             gate.push("subchecks", name.to_string(), ">= 1", count.to_string());
@@ -1467,7 +1469,7 @@ fn gate_d_index(
     }
     println!(
         "sub-checks: D1 {} fixtures / {} sqlite_master rows, D3 {} fixtures / {} chunk_fts rows \
-         / {} source_files rows, D4 {} fixtures / {} probes / {} ranked rows",
+         / {} source_files rows, D4 {} fixtures / {} probes / {} ranked rows / {} reader rows",
         subchecks.d1_fixtures,
         subchecks.d1_entries,
         subchecks.d3_fixtures,
@@ -1475,7 +1477,8 @@ fn gate_d_index(
         subchecks.d3_source_files,
         subchecks.d4_fixtures,
         subchecks.d4_probes,
-        subchecks.d4_rows
+        subchecks.d4_rows,
+        subchecks.d4_reader_rows
     );
     Ok(serde_json::json!({
         "fixtures": fixtures_total,
@@ -1497,6 +1500,7 @@ fn gate_d_index(
                 "fixtures": subchecks.d4_fixtures,
                 "probes": subchecks.d4_probes,
                 "ranked_rows": subchecks.d4_rows,
+                "source_reader_rows": subchecks.d4_reader_rows,
             },
         },
         "passed": gate.diffs == 0,
@@ -1584,6 +1588,9 @@ struct SubChecks {
     d4_fixtures: usize,
     d4_probes: usize,
     d4_rows: usize,
+    /// Rows the contentless reader materialised and cross-checked against the
+    /// direct-SQL oracle (`sag2.py:533-558`).
+    d4_reader_rows: usize,
 }
 
 /// A `sqlite_master` row reduced to what design §1.4 D1 compares.
@@ -1989,6 +1996,167 @@ fn compare_index(
                 "<missing>",
             ),
         }
+    }
+    Ok(())
+}
+
+/// Run the contentless reader over the built index and compare every chunk it
+/// materialises with the row the direct-SQL oracle reads (`sag2.py:533-558`).
+///
+/// The gate has already compared the file with the Python golden; this compares
+/// the port's **read path** with the same file's rows, field for field.  The
+/// body the reader rebuilds from `spans` must equal the body the gate rebuilds
+/// from the row plus the source file, which catches a wrong document, a wrong
+/// source tree, a skipped digest check and a bad span splice.  The union of the
+/// golden's probe expressions must reach every `chunks` row; a partial read is
+/// a gate failure, not a smaller comparison.
+fn cross_check_source_reader(
+    index: &sag2_index::CorpusIndex,
+    db: &Connection,
+    golden: &IndexGolden,
+    source_dir: &Path,
+    subchecks: &mut SubChecks,
+    gate: &mut GateFailures<'_>,
+) -> Result<(), GateError> {
+    let fixture = golden.fixture.as_str();
+    // The SQL oracle: every `chunks` row in the contentless projection.
+    let mut oracle: BTreeMap<i64, ChunkRowGolden> = BTreeMap::new();
+    {
+        let mut statement = db.prepare(
+            "SELECT id,document_id,title,heading,start_char,end_char,spans,characters,source_id \
+             FROM chunks ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let entry = ChunkRowGolden {
+                id: row.get(0)?,
+                document_id: row.get(1)?,
+                title: row.get(2)?,
+                heading: row.get(3)?,
+                content: None,
+                full_doc: None,
+                start_char: Some(row.get(4)?),
+                end_char: Some(row.get(5)?),
+                spans: row.get(6)?,
+                characters: row.get(7)?,
+                source_id: row.get(8)?,
+            };
+            oracle.insert(entry.id, entry);
+        }
+    }
+    // The bodies the gate rebuilds for itself: the source text each
+    // `source_files` row names, read from the tree this run resolved.
+    let mut texts: BTreeMap<i64, String> = BTreeMap::new();
+    {
+        let mut statement =
+            db.prepare("SELECT document_id, path FROM source_files ORDER BY document_id")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let document_id: i64 = row.get(0)?;
+            let relative: String = row.get(1)?;
+            let path = source_dir.join(&relative);
+            let bytes = fs::read(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+            texts.insert(document_id, text);
+        }
+    }
+
+    let limit = golden.chunks.len().max(1);
+    let mut covered: BTreeSet<i64> = BTreeSet::new();
+    for probe in &golden.probes {
+        let hits = index
+            .retrieve(&probe.expression, &BTreeSet::new(), limit, None)
+            .map_err(|error| {
+                format!(
+                    "{}: the reader could not retrieve {:?}: {error}",
+                    fixture, probe.expression
+                )
+            })?;
+        if hits.is_empty() {
+            gate.push(
+                fixture,
+                format!("reader/{}", probe.expression),
+                "at least one materialised chunk",
+                "none (vacuous probe)",
+            );
+        }
+        for hit in &hits {
+            subchecks.d4_reader_rows += 1;
+            let at = format!("reader/{}", hit.id);
+            let Some(row) = oracle.get(&hit.id) else {
+                gate.push(fixture, at, "a chunks row", "<missing>");
+                continue;
+            };
+            covered.insert(hit.id);
+            let spans = serde_json::to_string(&hit.spans)
+                .map_err(|error| format!("cannot render hit spans: {error}"))?;
+            for (name, expected, actual) in [
+                (
+                    "document_id",
+                    row.document_id.to_string(),
+                    hit.document_id.to_string(),
+                ),
+                ("title", row.title.clone(), hit.title.clone()),
+                ("heading", row.heading.clone(), hit.heading.clone()),
+                ("spans", row.spans.clone(), spans),
+                (
+                    "characters",
+                    row.characters.to_string(),
+                    hit.characters.to_string(),
+                ),
+                ("source_id", row.source_id.clone(), hit.source_id.clone()),
+            ] {
+                if expected != actual {
+                    gate.push(fixture, format!("{at}.{name}"), expected, actual);
+                }
+            }
+            if let Some(full_doc) = &hit.full_doc {
+                gate.push(
+                    fixture,
+                    format!("{at}.full_doc"),
+                    "absent (contentless rows carry no full_doc)",
+                    full_doc.clone(),
+                );
+            }
+            // The gate's own reconstruction from the row's spans and the source
+            // file must equal the reader's content.
+            let text = texts
+                .get(&row.document_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let ranges: Vec<(usize, usize)> = hit
+                .spans
+                .iter()
+                .map(|&(start, end)| (start as usize, end as usize))
+                .collect();
+            let expected = sag2_core::source_content(text, &ranges);
+            if expected != hit.content {
+                gate.push(
+                    fixture,
+                    format!("{at}.content"),
+                    expected,
+                    hit.content.clone(),
+                );
+            }
+        }
+    }
+    let missing: Vec<i64> = oracle
+        .keys()
+        .copied()
+        .filter(|id| !covered.contains(id))
+        .collect();
+    if !missing.is_empty() {
+        gate.push(
+            fixture,
+            "reader/coverage",
+            format!(
+                "every chunks row reached by the golden probes ({} rows)",
+                oracle.len()
+            ),
+            format!("{} row(s) never retrieved: {missing:?}", missing.len()),
+        );
     }
     Ok(())
 }

@@ -204,7 +204,12 @@ pub struct IndexOptions {
     /// for every value (design §2.5), so this is a throughput knob, not a
     /// format one.
     pub index_workers: usize,
-    /// Build the contentless `source_dir` layout against this directory.
+    /// Build the contentless `source_dir` layout against this directory, and
+    /// read the resulting index's chunk text back from it.
+    ///
+    /// The value is part of `metadata.signature`, so a build against another
+    /// tree is a different index.  A materialised index (this is `None`)
+    /// ignores a source tree supplied at read time.
     pub source_dir: Option<PathBuf>,
     /// The analysis profile the index is built and read with.
     ///
@@ -410,8 +415,15 @@ pub enum OpenError {
         /// The profile the caller asked for.
         expected: Profile,
     },
-    /// The `chunks` schema is the `source_dir` variant, which P0 does not read.
-    SourceDirUnsupported,
+    /// The `chunks` schema is the `source_dir` (contentless) variant, which
+    /// rebuilds chunk text from the source tree, and the caller supplied no
+    /// source directory.
+    ///
+    /// The reference cannot read such an index either: `CorpusIndex` requires
+    /// `source_dir` to construct one (`sag2.py:533-549`).  Pass the tree the
+    /// index was built against ([`QueryOptions::source_dir`](crate::QueryOptions::source_dir),
+    /// `--source-dir` on the CLI); a materialised index ignores it.
+    SourceDirRequired,
     /// The caller supplied no corpus, so a build decision is refused.
     BuildUnavailable,
     /// `rust_index_metadata.analysis` names a profile this build cannot parse,
@@ -574,9 +586,11 @@ impl std::fmt::Display for OpenError {
                     Profile::Sag2ZhV1
                 ),
             },
-            OpenError::SourceDirUnsupported => write!(
+            OpenError::SourceDirRequired => write!(
                 formatter,
-                "reading source_dir indexes needs the source tree; P0 reads materialised chunks"
+                "the index is a contentless `source_dir` build; pass the source tree it was \
+                 built against (QueryOptions::source_dir / --source-dir). The reference cannot \
+                 read it without one either (sag2.py:533-549)"
             ),
             OpenError::UnknownAnalysisProfile { value } => write!(
                 formatter,
@@ -1508,7 +1522,10 @@ pub fn open(
                 &expected,
                 options.profile,
                 dictionary,
-                QueryOptions::default(),
+                QueryOptions {
+                    source_dir: options.source_dir.clone(),
+                    ..QueryOptions::default()
+                },
                 &RUNTIME_VERSIONS,
                 None,
             )?,
@@ -1521,8 +1538,9 @@ impl CorpusIndex {
     /// Build or reuse the index for `corpus` (`sag2.py:197-311`, design §2.5).
     ///
     /// With `options.source_dir` the index is written (contentless FTS plus
-    /// `source_files`), but the P0 reader still refuses the
-    /// `start_char`/`end_char` layout with [`OpenError::SourceDirUnsupported`].
+    /// `source_files`), and the returned handle reads its chunk text back from
+    /// the same tree (`sag2.py:533-558`). A materialised index clears the
+    /// option at open, so passing a source tree cannot change its results.
     ///
     /// Two conditions on an existing file are kept apart.  A database this
     /// build does not own — a table that is neither sag2's nor SQLite's, or
@@ -1635,7 +1653,10 @@ impl CorpusIndex {
                 &expected,
                 options.profile,
                 dictionary,
-                QueryOptions::default(),
+                QueryOptions {
+                    source_dir: options.source_dir.clone(),
+                    ..QueryOptions::default()
+                },
                 &RUNTIME_VERSIONS,
                 built_statistics,
             )?,
@@ -1772,8 +1793,17 @@ fn open_readonly_with(
     }
 
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if !has_materialised_chunks(&db)? {
-        return Err(OpenError::SourceDirUnsupported);
+    // A contentless index rebuilds every chunk from the source tree, so it
+    // cannot be read without one; a materialised index ignores the value the
+    // caller passed, so a wrong directory cannot change a result.
+    let mut options = options;
+    match chunks_layout(&db)? {
+        ChunksLayout::Materialised => options.source_dir = None,
+        ChunksLayout::Contentless => {
+            if options.source_dir.is_none() {
+                return Err(OpenError::SourceDirRequired);
+            }
+        }
     }
     // P-8: on the build path the statistics come from `build()`, which wrote
     // the row from exactly these values; every other path parses the row.
@@ -1795,23 +1825,35 @@ fn open_readonly_with(
         path.to_owned(),
         stored,
         profile,
+        options.source_dir.clone(),
         dictionary,
         statistics,
         QueryPool::new(path, options, identity),
     ))
 }
 
-/// `chunks` holds `content`/`full_doc` rather than `start_char`/`end_char`.
-fn has_materialised_chunks(db: &Connection) -> Result<bool, rusqlite::Error> {
-    let mut statement = db.prepare("PRAGMA table_info(chunks)")?;
-    let mut rows = statement.query([])?;
-    let mut materialised = false;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, String>(1)? == "content" {
-            materialised = true;
-        }
+/// Which `chunks` row layout the file carries (`sag2.py:236-252`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunksLayout {
+    /// `content`/`full_doc`: the row carries its text.
+    Materialised,
+    /// `start_char`/`end_char`: the text is rebuilt from the source tree.
+    Contentless,
+}
+
+/// Whether `chunks` is the materialised or the contentless layout, and the
+/// [`OpenError::SourceDirRequired`] that lets a reader pick the right one.
+fn chunks_layout(db: &Connection) -> Result<ChunksLayout, OpenError> {
+    let columns = table_columns(db, "chunks")?;
+    if has_columns(&columns, &CHUNKS_MATERIALISED) {
+        Ok(ChunksLayout::Materialised)
+    } else if has_columns(&columns, &CHUNKS_CONTENTLESS) {
+        Ok(ChunksLayout::Contentless)
+    } else {
+        Err(OpenError::SchemaDrift {
+            tables: vec!["chunks".to_owned()],
+        })
     }
-    Ok(materialised)
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@
 //! | `term.meta` | term rank | term | kind, match expression, ranking expression, count |
 //! | `term` | term rank | rank (0-based) | chunk id | document id, score |
 //! | `interleave` | rank (0-based) | chunk id | document id, score, term, term rank, bm25 rank |
+//! | `hop0.chunk` (`--source-dir` only) | rank (0-based) | chunk id | document id, title, heading, spans, characters, source id, content sha256, full-doc present (0/1) |
 //! | `expression.error` / `terms.error` / `retrieve.error` / `expansion.terms.error` / `expansion.retrieve.error` | error class | detail |
 //! | `frequency.error` | term | error class | detail |
 //! | `term.error` | term rank | error class | detail |
@@ -66,18 +67,23 @@ options:\n  \
 --index <path>   existing index (from `build --keep` or `sag2-cli build`)\n  \
 --queries <tsv>  query set (`qid<TAB>query`, `#` comments skipped)\n  \
 --limit <n>      rows per retrieval (default 100; >= 100 enables pruning)\n  \
---max-hops <n>   0 = hop-0 only, 1 = hop-0 + expansion retrieval (default 1)\n\n\
+--max-hops <n>   0 = hop-0 only, 1 = hop-0 + expansion retrieval (default 1)\n  \
+--source-dir <dir>  source tree of a contentless `source_dir` index; also emits\n\
+                     `hop0.chunk` rows (content sha256).  A materialised index\n\
+                     ignores it.\n\n\
 Expansion uses no judge: the seed set is the first DEFAULT_SEED_K hop-0 hits\n\
 with jev_score = 1/(61+rank), and the expansion term limit is\n\
 DEFAULT_EXPANSION_TERM_LIMIT.";
 
 /// A parsed `dump` command line.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Config {
     index: PathBuf,
     queries: PathBuf,
     limit: usize,
     max_hops: u8,
+    /// Source tree of a contentless index (`--source-dir`); `None` unchanged.
+    source_dir: Option<PathBuf>,
 }
 
 /// The outcome of parsing `dump` arguments.
@@ -104,10 +110,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut queries: Option<PathBuf> = None;
     let mut limit: Option<usize> = None;
     let mut max_hops: Option<u8> = None;
+    let mut source_dir: Option<PathBuf> = None;
     let mut position = 0;
     while position < args.len() {
         match args[position].as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
+            "--source-dir" => {
+                let path = PathBuf::from(value(args, &mut position, "--source-dir", DUMP_USAGE)?);
+                set_once(&mut source_dir, "--source-dir", DUMP_USAGE, path)?;
+            }
             "--index" => {
                 let path = PathBuf::from(value(args, &mut position, "--index", DUMP_USAGE)?);
                 set_once(&mut index, "--index", DUMP_USAGE, path)?;
@@ -153,6 +164,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         queries: queries.ok_or_else(|| format!("--queries is required\n{DUMP_USAGE}"))?,
         limit: limit.unwrap_or(sag2::DEFAULT_CANDIDATE_K),
         max_hops: max_hops.unwrap_or(1),
+        source_dir,
     }))
 }
 
@@ -173,16 +185,24 @@ fn execute(config: &Config) -> Result<(), String> {
         None,
         QueryOptions {
             workers: 1,
+            source_dir: config.source_dir.clone(),
             ..QueryOptions::default()
         },
     )
     .map_err(|error| format!("cannot open {}: {error}", config.index.display()))?;
 
+    // The request is not the mode: a materialised index clears it at open, so
+    // the header and the extra `hop0.chunk` rows follow the **effective**
+    // mode.  A wrong tree passed to a materialised index therefore produces
+    // the same bytes as passing none, exactly like its rows.
+    let mut effective = config.clone();
+    effective.source_dir = index.source_dir().map(std::path::Path::to_path_buf);
+
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    header(&mut out, config).map_err(|error| format!("cannot write the dump: {error}"))?;
+    header(&mut out, &effective).map_err(|error| format!("cannot write the dump: {error}"))?;
     for row in &rows {
-        dump_query(&index, &mut out, config, &row.qid, &row.query)
+        dump_query(&index, &mut out, &effective, &row.qid, &row.query)
             .map_err(|error| format!("{}: {error}", row.qid))?;
     }
     out.flush()
@@ -205,6 +225,13 @@ fn header(out: &mut impl Write, config: &Config) -> io::Result<()> {
     writeln!(out, "# max_hops {}", config.max_hops)?;
     writeln!(out, "# seed_k {DEFAULT_SEED_K}")?;
     writeln!(out, "# expansion_term_limit {DEFAULT_EXPANSION_TERM_LIMIT}")?;
+    if let Some(source_dir) = &config.source_dir {
+        writeln!(
+            out,
+            "# source_dir {}",
+            escape(&source_dir.display().to_string())
+        )?;
+    }
     writeln!(out, "# columns qid<TAB>item<TAB>fields...")?;
     Ok(())
 }
@@ -273,6 +300,14 @@ fn dump_query(
     };
     for (rank, hit) in hop0.hits.iter().enumerate() {
         emit_row(out, qid, "hop0", rank, hit).map_err(io_text)?;
+    }
+    // `--source-dir` makes the reader materialise every chunk from the source
+    // tree; these rows pin what it produced byte for byte (the content by its
+    // sha256), so the differential can compare bodies without shipping them.
+    if config.source_dir.is_some() {
+        for (rank, hit) in hop0.hits.iter().enumerate() {
+            emit_chunk_row(out, qid, rank, hit).map_err(io_text)?;
+        }
     }
     emit(out, qid, "pruning", &[hop0.pruning.as_str().to_owned()]).map_err(io_text)?;
     if config.max_hops == 0 {
@@ -438,6 +473,11 @@ pub(crate) fn query_class(error: &QueryError) -> &'static str {
         QueryError::InvalidRankStats => "invalid_rank_stats",
         QueryError::MalformedRow { .. } => "malformed_row",
         QueryError::MissingChunk(_) => "missing_chunk",
+        QueryError::SourceMissing { .. } => "source_missing",
+        QueryError::SourceIo { .. } => "source_io",
+        QueryError::SourceChanged { .. } => "source_changed",
+        QueryError::SourceNotUtf8 { .. } => "source_not_utf8",
+        QueryError::SourceSpans { .. } => "source_spans",
         QueryError::IndexReplaced { .. } => "index_replaced",
         QueryError::IndexUnreadable { .. } => "index_unreadable",
         QueryError::Pool(_) => "pool",
@@ -490,6 +530,51 @@ fn emit_row(out: &mut impl Write, qid: &str, item: &str, rank: usize, hit: &Hit)
             float(hit.score),
         ],
     )
+}
+
+/// One materialised chunk: every `Hit` field a contentless reader rebuilt,
+/// plus the sha256 of `content` so the body compares without being shipped.
+///
+/// `spans` is the compact JSON the `chunks` row stores, `full-doc present` is
+/// `0` for a contentless index (the row has no `full_doc`), and `content` is
+/// summarised by [`sha256_hex`].
+fn emit_chunk_row(out: &mut impl Write, qid: &str, rank: usize, hit: &Hit) -> io::Result<()> {
+    let spans = sag2_json::compact_json(&sag2_json::Value::Array(
+        hit.spans
+            .iter()
+            .map(|&(start, end)| {
+                sag2_json::Value::Array(vec![
+                    sag2_json::Value::Int(start as i64),
+                    sag2_json::Value::Int(end as i64),
+                ])
+            })
+            .collect(),
+    ));
+    emit(
+        out,
+        qid,
+        "hop0.chunk",
+        &[
+            rank.to_string(),
+            hit.id.to_string(),
+            hit.document_id.to_string(),
+            hit.title.clone(),
+            hit.heading.clone(),
+            spans,
+            hit.characters.to_string(),
+            hit.source_id.clone(),
+            sha256_hex(hit.content.as_bytes()),
+            u8::from(hit.full_doc.is_some()).to_string(),
+        ],
+    )
+}
+
+/// The lowercase hex sha256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(crate) fn emit(

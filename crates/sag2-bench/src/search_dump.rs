@@ -136,7 +136,9 @@ validated before the index is opened\n  \
 --max-hops <n>                 expansion rounds, 0..=2 (default 2)\n  \
 --candidate-k <n>              candidates per round and in the result (default 100)\n  \
 --seed-k <n>                   frontier seeds carried into the next hop (default 10)\n  \
---expansion-term-limit <n>     expansion terms requested per hop (default 20)\n\n\
+--expansion-term-limit <n>     expansion terms requested per hop (default 20)\n  \
+--source-dir <dir>             source tree of a contentless `source_dir` index;\n                                 \
+a materialised index ignores it\n\n\
 The judge is the real payload builder (`BatchedJudge`) over a recording\n\
 transport; it scores every candidate as (sum of the UTF-8 bytes of title +\n\
 \"\\n\" + content, modulo 997) / 997.0 and stamps `jev_model = \"parity-stub\"`.\n\
@@ -154,6 +156,8 @@ struct Config {
     candidate_k: usize,
     seed_k: usize,
     expansion_term_limit: usize,
+    /// Source tree of a contentless index (`--source-dir`); `None` unchanged.
+    source_dir: Option<PathBuf>,
 }
 
 /// The outcome of parsing `search-dump` arguments.
@@ -434,10 +438,20 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut candidate_k: Option<usize> = None;
     let mut seed_k: Option<usize> = None;
     let mut expansion_term_limit: Option<usize> = None;
+    let mut source_dir: Option<PathBuf> = None;
     let mut position = 0;
     while position < args.len() {
         match args[position].as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
+            "--source-dir" => {
+                let path = PathBuf::from(value(
+                    args,
+                    &mut position,
+                    "--source-dir",
+                    SEARCH_DUMP_USAGE,
+                )?);
+                set_once(&mut source_dir, "--source-dir", SEARCH_DUMP_USAGE, path)?;
+            }
             "--index" => {
                 let path = PathBuf::from(value(args, &mut position, "--index", SEARCH_DUMP_USAGE)?);
                 set_once(&mut index, "--index", SEARCH_DUMP_USAGE, path)?;
@@ -532,6 +546,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         candidate_k: candidate_k.unwrap_or(sag2::DEFAULT_CANDIDATE_K),
         seed_k: seed_k.unwrap_or(sag2::DEFAULT_SEED_K),
         expansion_term_limit: expansion_term_limit.unwrap_or(sag2::DEFAULT_EXPANSION_TERM_LIMIT),
+        source_dir,
     }))
 }
 
@@ -551,6 +566,7 @@ fn execute(config: &Config, context: Option<&SearchContext>) -> Result<(), Strin
         None,
         QueryOptions {
             workers: 1,
+            source_dir: config.source_dir.clone(),
             ..QueryOptions::default()
         },
     )
