@@ -508,7 +508,8 @@ pub(crate) struct RankedRow {
 /// the buffer is the **current** document only: a query that hits many large
 /// documents never holds their text at once.  Every public entry point
 /// materialises its rows exactly once per `Session` (`retrieve`,
-/// `retrieve_with_decision` and `retrieve_expansion` in `pool.rs`), which is
+/// `retrieve_with_decision` in `pool.rs` and `retrieve_expansion` in
+/// `expand.rs`), which is
 /// what keeps "one read per document per query" true.
 pub(crate) struct Materializer<'a> {
     /// The source tree, or `None` for a materialised index.
@@ -665,10 +666,11 @@ impl<'a> Materializer<'a> {
             return Err(QueryError::SourceChanged { path });
         }
         let text = String::from_utf8(bytes).map_err(|_| QueryError::SourceNotUtf8 { path })?;
-        // `Chars` reports the UTF-8 length as its size hint, so the buffer is
-        // sized in bytes: exact for ASCII, and never more than the file's own
-        // bytes per code point otherwise.  The buffer is reused between
-        // documents, so a query allocates at most one document's worth.
+        // `Chars` reports `(byte_len.div_ceil(4), byte_len)`, so `extend`
+        // reserves the conservative lower bound and may grow to the file's own
+        // byte length at most (four bytes per code point).  The buffer is
+        // reused between documents, so a query allocates at most one
+        // document's worth.
         self.characters.clear();
         self.characters.extend(text.chars());
         Ok(())

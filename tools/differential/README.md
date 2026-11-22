@@ -651,13 +651,14 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
   releasing its code points: a query holds **one** document's text, never every
   document it hit, and a chunk's body costs its spans rather than the whole
   document.  (24 documents × 2,000,000 characters, one chunk each: peak RSS
-  118 MB for one `Vec<char>` per document became 64 MB, wall 0.32 s → 0.23 s,
-  dumps byte-identical; 100 hits in one 4.76 M-character document stay at
-  0.03 s.)
-* Each document is read and digest-checked **once per query** (`Session`), keyed
-  by `document_id`, exactly like the reference's per-`retrieve` cache.  The
-  cache is per public query, not per handle: a file changed between two queries
-  is re-read and refused by the second (the freshness probe below).
+  248 MB with the per-document `Vec<char>` cache — 118 MB with the earlier
+  `String` cache — became 64 MB, wall 0.32 s → 0.23 s, dumps byte-identical;
+  100 hits in one 4.76 M-character document stay at 0.03 s.)
+* Each document is read and digest-checked **once per query** (`Session`): the
+  ranked rows are grouped by `document_id` and every document is read exactly
+  once, like the reference's per-`retrieve` pass.  Nothing is kept across
+  queries: a file changed between two queries is re-read and refused by the
+  second (the freshness probe below).
 * The tree is resolved once at open (`signature::resolve`, like
   `sag2.py:203`), so a relative or symlinked `--source-dir` reads — and names in
   its errors — the same absolute tree the reference uses, independent of a later
