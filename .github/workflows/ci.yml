@@ -326,10 +326,26 @@ jobs:
           python3 tools/differential/ci_check.py \
             --golden tools/differential/golden \
             --work "$RUNNER_TEMP/differential-golden"
+      # The contentless (`source_dir`) golden is independent: its own manifest,
+      # selectors and byte budget.  It rebuilds with `--source-dir`, replays the
+      # reference read rows and re-runs the six source-integrity probes.
+      - name: compare against the committed source_dir golden
+        run: |
+          python3 tools/differential/ci_check.py \
+            --source-golden \
+            --bench target/release/sag2-bench \
+            --work "$RUNNER_TEMP/differential-source-golden"
       - name: keep the index, dumps and report for diagnosis
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: differential-golden
           path: ${{ runner.temp }}/differential-golden
+          if-no-files-found: warn
+      - name: keep the contentless index, dumps and report for diagnosis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-source-golden
+          path: ${{ runner.temp }}/differential-source-golden
           if-no-files-found: warn

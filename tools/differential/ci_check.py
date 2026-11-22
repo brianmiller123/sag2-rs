@@ -43,10 +43,21 @@ named item is printed once); `3` the checker cannot proceed (missing/corrupt
 golden, missing binary, a dump it cannot parse, a vacuous golden, a golden that
 no longer binds the caps).
 
+`--source-golden` is the same checker for the independent `golden-source/`
+tree (`plans/source-dir-reader.md` §4-5): it replays the **contentless**
+(`source_dir`) fixture — `sag2-bench build --source-dir`, then `dump
+--source-dir` — against the reference rows the exporter recorded, and re-runs
+the six source-integrity mutation probes against the port-built index.  The
+tree has its own manifest, its own selector pins and its own byte budget
+(`SOURCE_SIZE_LIMIT`); no byte of the main `golden/` is involved, and the
+mutation recipes and comparators are the ones `source_dir.py` defines, so the
+differential run and the CI replay cannot drift apart.
+
 Usage:
 
     python3 tools/differential/ci_check.py --golden tools/differential/golden
     python3 tools/differential/ci_check.py --work /tmp/golden-run  # keep dumps
+    python3 tools/differential/ci_check.py --source-golden          # golden-source/
 """
 
 from __future__ import annotations
@@ -71,7 +82,10 @@ import contexts  # noqa: E402
 import judge_port  # noqa: E402
 import port  # noqa: E402
 import query_port  # noqa: E402
+import source_dir  # noqa: E402
+
 DEFAULT_GOLDEN = HERE / "golden"
+SOURCE_GOLDEN = HERE / "golden-source"
 DEFAULT_CLI = REPO_ROOT / "target" / "release" / "sag2-cli"
 DEFAULT_BENCH = REPO_ROOT / "target" / "release" / "sag2-bench"
 
@@ -160,6 +174,30 @@ BINDING_CONFIG = "defaults"
 BINDING_QID = "q12"
 MIN_HOP0_HITS = 11
 HOP2_INCOMING_CAP = 20
+
+#: The `source_dir` golden's own pins (`plans/source-dir-reader.md` §4-5).
+#: Its manifest is independent of `golden/`: a different format number, its own
+#: selectors, its own byte budget.  `export_golden.py` does not touch it;
+#: `source_dir.py --export-golden` writes it and refuses to unless the port
+#: already reproduces every row.
+SOURCE_FORMAT = 1
+SOURCE_SIZE_LIMIT = 192 * 1024
+EXPECTED_SOURCE_LIMIT = source_dir.LIMIT
+EXPECTED_SOURCE_MAX_HOPS = source_dir.MAX_HOPS
+EXPECTED_SOURCE_INDEX_WORKERS = 1
+EXPECTED_SOURCE_CHUNK_CHARS = source_dir.CHUNK_CHARS
+EXPECTED_SOURCE_QIDS = tuple(qid for qid, _ in source_dir.QUERIES)
+EXPECTED_SOURCE_PROBES = tuple(
+    (probe["name"], probe["port"], probe["reference"]) for probe in source_dir.PROBES
+)
+SOURCE_REQUIRED_FILES = (
+    "corpus.jsonl",
+    "queries.tsv",
+    "reference/build.json",
+    "reference/read.json",
+)
+SOURCE_ENVIRONMENT_KEYS = ("python", "unicode", "sqlite", "reference")
+SOURCE_REFERENCE_KEYS = ("sag2_py_sha256", "chunking_py_sha256")
 
 
 class GoldenError(RuntimeError):
@@ -1472,11 +1510,389 @@ def check(golden: dict, cli: Path, bench: Path, work: Path) -> int:
     return EXIT_OK
 
 
+# --------------------------------------------------------------------------
+# `--source-golden`: the contentless (`source_dir`) fixture
+
+
+def source_selectors() -> dict:
+    """The run set `source_dir.py --export-golden` writes, mirrored in code."""
+    return {
+        "limit": EXPECTED_SOURCE_LIMIT,
+        "max_hops": EXPECTED_SOURCE_MAX_HOPS,
+        "queries": list(EXPECTED_SOURCE_QIDS),
+        "probes": [probe[0] for probe in EXPECTED_SOURCE_PROBES],
+        "index_workers": EXPECTED_SOURCE_INDEX_WORKERS,
+    }
+
+
+def load_source_golden(root: Path) -> dict:
+    """Validate `golden-source/` and return its decoded payloads.
+
+    A missing, extra or corrupt item is a [`GoldenError`] (exit 3), never an
+    uncaught traceback.  The manifest's selectors are pinned in code in both
+    directions, its digest has to match, the corpus rows have to name committed
+    source files with matching digests, and the files on disk must be exactly
+    the manifest's list — a stale export is a failure, not ignored.
+    """
+    manifest = read_json(root / MANIFEST, "manifest")
+    if not isinstance(manifest, dict):
+        raise GoldenError("the source golden's manifest is not a JSON object")
+    if manifest.get("format") != SOURCE_FORMAT:
+        raise GoldenError(
+            f"the source golden's manifest format is {manifest.get('format')!r}, "
+            f"this checker reads {SOURCE_FORMAT}"
+        )
+    for key in (
+        "corpus_fingerprint",
+        "corpus_documents",
+        "corpus_bytes",
+        "chunk_chars",
+        "selectors",
+        "selectors_sha256",
+        "environment",
+        "probes",
+        "files",
+    ):
+        if key not in manifest:
+            raise GoldenError(f"the source golden's manifest is missing {key!r}")
+    selectors = manifest["selectors"]
+    problems = selector_differences(selectors, source_selectors())
+    if problems:
+        raise GoldenError(
+            "the source golden's manifest selectors disagree with the expected run set: "
+            + "; ".join(problems)
+        )
+    if manifest["selectors_sha256"] != selectors_digest(selectors):
+        raise GoldenError(
+            "the source golden's selectors_sha256 does not match its selectors block: "
+            f"{manifest['selectors_sha256']} != {selectors_digest(selectors)}"
+        )
+    if manifest["chunk_chars"] != EXPECTED_SOURCE_CHUNK_CHARS:
+        raise GoldenError(
+            f"the source golden was built with chunk_chars {manifest['chunk_chars']!r}, "
+            f"this checker reads {EXPECTED_SOURCE_CHUNK_CHARS}"
+        )
+
+    entries = manifest["files"]
+    if not isinstance(entries, list) or not entries:
+        raise GoldenError("the source golden's manifest lists no files")
+    payloads: dict[str, bytes] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or not {"path", "bytes", "sha256"} <= set(entry):
+            raise GoldenError(f"a source manifest file entry is malformed: {display(entry)}")
+        name = entry["path"]
+        if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts:
+            raise GoldenError(f"a source manifest file path escapes the golden: {name!r}")
+        if not isinstance(entry["bytes"], int) or isinstance(entry["bytes"], bool):
+            raise GoldenError(
+                f"the source manifest byte count for {name} is not an integer: {entry['bytes']!r}"
+            )
+        require_hex(entry["sha256"], f"sha256 for {name}")
+        if name in payloads:
+            raise GoldenError(f"the source manifest lists {name} twice")
+        path = root / name
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError as error:
+            raise GoldenError(f"the source golden is missing the item {name}") from error
+        except OSError as error:
+            raise GoldenError(f"the source golden item {name} is unreadable: {error}") from error
+        if len(data) != entry["bytes"]:
+            raise GoldenError(
+                f"the source golden item {name} is {len(data)} bytes, the manifest says "
+                f"{entry['bytes']}"
+            )
+        actual = sha256(data)
+        if actual != entry["sha256"]:
+            raise GoldenError(
+                f"the source golden item {name} has sha256 {actual}, the manifest says "
+                f"{entry['sha256']}"
+            )
+        payloads[name] = data
+
+    missing = [name for name in SOURCE_REQUIRED_FILES if name not in payloads]
+    if missing:
+        raise GoldenError(f"the source golden's manifest does not cover {missing}")
+    stray = sorted(
+        name
+        for name in payloads
+        if name not in SOURCE_REQUIRED_FILES and not name.startswith("sources/")
+    )
+    if stray:
+        raise GoldenError(
+            f"the source manifest lists files that are not part of the golden: {stray}"
+        )
+    listed = set(payloads) | {MANIFEST}
+    on_disk = {
+        path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()
+    }
+    stale = sorted(on_disk - listed)
+    if stale:
+        raise GoldenError(
+            f"the source golden holds {len(stale)} file(s) the manifest does not list: {stale}"
+        )
+    total = sum(len(data) for data in payloads.values()) + (root / MANIFEST).stat().st_size
+    if total > SOURCE_SIZE_LIMIT:
+        raise GoldenError(
+            f"the source golden is {total} bytes, over the {SOURCE_SIZE_LIMIT}-byte budget"
+        )
+
+    corpus = payloads["corpus.jsonl"]
+    if sha256(corpus) != manifest["corpus_fingerprint"]:
+        raise GoldenError(
+            "the source golden's corpus_fingerprint does not match corpus.jsonl: "
+            f"{manifest['corpus_fingerprint']} != {sha256(corpus)}"
+        )
+    if len(corpus) != manifest["corpus_bytes"]:
+        raise GoldenError(
+            f"corpus.jsonl is {len(corpus)} bytes, the manifest says "
+            f"{manifest['corpus_bytes']}"
+        )
+    rows = parse_corpus(corpus)
+    if len(rows) != manifest["corpus_documents"]:
+        raise GoldenError(
+            f"corpus.jsonl holds {len(rows)} rows, the manifest says "
+            f"{manifest['corpus_documents']}"
+        )
+    sources: dict[str, bytes] = {}
+    for name, data in payloads.items():
+        if name.startswith("sources/"):
+            sources[name[len("sources/") :]] = data
+    if not sources:
+        raise GoldenError("the source golden carries no source files")
+    referenced: set[str] = set()
+    for number, row in enumerate(rows):
+        path = row.get("path")
+        if not isinstance(path, str) or not path:
+            raise GoldenError(f"corpus row {number} has no path")
+        if path not in sources:
+            raise GoldenError(
+                f"corpus row {number} names {path!r}, which the golden does not carry "
+                "under sources/"
+            )
+        if sha256(sources[path]) != row.get("sha256"):
+            raise GoldenError(
+                f"corpus row {number}'s sha256 for {path!r} does not match the "
+                "committed source file"
+            )
+        referenced.add(path)
+    orphans = sorted(set(sources) - referenced)
+    if orphans:
+        raise GoldenError(
+            f"the source golden carries sources/ files no corpus row names: {orphans}"
+        )
+
+    queries = parse_queries(payloads["queries.tsv"])
+    if tuple(qid for qid, _ in queries) != EXPECTED_SOURCE_QIDS:
+        raise GoldenError(
+            f"queries.tsv holds {[qid for qid, _ in queries]}, expected "
+            f"{list(EXPECTED_SOURCE_QIDS)}"
+        )
+    recorded = manifest["probes"]
+    if not isinstance(recorded, list):
+        raise GoldenError(f"the source golden's probes are {display(recorded)}")
+    actual_probes = tuple(
+        (probe.get("name"), probe.get("port"), probe.get("reference"))
+        for probe in recorded
+        if isinstance(probe, dict)
+    )
+    if actual_probes != EXPECTED_SOURCE_PROBES:
+        raise GoldenError(
+            f"the source golden's probes are {actual_probes}, expected "
+            f"{EXPECTED_SOURCE_PROBES}"
+        )
+
+    environment = manifest["environment"]
+    if not isinstance(environment, dict):
+        raise GoldenError(f"the source golden's environment is {display(environment)}")
+    for key in SOURCE_ENVIRONMENT_KEYS:
+        if key not in environment:
+            raise GoldenError(f"the source golden's environment is missing {key!r}")
+    if environment.get("python") != EXPECTED_PYTHON:
+        raise GoldenError(
+            f"the source golden was exported under CPython {environment.get('python')!r}, "
+            f"this checker pins {EXPECTED_PYTHON!r}"
+        )
+    if environment.get("unicode") != EXPECTED_UNICODE:
+        raise GoldenError(
+            f"the source golden was exported under Unicode {environment.get('unicode')!r}, "
+            f"this checker pins {EXPECTED_UNICODE!r}"
+        )
+    reference = environment["reference"]
+    if not isinstance(reference, dict) or any(key not in reference for key in SOURCE_REFERENCE_KEYS):
+        raise GoldenError(
+            "the source golden's environment.reference does not carry "
+            f"{list(SOURCE_REFERENCE_KEYS)}"
+        )
+    for key in SOURCE_REFERENCE_KEYS:
+        require_hex(reference[key], f"environment.reference.{key}")
+
+    return {
+        "corpus": corpus,
+        "corpus_documents": len(rows),
+        "sources": sources,
+        "queries": queries,
+        "build": read_json(root / "reference" / "build.json", "reference build"),
+        "read": read_json(root / "reference" / "read.json", "reference read"),
+        "probes": recorded,
+        "files": {name: len(data) for name, data in payloads.items()},
+    }
+
+
+def source_build_index(bench: Path, corpus: Path, output: Path, tree: Path) -> Path:
+    return source_dir.port_build(bench, corpus, output, tree)
+
+
+def source_build_rows(index: Path) -> dict:
+    return source_dir.read_build_surface(index)
+
+
+def source_read_surface(
+    bench: Path, index: Path, queries: Path, tree: Path, texts: dict
+) -> dict:
+    return source_dir.port_read_surface(bench, index, queries, tree, texts)
+
+
+def source_copy_fixture(index: Path, tree: Path, target: Path) -> tuple[Path, Path]:
+    return source_dir.copy_fixture(index, tree, target)
+
+
+def source_apply_probe(name: str, db_path: Path, tree: Path) -> dict:
+    return source_dir.apply_probe(name, db_path, tree)
+
+
+def check_source(golden: dict, bench: Path, work: Path) -> int:
+    """Replay the contentless golden: build rows, read rows and every probe."""
+    lines: list[str] = []
+
+    def emit(line: str) -> None:
+        print(line)
+        lines.append(line)
+
+    corpus = work / "corpus.jsonl"
+    corpus.write_bytes(golden["corpus"])
+    tree = work / "sources"
+    for name, data in golden["sources"].items():
+        path = tree / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    queries = work / "queries.tsv"
+    write_queries(queries, golden["queries"])
+    texts = dict(golden["queries"])
+
+    # Stage 1: the port builds the contentless layout and its rows must equal
+    # the reference's (chunks, source_files, counts, statistics, signature).
+    index = source_build_index(bench, corpus, work / "port-out", tree)
+    build = source_build_rows(index)
+    write_surface(work, "source-build.json", build)
+    divergences = source_dir.compare_surface(
+        {"build": golden["build"]}, {"build": build}, "build"
+    )
+
+    # Stage 2: `dump --source-dir` reads the same index; its rows (identity,
+    # order, score bits, DOM and body sha256) must equal the reference's.
+    read = source_read_surface(bench, index, queries, tree, texts)
+    write_surface(work, "source-read.json", read)
+    divergences.extend(source_dir.compare_surface(golden["read"], read, "read"))
+
+    # Stage 3: the mutation battery on the port's own build.  Each probe mutates
+    # one source/row and the reader must refuse the affected reads.
+    ran: list[str] = []
+    for probe in golden["probes"]:
+        name = probe["name"]
+        ran.append(name)
+        target = work / "probes" / name
+        copied_db, copied_tree = source_copy_fixture(index, tree, target)
+        touched = source_apply_probe(name, copied_db, copied_tree)
+        surface = source_read_surface(bench, copied_db, queries, copied_tree, texts)
+        write_surface(work, f"source-probe-{name}.json", surface)
+        errors = sorted(
+            {record["error"] for record in surface.values() if record["error"]}
+        )
+        if probe["port"] not in errors:
+            divergences.append(
+                {
+                    "item": f"probe.{name}.port",
+                    "expected": probe["port"],
+                    "actual": ", ".join(errors) if errors else "no error",
+                }
+            )
+        mutated_chunk = touched["chunk_id"]
+        mutated_document = touched["document_id"]
+        served = [
+            chunk
+            for record in surface.values()
+            for chunk in record["chunks"]
+            if (mutated_chunk is not None and chunk["id"] == mutated_chunk)
+            or (mutated_document is not None and chunk["document_id"] == mutated_document)
+        ]
+        if mutated_chunk is not None:
+            # Only one row's spans moved; the other chunks of its document are
+            # legitimately readable.
+            served = [chunk for chunk in served if chunk["id"] == mutated_chunk]
+        if served:
+            divergences.append(
+                {
+                    "item": f"probe.{name}.served",
+                    "expected": "no chunk from the mutated source",
+                    "actual": f"{len(served)} chunk(s)",
+                }
+            )
+    if tuple(ran) != tuple(probe[0] for probe in EXPECTED_SOURCE_PROBES):
+        raise GoldenError(
+            f"the source probes that ran are {ran}, expected "
+            f"{[probe[0] for probe in EXPECTED_SOURCE_PROBES]}"
+        )
+
+    # A comparison that compared nothing is a golden defect, not agreement.
+    coverage = source_dir.read_coverage(golden["read"])
+    if not coverage["with_hits"] or not coverage["chunks"]:
+        raise GoldenError(f"the committed source read surface is vacuous: {coverage}")
+    if coverage["errors"]:
+        raise GoldenError(f"the committed source read surface already errors: {coverage}")
+    if not any(not record["hop0"] for record in golden["read"].values()):
+        raise GoldenError("no committed query returns an empty hop-0 list")
+    if not golden["build"].get("chunks"):
+        raise GoldenError("the committed build surface holds no chunks rows")
+    if not golden["build"].get("source_files"):
+        raise GoldenError("the committed build surface holds no source_files rows")
+
+    for divergence in divergences:
+        emit(divergence_line(divergence))
+    if divergences:
+        emit(f"differential-source-golden: FAIL - {len(divergences)} divergence(s)")
+        (work / REPORT).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return EXIT_DIVERGENCE
+    emit(
+        f"differential-source-golden: OK - {len(golden['build']['chunks'])} chunks, "
+        f"{len(golden['build']['source_files'])} source_files rows, "
+        f"{coverage['queries']} queries ({coverage['chunks']} materialised chunks), "
+        f"{len(ran)} mutation probe(s)"
+    )
+    (work / REPORT).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return EXIT_OK
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--golden", type=Path, default=DEFAULT_GOLDEN)
     parser.add_argument("--cli", type=Path, default=DEFAULT_CLI)
     parser.add_argument("--bench", type=Path, default=DEFAULT_BENCH)
+    parser.add_argument(
+        "--source-golden",
+        action="store_true",
+        help=(
+            "check the independent contentless (`source_dir`) golden instead: "
+            "build with `--source-dir`, compare the build and read rows, and "
+            "re-run every mutation probe"
+        ),
+    )
+    parser.add_argument(
+        "--source-golden-dir",
+        type=Path,
+        default=SOURCE_GOLDEN,
+        help="the contentless golden tree (default tools/differential/golden-source)",
+    )
     parser.add_argument(
         "--work",
         type=Path,
@@ -1496,22 +1912,35 @@ def main(argv=None) -> int:
             print(f"differential-golden: HARNESS: cannot create {work}: {error}", file=sys.stderr)
             return EXIT_GOLDEN
 
+    label = "differential-source-golden" if args.source_golden else "differential-golden"
     try:
+        if args.source_golden:
+            if not args.bench.is_file():
+                print(
+                    f"{label}: sag2-bench is missing at {args.bench}; build it with "
+                    "`cargo build --release -p sag2-bench`",
+                    file=sys.stderr,
+                )
+                return EXIT_GOLDEN
+            return check_source(load_source_golden(args.source_golden_dir), args.bench, work)
         golden = load_golden(args.golden)
-        for path, label in ((args.cli, "sag2-cli"), (args.bench, "sag2-bench")):
+        for path, name in ((args.cli, "sag2-cli"), (args.bench, "sag2-bench")):
             if not path.is_file():
                 print(
-                    f"differential-golden: {label} is missing at {path}; build it "
-                    f"with `cargo build --release -p {label}`",
+                    f"{label}: {name} is missing at {path}; build it "
+                    f"with `cargo build --release -p {name}`",
                     file=sys.stderr,
                 )
                 return EXIT_GOLDEN
         return check(golden, args.cli, args.bench, work)
     except GoldenError as error:
-        print(f"differential-golden: GOLDEN: {error}", file=sys.stderr)
+        print(f"{label}: GOLDEN: {error}", file=sys.stderr)
+        return EXIT_GOLDEN
+    except source_dir.HarnessFailure as error:
+        print(f"{label}: HARNESS: {error}", file=sys.stderr)
         return EXIT_GOLDEN
     except (judge_port.PortError, query_port.PortError) as error:
-        print(f"differential-golden: DUMP: {error}", file=sys.stderr)
+        print(f"{label}: DUMP: {error}", file=sys.stderr)
         return EXIT_GOLDEN
     except (
         AttributeError,
@@ -1522,13 +1951,13 @@ def main(argv=None) -> int:
         ValueError,
     ) as error:
         print(
-            f"differential-golden: HARNESS: {type(error).__name__}: {error}",
+            f"{label}: HARNESS: {type(error).__name__}: {error}",
             file=sys.stderr,
         )
         return EXIT_GOLDEN
     finally:
         if keep:
-            print(f"differential-golden: diagnostics in {work}")
+            print(f"{label}: diagnostics in {work}")
         else:
             import shutil
 

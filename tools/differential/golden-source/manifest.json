@@ -1,0 +1,124 @@
+{
+  "chunk_chars": 512,
+  "corpus_bytes": 919,
+  "corpus_documents": 7,
+  "corpus_fingerprint": "d53eec3f3f7b5aea42c0ec90234861293a449bb2de6271671b9f0c881fab28ae",
+  "environment": {
+    "python": "3.10.18",
+    "reference": {
+      "chunking_py_sha256": "92f21e430fbdcf4c590129ad99a77a79060b56a758e057c8ee0a1b12229702cf",
+      "sag2_py_sha256": "28cbaf87278412ee1bd9baf9613a07de7f1b908b8de9aaad9903c5a96d29877a"
+    },
+    "sqlite": "3.50.2",
+    "unicode": "13.0.0"
+  },
+  "files": [
+    {
+      "bytes": 919,
+      "path": "corpus.jsonl",
+      "sha256": "d53eec3f3f7b5aea42c0ec90234861293a449bb2de6271671b9f0c881fab28ae"
+    },
+    {
+      "bytes": 101,
+      "path": "queries.tsv",
+      "sha256": "8e34249253ad3797bb4fd95da74d459fa6b86a840c0c47314eff299354cdbb5b"
+    },
+    {
+      "bytes": 7665,
+      "path": "reference/build.json",
+      "sha256": "1b4764fac6d24e108246eff0d47d083bbaea705fa644e70c4e35abeec2b99e45"
+    },
+    {
+      "bytes": 8888,
+      "path": "reference/read.json",
+      "sha256": "2831b300180fdb166240c884e80dea8228c55ff9761e76e2641a880558113609"
+    },
+    {
+      "bytes": 81,
+      "path": "sources/astral.md",
+      "sha256": "71291f9c805e2dd3c0fd97a7e742214be6e6dc75086e01757b8d0e08c22cefe3"
+    },
+    {
+      "bytes": 58,
+      "path": "sources/config.toml",
+      "sha256": "645a0e4fd5fdd2f5714efbb7315734b023e98ff89701a7862bbec601a02e110a"
+    },
+    {
+      "bytes": 323,
+      "path": "sources/guide.md",
+      "sha256": "94c8ca0f4714e7d1c286748bd67480ff802c9a5d1ee640070fd2dd8c9077bdca"
+    },
+    {
+      "bytes": 156,
+      "path": "sources/notes.txt",
+      "sha256": "dc110f7a87ca43c698423265e9ee60513a2484472332137cc9a73c215d9c8913"
+    },
+    {
+      "bytes": 89,
+      "path": "sources/notes/inner.md",
+      "sha256": "02377dafcdfcc7903e7d54d472741bb5acf93df74e86dbc5ff57d5063575a847"
+    },
+    {
+      "bytes": 190,
+      "path": "sources/語料.txt",
+      "sha256": "1761a4834d0f3176ea0360514817984b144f02bc8dd3e628b1988bded55fd616"
+    }
+  ],
+  "format": 1,
+  "probes": [
+    {
+      "name": "byte_change",
+      "port": "source_changed",
+      "reference": "source_changed"
+    },
+    {
+      "name": "file_deleted",
+      "port": "source_io",
+      "reference": "source_io"
+    },
+    {
+      "name": "file_truncated",
+      "port": "source_changed",
+      "reference": "source_changed"
+    },
+    {
+      "name": "non_utf8",
+      "port": "source_not_utf8",
+      "reference": "source_not_utf8"
+    },
+    {
+      "name": "spans_out_of_range",
+      "port": "source_spans",
+      "reference": null
+    },
+    {
+      "name": "sha256_tampered",
+      "port": "source_changed",
+      "reference": "source_changed"
+    }
+  ],
+  "selectors": {
+    "index_workers": 1,
+    "limit": 100,
+    "max_hops": 0,
+    "probes": [
+      "byte_change",
+      "file_deleted",
+      "file_truncated",
+      "non_utf8",
+      "spans_out_of_range",
+      "sha256_tampered"
+    ],
+    "queries": [
+      "q0",
+      "q1",
+      "q2",
+      "q3",
+      "q4",
+      "q5",
+      "q6",
+      "q7"
+    ]
+  },
+  "selectors_sha256": "af2725d13b8a36792e54554000f368455bd8ab3e159007d3b47d204cd4ea8d82"
+}

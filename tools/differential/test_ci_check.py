@@ -37,7 +37,7 @@ import sys
 import tempfile
 import types
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -1040,6 +1040,262 @@ class DependencyTest(unittest.TestCase):
     def test_the_checker_imports_no_reference_dependency(self) -> None:
         for module in ("jieba", "regex", "sag2_rank", "pyuca"):
             self.assertNotIn(module, sys.modules, f"ci_check must not import {module}")
+
+
+SOURCE_GOLDEN = HERE / "golden-source"
+
+
+class SourceGolden:
+    """The committed `golden-source/`, copied so a test can mutate it."""
+
+    def __init__(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix="sag2-source-golden-test-"))
+        self.root = self.directory / "golden-source"
+        shutil.copytree(SOURCE_GOLDEN, self.root)
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    def manifest(self) -> dict:
+        return json.loads((self.root / "manifest.json").read_text(encoding="utf-8"))
+
+    def write_manifest(self, value: dict) -> None:
+        (self.root / "manifest.json").write_text(
+            json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    def refresh_file_entry(self, name: str) -> None:
+        manifest = self.manifest()
+        data = (self.root / name).read_bytes()
+        for entry in manifest["files"]:
+            if entry["path"] == name:
+                entry["bytes"] = len(data)
+                entry["sha256"] = hashlib.sha256(data).hexdigest()
+                break
+        else:
+            raise AssertionError(f"{name} is not listed")
+        self.write_manifest(manifest)
+
+
+def run_source(golden: SourceGolden, surfaces=None) -> tuple[int, str]:
+    """Run `ci_check --source-golden`; with `surfaces`, fake the port side.
+
+    `surfaces` is `(build, read, probe_surfaces)`: the build/read surfaces and a
+    mapping from probe name to the read surface its mutated index produces.
+    """
+    output = io.StringIO()
+    arguments = [
+        "--source-golden",
+        "--source-golden-dir",
+        str(golden.root),
+        "--bench",
+        sys.executable,
+    ]
+    with redirect_stdout(output), redirect_stderr(output), ExitStack() as stack:
+        if surfaces is not None:
+            build, read, probe_surfaces = surfaces
+            stack.enter_context(
+                mock.patch.object(
+                    ci_check, "source_build_index", return_value=Path("port-out/index.sqlite")
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(ci_check, "source_build_rows", return_value=copy.deepcopy(build))
+            )
+
+            def read_surface(bench, index, queries, tree, texts):
+                name = Path(str(index)).parent.name
+                if name in probe_surfaces:
+                    return copy.deepcopy(probe_surfaces[name])
+                return copy.deepcopy(read)
+
+            stack.enter_context(
+                mock.patch.object(ci_check, "source_read_surface", side_effect=read_surface)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    ci_check,
+                    "source_copy_fixture",
+                    side_effect=lambda index, tree, target: (
+                        target / "index.sqlite",
+                        target,
+                    ),
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    ci_check,
+                    "source_apply_probe",
+                    return_value={"document_id": 1, "chunk_id": None},
+                )
+            )
+        code = ci_check.main(arguments)
+    return code, output.getvalue()
+
+
+class SourceGoldenValidationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.golden = SourceGolden()
+
+    def tearDown(self) -> None:
+        self.golden.cleanup()
+
+    def assert_rejected(self, needle: str) -> None:
+        code, output = run_source(self.golden)
+        self.assertEqual(ci_check.EXIT_GOLDEN, code, output)
+        self.assertIn(needle, output)
+
+    def test_the_committed_tree_loads(self) -> None:
+        data = ci_check.load_source_golden(self.golden.root)
+        self.assertEqual(
+            tuple(qid for qid, _ in data["queries"]),
+            ci_check.EXPECTED_SOURCE_QIDS,
+        )
+        self.assertEqual(len(data["build"]["chunks"]), 7)
+        self.assertEqual(len(data["build"]["source_files"]), 6)
+
+    def test_a_dropped_selector_is_exit_three(self) -> None:
+        manifest = self.golden.manifest()
+        del manifest["selectors"]["probes"]
+        self.golden.write_manifest(manifest)
+        self.assert_rejected("selectors.probes is missing")
+
+    def test_an_altered_selector_is_exit_three(self) -> None:
+        manifest = self.golden.manifest()
+        manifest["selectors"]["limit"] = 1
+        manifest["selectors_sha256"] = ci_check.selectors_digest(manifest["selectors"])
+        self.golden.write_manifest(manifest)
+        self.assert_rejected("selectors.limit")
+
+    def test_a_stale_selector_digest_is_exit_three(self) -> None:
+        manifest = self.golden.manifest()
+        manifest["selectors_sha256"] = "0" * 64
+        self.golden.write_manifest(manifest)
+        self.assert_rejected("selectors_sha256 does not match")
+
+    def test_an_altered_file_is_exit_three(self) -> None:
+        path = self.golden.root / "queries.tsv"
+        data = bytearray(path.read_bytes())
+        data[0] = ord("Q") if data[0] != ord("Q") else ord("q")
+        path.write_bytes(bytes(data))
+        self.assert_rejected("has sha256")
+
+    def test_an_unlisted_file_is_exit_three(self) -> None:
+        (self.golden.root / "stale.txt").write_text("stale", encoding="utf-8")
+        self.assert_rejected("the manifest does not list")
+
+    def test_a_missing_file_is_exit_three(self) -> None:
+        (self.golden.root / "sources" / "astral.md").unlink()
+        self.assert_rejected("is missing the item")
+
+    def test_a_reordered_query_set_is_exit_three(self) -> None:
+        path = self.golden.root / "queries.tsv"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        path.write_text("\n".join(reversed(lines)) + "\n", encoding="utf-8")
+        self.golden.refresh_file_entry("queries.tsv")
+        self.assert_rejected("queries.tsv holds")
+
+    def test_a_changed_probe_list_is_exit_three(self) -> None:
+        manifest = self.golden.manifest()
+        manifest["probes"][0]["port"] = "source_io"
+        manifest["selectors_sha256"] = ci_check.selectors_digest(manifest["selectors"])
+        self.golden.write_manifest(manifest)
+        self.assert_rejected("probes are")
+
+    def test_a_changed_python_pin_is_exit_three(self) -> None:
+        manifest = self.golden.manifest()
+        manifest["environment"]["python"] = "3.99.0"
+        self.golden.write_manifest(manifest)
+        self.assert_rejected("this checker pins")
+
+    def test_a_source_digest_mismatch_is_exit_three(self) -> None:
+        corpus = (self.golden.root / "corpus.jsonl").read_text(encoding="utf-8")
+        altered = corpus.replace('"sha256":"', '"sha256":"0', 1)
+        (self.golden.root / "corpus.jsonl").write_text(altered, encoding="utf-8")
+        manifest = self.golden.manifest()
+        data = (self.golden.root / "corpus.jsonl").read_bytes()
+        manifest["corpus_fingerprint"] = hashlib.sha256(data).hexdigest()
+        manifest["corpus_bytes"] = len(data)
+        for entry in manifest["files"]:
+            if entry["path"] == "corpus.jsonl":
+                entry["bytes"] = len(data)
+                entry["sha256"] = hashlib.sha256(data).hexdigest()
+        self.golden.write_manifest(manifest)
+        self.assert_rejected("does not match the committed source file")
+
+
+class SourceGoldenDivergenceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.golden = SourceGolden()
+        data = ci_check.load_source_golden(self.golden.root)
+        self.build = data["build"]
+        self.read = data["read"]
+        self.probe_surfaces = {
+            name: {
+                qid: {
+                    "query": record["query"],
+                    "expression": record["expression"],
+                    "hop0": [],
+                    "chunks": [],
+                    "error": class_,
+                }
+                for qid, record in self.read.items()
+            }
+            for name, class_, _reference in ci_check.EXPECTED_SOURCE_PROBES
+        }
+
+    def tearDown(self) -> None:
+        self.golden.cleanup()
+
+    def run_surfaces(self, build=None, read=None, probes=None) -> tuple[int, str]:
+        return run_source(
+            self.golden,
+            surfaces=(
+                self.build if build is None else build,
+                self.read if read is None else read,
+                self.probe_surfaces if probes is None else probes,
+            ),
+        )
+
+    def test_identical_surfaces_exit_zero(self) -> None:
+        code, output = self.run_surfaces()
+        self.assertEqual(ci_check.EXIT_OK, code, output)
+        self.assertIn("differential-source-golden: OK", output)
+
+    def test_a_swapped_chunk_is_named(self) -> None:
+        build = copy.deepcopy(self.build)
+        build["chunks"][0], build["chunks"][1] = build["chunks"][1], build["chunks"][0]
+        code, output = self.run_surfaces(build=build)
+        self.assertEqual(ci_check.EXIT_DIVERGENCE, code, output)
+        self.assertIn("DIVERGENCE build.build.chunks[0]", output)
+
+    def test_a_one_ulp_score_is_named(self) -> None:
+        read = copy.deepcopy(self.read)
+        record = next(record for record in read.values() if record["hop0"])
+        bits = int(record["hop0"][0]["score"], 16)
+        record["hop0"][0]["score"] = f"{bits + 1:016x}"
+        code, output = self.run_surfaces(read=read)
+        self.assertEqual(ci_check.EXIT_DIVERGENCE, code, output)
+        self.assertIn("DIVERGENCE read.", output)
+        self.assertIn(".score", output)
+
+    def test_a_missing_probe_error_is_named(self) -> None:
+        probes = copy.deepcopy(self.probe_surfaces)
+        for record in probes["byte_change"].values():
+            record["error"] = None
+        code, output = self.run_surfaces(probes=probes)
+        self.assertEqual(ci_check.EXIT_DIVERGENCE, code, output)
+        self.assertIn("DIVERGENCE probe.byte_change.port", output)
+
+    def test_a_served_mutated_chunk_is_named(self) -> None:
+        probes = copy.deepcopy(self.probe_surfaces)
+        probes["byte_change"]["q0"]["chunks"] = [
+            copy.deepcopy(self.read["q0"]["chunks"][0])
+        ]
+        code, output = self.run_surfaces(probes=probes)
+        self.assertEqual(ci_check.EXIT_DIVERGENCE, code, output)
+        self.assertIn("DIVERGENCE probe.byte_change.served", output)
 
 
 if __name__ == "__main__":

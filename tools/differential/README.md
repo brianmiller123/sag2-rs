@@ -452,16 +452,13 @@ against `sag2.CorpusIndex(db, rows, fingerprint)`.  Documented gaps:
   regression — a `chunk_id`/`document_id` reset, a statistics merge lost at a
   flush — would keep them green.  `--documents 300` is the separately reported
   round that crosses it: the second batch holds 44 documents.
-* **`source_dir` (contentless) layout.** `IndexOptions::source_dir` writes
-  `chunks.start_char`/`end_char` instead of `content`/`full_doc`, a contentless
-  `chunk_fts` and a `source_files` sha256 provenance table; the reference
-  reaches the same layout through `CorpusIndex(..., source_dir=...)`.  None of
-  it is compared: `sag2-cli build` has no flag for it (only the library and the
-  Gate C fixtures build it), `port.dump` reads the materialised columns, and the
-  P0 reader refuses the layout on open (`OpenError::SourceDirUnsupported`), so
-  there is no port read path to compare against.  Chunk offsets,
-  `source_files` digests, non-UTF-8 sources and `source_statistics_complete`
-  remain covered by Gate C and the port's own tests, not here.
+* **`source_dir` (contentless) layout.** This is now a compared read path —
+  see the next section.  The build differential (`run.py`) still does not
+  compare it: a contentless index's `metadata.signature` carries the absolute
+  source path, so two builds in different directories cannot be byte-identical,
+  and `port.dump` reads the materialised columns.  The dedicated differential
+  below covers chunk offsets, `source_files` digests, the read rows and the
+  error semantics, and Gate D's `C6-source` fixture covers the built file.
 * **Directory corpus input.** `build --input <dir>` is a separate loader
   (title = file stem, `path` = relative path) that still produces the
   materialised schema; `evaluate` always writes JSONL, so that loader's own
@@ -633,6 +630,79 @@ The `differential-golden` CI job builds both release binaries on
 (index, port dumps, `report.txt`) with `if: always()` so a red run is
 diagnosable.  It asserts no timing value.  Total golden size and the checker's
 runtime are bounded by the plan (500 KB / 5 minutes).
+
+## Contentless (`source_dir`) read path
+
+`CorpusIndex` can be built with `IndexOptions::source_dir`
+(`sag2-bench build --source-dir`, and the Gate C/D fixtures): `chunks` stores
+`start_char`/`end_char` instead of `content`/`full_doc`, `chunk_fts` is
+contentless (`content=''`) and `source_files(document_id, path, sha256)` records
+the source the build read.  The reference reads that layout by rebuilding each
+chunk from the file (`sag2.py:533-558`), and the port now does the same:
+
+* `QueryOptions::source_dir` (CLI: `--source-dir` on `sag2-cli search`,
+  `sag2-bench dump` and `sag2-bench search-dump`) names the tree.  A contentless
+  index opened without it is `OpenError::SourceDirRequired`; a **materialised**
+  index ignores the value at open, so a wrong directory cannot change a result.
+* The body is rebuilt with `sag2_core::source_content(spans)` — the same
+  slicer the build used, never a second one — and `full_doc` is `None`.
+* Each document is read and digest-checked **once per query** (`Session`), keyed
+  by `document_id`, exactly like the reference's per-`retrieve` cache.
+* `source_files.path` is joined with `Path::join`, which has Python
+  `Path.__truediv__` semantics: an absolute path replaces the source directory.
+  There is deliberately **no sandbox** — the reference does not have one, so a
+  malicious index can name any readable file; the digest check is what stops a
+  changed file, not a path check.  Document the threat, do not half-fix it.
+* Failure semantics match the reference and never degrade silently (the
+  reference raises where noted):
+
+| condition | port | reference |
+|---|---|---|
+| `source_files` row missing | `QueryError::SourceMissing` (`source_missing`) | `TypeError` on `None["path"]` |
+| file deleted/unreadable | `QueryError::SourceIo` (`source_io`) | `FileNotFoundError` |
+| sha256 mismatch | `QueryError::SourceChanged` (`source_changed`), message `Source changed since indexing; rebuild the index: <path>` | same `ValueError` |
+| not valid UTF-8 | `QueryError::SourceNotUtf8` (`source_not_utf8`) | `UnicodeDecodeError` |
+| `spans` outside the source | `QueryError::SourceSpans` (`source_spans`) | **no error**: `source[start:end]` clamps and returns a truncated body (`reference_lossy`) |
+| `spans` not a list of pairs | `MalformedRow { column: "spans" }` (`malformed_row`) | `TypeError`/`ValueError` |
+
+### `source_dir.py` (differential) and `golden-source/` (CI)
+
+`python3 tools/differential/source_dir.py` is the cross-implementation run:
+
+1. the reference builds the contentless index from a 7-row corpus (Latin, CJK,
+   astral, a nested path, a duplicate row and two chunks on one document) and
+   queries it;
+2. the port `sag2-bench dump --source-dir` reads the **same database** and its
+   hop-0 rows and full chunk DOM are compared field by field (ids, order, score
+   bits, `spans`, `characters`, `source_id`, and the sha256 of the body the
+   reader materialised);
+3. the port builds the same corpus and its `chunks`, `source_files`, counts,
+   statistics and normalised signature are compared with the reference's, and
+   the reference reader then reads the port's database;
+4. an absolute-path row (differential only) proves the `Path.__truediv__`
+   override;
+5. six mutation probes run on copies of the index and source tree: byte change,
+   deletion, truncation, non-UTF-8 (with a matching digest), out-of-range spans
+   and a tampered digest.  Each must be caught on both sides; the out-of-range
+   spans probe is the documented exception above — the port refuses, the
+   reference's silently truncated body must differ from the row's own content
+   (`reference_lossy`).
+
+Exit `0` = every row agrees and every probe was caught; `1` = a named
+divergence; `3` = the harness cannot proceed.  `--export-golden <dir>` writes
+the reference rows, the corpus, the source tree and the manifest; it refuses to
+write unless the port already reproduces every row.
+
+`golden-source/` is the frozen result (its own manifest, selector pins,
+`SOURCE_SIZE_LIMIT` and `format`, independent of `golden/`, which stays at its
+own budget).  `python3 tools/differential/ci_check.py --source-golden` replays
+it without a reference: it rebuilds with `--source-dir`, compares the build and
+read rows through the same comparators, and re-runs all six probes against the
+port build.  `test_ci_check.py` mutates the committed tree (dropped/altered
+selector, stale digest, altered/missing/unlisted file, reordered queries,
+changed probe list, changed interpreter pin, corpus/source digest mismatch)
+and each mutation must exit `3`; faked port surfaces must produce exit `1`
+naming the item.
 
 ## Reference environment
 
