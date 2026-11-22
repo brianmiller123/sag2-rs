@@ -525,9 +525,12 @@ fn metadata_needs_recreating(db: &Connection) -> Result<bool, rusqlite::Error> {
 /// Chunk and tokenise one row, returning its insert document (when the row
 /// inserts) and its diversity terms.
 ///
-/// `terms` are the row's contribution to the diversity idf: its whole text
-/// plus every statistics chunk, deduplicated.  Every row has them; only a row
-/// with insert inputs keeps the chunks.
+/// `terms` are the row's contribution to the diversity idf: its whole text.
+/// The statistics chunks add nothing — chunk content is sliced from that same
+/// text and joined by non-alphanumeric `"\n\n"` gaps, so no alphanumeric run
+/// can cross a span join, which makes `diversity_tokens(chunk.content)` a
+/// subset of the whole-document terms (`tests/diversity_subset.rs`).  Every
+/// row has them; only a row with insert inputs keeps the chunks.
 fn prepare_row(
     row: &CorpusRow,
     chunk_chars: usize,
@@ -536,9 +539,25 @@ fn prepare_row(
 ) -> Result<(Option<PreparedDocument>, BTreeSet<String>), BuildError> {
     let chunks =
         chunk_document(&row.text, chunk_chars, row.path.as_deref()).map_err(BuildError::Chunk)?;
-    let mut terms: BTreeSet<String> = diversity_tokens(&row.text).into_iter().collect();
-    for chunk in &chunks {
-        terms.extend(diversity_tokens(&chunk.content));
+    let terms: BTreeSet<String> = diversity_tokens(&row.text).into_iter().collect();
+    // The deleted per-chunk pass was redundant only while every statistics
+    // chunk's terms are whole-document terms.  Assert that premise in debug
+    // builds — which every gate and differential run uses — so a changed
+    // separator or chunking policy fails loudly instead of silently dropping
+    // diversity terms; release builds carry no check.
+    #[cfg(debug_assertions)]
+    {
+        let path = row.path.as_deref().unwrap_or("document.md");
+        for (index, chunk) in chunks.iter().enumerate() {
+            for token in diversity_tokens(&chunk.content) {
+                debug_assert!(
+                    terms.contains(&token),
+                    "statistics chunk {index} (path {path:?}): token {token:?} is not a \
+                     whole-document term, so the removed per-chunk diversity pass was not \
+                     redundant for this input"
+                );
+            }
+        }
     }
     let Some(insert) = &row.insert else {
         return Ok((None, terms));

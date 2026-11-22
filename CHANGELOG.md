@@ -178,6 +178,28 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Changed
 
+- `prepare_row` records a document's diversity terms from the whole text alone;
+  the per-chunk `diversity_tokens(chunk.content)` pass is gone. The union
+  `sag2.py:373-376` takes is unchanged because chunk content is a span slice
+  of that same text joined by non-alphanumeric `"\n\n"` gaps, so no
+  alphanumeric run can start or end at a join. Two guards keep that premise
+  from lapsing silently: `#[cfg(debug_assertions)]` asserts
+  `diversity_tokens(chunk.content) ⊆ diversity_tokens(text)` inside
+  `prepare_row` (gates A–D and the differential drive debug binaries, so they
+  check it on their own corpora), and
+  `crates/sag2-index/tests/diversity_subset.rs` pins it over the `corpora.py`
+  fixture shapes plus empty/whitespace, 3000–5000-character-word, `\r\n`,
+  astral, combining, code-fence and multi-byte sentence-boundary inputs, on
+  both the statistics chunking and the pathless `document.txt` rechunking;
+  changing the join to the letter `"a"` fails the test with token `"ba"`
+  (`#B2-y`). 8000 documents (`docs=8000,words=400,seed=7`,
+  `chunk_chars=2200`, 16 workers, 5 interleaved rounds × 10 measured samples
+  per arm) build in 2457.4 → 2322.1 ms — median **−135.3 ms = −5.50%**, 5/5
+  rounds positive, 5.75× the control-vs-control wider half-band of 23.5 ms;
+  2000 documents go 592.6 → 558.8 ms (−33.7 ms = −5.69%, 5/5 positive). Peak
+  `VmHWM` drops (8000: 736–892 KiB; 2000: 428–980 KiB), and both corpora keep
+  the canonical artifact sha256 (`dddbc75a…92c931` / `c562ce9a…59959e`) and a
+  byte-identical `index_statistics` row (`e75fcc4b…` / `c13b3419…`).
 - The `source_dir` (contentless) layout is now a supported read path. A
   contentless index needs `QueryOptions::source_dir` (`--source-dir` on
   `sag2-cli search`, `sag2-bench dump`, `sag2-bench search-dump`, and
