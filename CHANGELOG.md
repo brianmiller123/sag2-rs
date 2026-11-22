@@ -16,6 +16,8 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-22
+
 ### Added
 
 - `CorpusIndex::retrieve_with_decision`, `Retrieval` and `PruningDecision` —
