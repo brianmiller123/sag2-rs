@@ -644,10 +644,18 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
   `sag2-bench dump` and `sag2-bench search-dump`) names the tree.  A contentless
   index opened without it is `OpenError::SourceDirRequired`; a **materialised**
   index ignores the value at open, so a wrong directory cannot change a result.
-* The body is rebuilt with `sag2_core::source_content(spans)` — the same
-  slicer the build used, never a second one — and `full_doc` is `None`.
+* The body is rebuilt with `sag2_core::source_content_from(spans)` over the
+  document's cached code points — the same slicer the build used, never a second
+  one — and `full_doc` is `None`.  One `Vec<char>` per document per query makes
+  a chunk's body cost its spans, not the whole document.
 * Each document is read and digest-checked **once per query** (`Session`), keyed
-  by `document_id`, exactly like the reference's per-`retrieve` cache.
+  by `document_id`, exactly like the reference's per-`retrieve` cache.  The
+  cache is per public query, not per handle: a file changed between two queries
+  is re-read and refused by the second (the freshness probe below).
+* The tree is resolved once at open (`signature::resolve`, like
+  `sag2.py:203`), so a relative or symlinked `--source-dir` reads — and names in
+  its errors — the same absolute tree the reference uses, independent of a later
+  working-directory change.
 * `source_files.path` is joined with `Path::join`, which has Python
   `Path.__truediv__` semantics: an absolute path replaces the source directory.
   There is deliberately **no sandbox** — the reference does not have one, so a
@@ -663,15 +671,17 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
 | sha256 mismatch | `QueryError::SourceChanged` (`source_changed`), message `Source changed since indexing; rebuild the index: <path>` | same `ValueError` |
 | not valid UTF-8 | `QueryError::SourceNotUtf8` (`source_not_utf8`) | `UnicodeDecodeError` |
 | `spans` outside the source | `QueryError::SourceSpans` (`source_spans`) | **no error**: `source[start:end]` clamps and returns a truncated body (`reference_lossy`) |
-| `spans` not a list of pairs | `MalformedRow { column: "spans" }` (`malformed_row`) | `TypeError`/`ValueError` |
+| `spans` with `start > end` | `QueryError::SourceSpans` (`source_spans`) | **no error**: `source[start:end]` is `""`, a body the row did not select (`reference_lossy`) |
+| negative `spans` | `MalformedRow { column: "spans" }` (`malformed_row`) | **no error**: Python indexes from the end and invents a body (`reference_lossy`) |
+| `spans` not a list of pairs (floats, strings) | `MalformedRow { column: "spans" }` (`malformed_row`) | `TypeError`/`ValueError` |
 
 ### `source_dir.py` (differential) and `golden-source/` (CI)
 
 `python3 tools/differential/source_dir.py` is the cross-implementation run:
 
-1. the reference builds the contentless index from a 7-row corpus (Latin, CJK,
-   astral, a nested path, a duplicate row and two chunks on one document) and
-   queries it;
+1. the reference builds the contentless index from a 10-row corpus (Latin, CJK,
+   astral, a nested path, a duplicate row, two chunks on one document, a
+   combining mark, CRLF newlines and a two-span chunk) and queries it;
 2. the port `sag2-bench dump --source-dir` reads the **same database** and its
    hop-0 rows and full chunk DOM are compared field by field (ids, order, score
    bits, `spans`, `characters`, `source_id`, and the sha256 of the body the
@@ -681,28 +691,43 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
    the reference reader then reads the port's database;
 4. an absolute-path row (differential only) proves the `Path.__truediv__`
    override;
-5. six mutation probes run on copies of the index and source tree: byte change,
-   deletion, truncation, non-UTF-8 (with a matching digest), out-of-range spans
-   and a tampered digest.  Each must be caught on both sides; the out-of-range
-   spans probe is the documented exception above — the port refuses, the
-   reference's silently truncated body must differ from the row's own content
-   (`reference_lossy`).
+5. nine mutation probes run on copies of the index and source tree: byte change,
+   deletion, truncation, non-UTF-8 (with a matching digest), out-of-range spans,
+   `start > end` spans, negative spans, a tampered digest and a missing
+   `source_files` row.  Each must be caught on both sides; the malformed-span
+   probes are the documented exceptions above — the port refuses, the
+   reference's silently invented body must differ from the row's own content
+   (`reference_lossy`);
+6. a freshness probe runs **one** `dump` process over two queries and rewrites
+   the shared source file between them through a FIFO: the first query serves
+   the original digest, the second must re-read and report `source_changed`.
 
 Exit `0` = every row agrees and every probe was caught; `1` = a named
 divergence; `3` = the harness cannot proceed.  `--export-golden <dir>` writes
 the reference rows, the corpus, the source tree and the manifest; it refuses to
 write unless the port already reproduces every row.
 
+This run is **local-only**: it imports the Python reference
+(`../SAG-Benchmark/sag2/scripts`, with `jieba`/`regex`/the compiled
+`sag_rank` extension), which no CI job has.  The freshness probe also needs
+`os.mkfifo`, so it runs on a POSIX host.
+
 `golden-source/` is the frozen result (its own manifest, selector pins,
 `SOURCE_SIZE_LIMIT` and `format`, independent of `golden/`, which stays at its
 own budget).  `python3 tools/differential/ci_check.py --source-golden` replays
 it without a reference: it rebuilds with `--source-dir`, compares the build and
-read rows through the same comparators, and re-runs all six probes against the
-port build.  `test_ci_check.py` mutates the committed tree (dropped/altered
-selector, stale digest, altered/missing/unlisted file, reordered queries,
-changed probe list, changed interpreter pin, corpus/source digest mismatch)
-and each mutation must exit `3`; faked port surfaces must produce exit `1`
-naming the item.
+read rows through the same comparators, re-runs all nine probes and the
+freshness probe against the port build.  `test_ci_check.py` mutates the
+committed tree (dropped/altered selector, stale digest, altered/missing/unlisted
+file, reordered queries, changed probe list, changed interpreter pin,
+corpus/source digest mismatch) and each mutation must exit `3`; faked port
+surfaces must produce exit `1` naming the item.
+
+`dump`'s per-term re-reads are reference-parity, not a defect: with
+`--max-hops 1` the diagnostic block materialises each expansion term's ranking
+separately (`sag2.py:699-710` also calls `retrieve` per term, each with its own
+document cache).  The public `retrieve_expansion` path reads each document once
+per query; only that per-query probe is a contract.
 
 ## Reference environment
 

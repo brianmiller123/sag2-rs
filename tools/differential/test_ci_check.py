@@ -1130,6 +1130,9 @@ def run_source(golden: SourceGolden, surfaces=None) -> tuple[int, str]:
                     return_value={"document_id": 1, "chunk_id": None},
                 )
             )
+            stack.enter_context(
+                mock.patch.object(ci_check, "source_freshness", return_value=[])
+            )
         code = ci_check.main(arguments)
     return code, output.getvalue()
 
@@ -1152,8 +1155,8 @@ class SourceGoldenValidationTest(unittest.TestCase):
             tuple(qid for qid, _ in data["queries"]),
             ci_check.EXPECTED_SOURCE_QIDS,
         )
-        self.assertEqual(len(data["build"]["chunks"]), 7)
-        self.assertEqual(len(data["build"]["source_files"]), 6)
+        self.assertEqual(len(data["build"]["chunks"]), 10)
+        self.assertEqual(len(data["build"]["source_files"]), 9)
 
     def test_a_dropped_selector_is_exit_three(self) -> None:
         manifest = self.golden.manifest()
@@ -1296,6 +1299,60 @@ class SourceGoldenDivergenceTest(unittest.TestCase):
         code, output = self.run_surfaces(probes=probes)
         self.assertEqual(ci_check.EXIT_DIVERGENCE, code, output)
         self.assertIn("DIVERGENCE probe.byte_change.served", output)
+
+
+DUMP_HEADER = (
+    "# sag2-bench dump\n"
+    "# limit 5\n"
+    "# max_hops 0\n"
+    "# seed_k 3\n"
+    "# expansion_term_limit 20\n"
+)
+
+
+class DumpModeHeaderTest(unittest.TestCase):
+    """The dump's `# source_dir` header binds the replay's mode."""
+
+    def test_a_materialised_replay_refuses_a_contentless_dump(self) -> None:
+        with self.assertRaises(ci_check.query_port.PortError):
+            ci_check.query_port.parse(DUMP_HEADER + "# source_dir /tmp/tree\n")
+
+    def test_a_contentless_replay_requires_the_header(self) -> None:
+        with self.assertRaises(ci_check.query_port.PortError):
+            ci_check.query_port.parse(DUMP_HEADER, expect_source_dir=True)
+
+    def test_an_agreeing_mode_parses(self) -> None:
+        materialised = ci_check.query_port.parse(DUMP_HEADER)
+        self.assertEqual(materialised["meta"]["limit"], "5")
+        contentless = ci_check.query_port.parse(
+            DUMP_HEADER + "# source_dir /tmp/tree\n", expect_source_dir=True
+        )
+        self.assertEqual(contentless["queries"], {})
+
+    def test_the_source_parser_rejects_the_other_mode(self) -> None:
+        with self.assertRaises(ci_check.source_dir.HarnessFailure):
+            ci_check.source_dir.parse_dump(DUMP_HEADER, require_source_dir=True)
+        with self.assertRaises(ci_check.source_dir.HarnessFailure):
+            ci_check.source_dir.parse_dump(
+                DUMP_HEADER + "# source_dir /tmp/tree\n", require_source_dir=False
+            )
+
+
+class FreshnessPairTest(unittest.TestCase):
+    def test_two_queries_on_one_document_are_found(self) -> None:
+        surface = {
+            "q0": {"error": None, "chunks": [{"document_id": 1}]},
+            "q1": {"error": None, "chunks": [{"document_id": 1}]},
+            "q2": {"error": None, "chunks": [{"document_id": 2}]},
+        }
+        self.assertEqual(ci_check.source_dir.freshness_queries(surface), ("q0", "q1", 1))
+
+    def test_singleton_documents_have_no_pair(self) -> None:
+        surface = {
+            "q0": {"error": None, "chunks": [{"document_id": 1}]},
+            "q1": {"error": None, "chunks": [{"document_id": 2}]},
+        }
+        self.assertIsNone(ci_check.source_dir.freshness_queries(surface))
 
 
 if __name__ == "__main__":

@@ -328,7 +328,10 @@ jobs:
             --work "$RUNNER_TEMP/differential-golden"
       # The contentless (`source_dir`) golden is independent: its own manifest,
       # selectors and byte budget.  It rebuilds with `--source-dir`, replays the
-      # reference read rows and re-runs the six source-integrity probes.
+      # reference read rows, re-runs the nine source-integrity probes and the
+      # cross-query freshness probe.  `source_dir.py`, the cross-implementation
+      # run, is local-only: it imports the Python reference, which no job here
+      # has.  This step only replays the committed reference rows.
       - name: compare against the committed source_dir golden
         run: |
           python3 tools/differential/ci_check.py \

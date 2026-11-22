@@ -1,8 +1,8 @@
 {
   "chunk_chars": 512,
-  "corpus_bytes": 919,
-  "corpus_documents": 7,
-  "corpus_fingerprint": "d53eec3f3f7b5aea42c0ec90234861293a449bb2de6271671b9f0c881fab28ae",
+  "corpus_bytes": 1313,
+  "corpus_documents": 10,
+  "corpus_fingerprint": "ebb7dec6cd91608dbecbd27d3c57139e1e8b171a509fdb9bfca1001c651b2a36",
   "environment": {
     "python": "3.10.18",
     "reference": {
@@ -14,9 +14,9 @@
   },
   "files": [
     {
-      "bytes": 919,
+      "bytes": 1313,
       "path": "corpus.jsonl",
-      "sha256": "d53eec3f3f7b5aea42c0ec90234861293a449bb2de6271671b9f0c881fab28ae"
+      "sha256": "ebb7dec6cd91608dbecbd27d3c57139e1e8b171a509fdb9bfca1001c651b2a36"
     },
     {
       "bytes": 101,
@@ -24,14 +24,14 @@
       "sha256": "8e34249253ad3797bb4fd95da74d459fa6b86a840c0c47314eff299354cdbb5b"
     },
     {
-      "bytes": 7665,
+      "bytes": 10338,
       "path": "reference/build.json",
-      "sha256": "1b4764fac6d24e108246eff0d47d083bbaea705fa644e70c4e35abeec2b99e45"
+      "sha256": "b9708329dc3aff85ce94db42e86d498f4d57d25299b9543ecdd70f57a6aeb1b4"
     },
     {
-      "bytes": 8888,
+      "bytes": 11648,
       "path": "reference/read.json",
-      "sha256": "2831b300180fdb166240c884e80dea8228c55ff9761e76e2641a880558113609"
+      "sha256": "7d579846b17122adfe47aa5852690f32ef501c2f3e3fbc0fc345fc5fcbe171af"
     },
     {
       "bytes": 81,
@@ -39,14 +39,29 @@
       "sha256": "71291f9c805e2dd3c0fd97a7e742214be6e6dc75086e01757b8d0e08c22cefe3"
     },
     {
+      "bytes": 110,
+      "path": "sources/combining.md",
+      "sha256": "6c339b68f800d20a7ca11f23594dbc02475ccd1d1d73d84426dcbc62ce517511"
+    },
+    {
       "bytes": 58,
       "path": "sources/config.toml",
       "sha256": "645a0e4fd5fdd2f5714efbb7315734b023e98ff89701a7862bbec601a02e110a"
     },
     {
+      "bytes": 95,
+      "path": "sources/crlf.md",
+      "sha256": "582228e5327a4bed0928b4ff5c0f36e01c5fe3b3aad4fd5cfd5800e45bd27e77"
+    },
+    {
       "bytes": 323,
       "path": "sources/guide.md",
       "sha256": "94c8ca0f4714e7d1c286748bd67480ff802c9a5d1ee640070fd2dd8c9077bdca"
+    },
+    {
+      "bytes": 121,
+      "path": "sources/multispan.md",
+      "sha256": "64af88c054165f23d6e17f15dc3ebb6396221d635e0568f4e1a13bb63272ca8d"
     },
     {
       "bytes": 156,
@@ -92,9 +107,24 @@
       "reference": null
     },
     {
+      "name": "start_after_end",
+      "port": "source_spans",
+      "reference": null
+    },
+    {
+      "name": "negative_spans",
+      "port": "malformed_row",
+      "reference": null
+    },
+    {
       "name": "sha256_tampered",
       "port": "source_changed",
       "reference": "source_changed"
+    },
+    {
+      "name": "missing_source_files",
+      "port": "source_missing",
+      "reference": "source_missing"
     }
   ],
   "selectors": {
@@ -107,7 +137,10 @@
       "file_truncated",
       "non_utf8",
       "spans_out_of_range",
-      "sha256_tampered"
+      "start_after_end",
+      "negative_spans",
+      "sha256_tampered",
+      "missing_source_files"
     ],
     "queries": [
       "q0",
@@ -120,5 +153,5 @@
       "q7"
     ]
   },
-  "selectors_sha256": "af2725d13b8a36792e54554000f368455bd8ab3e159007d3b47d204cd4ea8d82"
+  "selectors_sha256": "97514747fa969d259808f97f41cee33294263172127cd4b44e6bcd02454cbda2"
 }

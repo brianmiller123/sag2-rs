@@ -8,10 +8,18 @@ work on values, not on two text formats.  Floats were written with Rust's `{:?}`
 Errors are parsed into `{"class", "detail"}` identities: the class is the
 dump's cross-implementation vocabulary (`sqlite`, `missing_chunk`, …), and the
 comparator compares identities rather than two languages' error spellings.  The
-`#` header is authoritative for the parameters the dump actually ran with
+The `#` header is authoritative for the parameters the dump actually ran with
 (`limit`, `max_hops`, `seed_k`, `expansion_term_limit`); a dump without one is
 malformed, and `compare_query.compare_parameters` reports a driver/header
 mismatch as a comparison error.
+
+The header also states the index's effective mode: `# source_dir <tree>` is
+emitted only for a contentless (`source_dir`) reader, and never for a
+materialised one (`dump.rs`).  A materialised replay passes no `--source-dir`,
+so a dump that claims the other mode is a harness/mode mismatch, not a row
+difference: [`parse`] refuses it rather than silently comparing two different
+surfaces.  A contentless replay asks for the header explicitly with
+`expect_source_dir=True`.
 """
 
 from __future__ import annotations
@@ -25,6 +33,10 @@ PANIC_EXIT = 101
 # The `#` keys the query stage trusts; `compare_query` checks them against the
 # driver's parameters.
 HEADER_KEYS = ("limit", "max_hops", "seed_k", "expansion_term_limit")
+
+# The mode marker: present exactly when the dump materialised from a source
+# tree (`dump.rs` emits it only for a contentless index).
+MODE_KEY = "source_dir"
 
 
 class PortError(RuntimeError):
@@ -114,17 +126,30 @@ def _error(payload: list[str]) -> dict:
     return {"class": payload[0], "detail": payload[1]}
 
 
-def parse(text: str, queries: dict[str, str] | None = None) -> dict:
-    """Parse the dump TSV into `{"queries": {qid: record}, "meta": header}`."""
+def parse(
+    text: str,
+    queries: dict[str, str] | None = None,
+    expect_source_dir: bool = False,
+) -> dict:
+    """Parse the dump TSV into `{"queries": {qid: record}, "meta": header}`.
+
+    `expect_source_dir` is the replay's mode: `False` (a materialised run)
+    refuses a `# source_dir` header, `True` (a contentless run) requires it.
+    Either mismatch is a [`PortError`]; the dump and the replay describe
+    different readers, so no row comparison is meaningful.
+    """
     records: dict[str, dict] = {}
     meta: dict[str, str] = {}
+    mode: str | None = None
     queries = queries or {}
     for line in text.splitlines():
         if not line:
             continue
         if line.startswith("#"):
             key, _, value = line[1:].strip().partition(" ")
-            if key in HEADER_KEYS:
+            if key == MODE_KEY:
+                mode = value.strip()
+            elif key in HEADER_KEYS:
                 meta[key] = value.strip()
             continue
         fields = [unescape(field) for field in line.split("\t")]
@@ -139,6 +164,16 @@ def parse(text: str, queries: dict[str, str] | None = None) -> dict:
     missing = [key for key in HEADER_KEYS if key not in meta]
     if missing:
         raise PortError(f"dump header is missing {missing}")
+    if expect_source_dir and mode is None:
+        raise PortError(
+            "the dump has no `# source_dir` header: a materialised dump cannot be "
+            "compared as a contentless read"
+        )
+    if not expect_source_dir and mode is not None:
+        raise PortError(
+            "the dump carries `# source_dir` "
+            f"({mode!r}): a contentless read cannot be compared as a materialised dump"
+        )
     return {"queries": records, "meta": meta}
 
 

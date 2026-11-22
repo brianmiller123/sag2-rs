@@ -1761,6 +1761,12 @@ def source_apply_probe(name: str, db_path: Path, tree: Path) -> dict:
     return source_dir.apply_probe(name, db_path, tree)
 
 
+def source_freshness(
+    bench: Path, index: Path, tree: Path, surface: dict, texts: dict
+) -> list[dict]:
+    return source_dir.freshness_probe(bench, index, tree, surface, texts)
+
+
 def check_source(golden: dict, bench: Path, work: Path) -> int:
     """Replay the contentless golden: build rows, read rows and every probe."""
     lines: list[str] = []
@@ -1838,6 +1844,10 @@ def check_source(golden: dict, bench: Path, work: Path) -> int:
                     "actual": f"{len(served)} chunk(s)",
                 }
             )
+    # Freshness: two queries in one `dump` process with the file rewritten
+    # between them; the second must re-read and report `source_changed`.
+    divergences += source_freshness(bench, index, tree, golden["read"], texts)
+
     if tuple(ran) != tuple(probe[0] for probe in EXPECTED_SOURCE_PROBES):
         raise GoldenError(
             f"the source probes that ran are {ran}, expected "

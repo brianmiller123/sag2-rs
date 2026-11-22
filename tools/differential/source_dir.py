@@ -16,12 +16,24 @@ out of scope: the reference stores the absolute source path in
 cannot be byte-identical by design.
 
 The mutation battery changes one thing at a time (a source byte, a deletion, a
-truncation, non-UTF-8 bytes with a matching digest, out-of-range spans, the
-recorded digest) and asserts **both** sides report an error instead of serving a
-chunk the source cannot produce — with one documented exception: Python's
-`source[start:end]` silently clamps out-of-range spans, so there the port
-refuses (`source_spans`) and the reference's silently truncated body is recorded
-as `reference_lossy` and asserted to differ from the row's own content.
+truncation, non-UTF-8 bytes with a matching digest, out-of-range/inverted/
+negative spans, a missing `source_files` row, the recorded digest) and asserts
+**both** sides report an error instead of serving a chunk the source cannot
+produce — with one documented exception: Python's `source[start:end]` clamps or
+negatively indexes malformed spans, so there the port refuses
+(`source_spans`/`malformed_row`) and the reference's silently invented body is
+recorded as `reference_lossy` and asserted to differ from the row's own content.
+
+A freshness check then rewrites one source file **between two queries in one
+`dump` process** (through a FIFO): the first query serves the original body, the
+second must re-read, see the changed digest and report `source_changed`.  That
+pins the cache scope to one public query — hoisting the materialiser into the
+pool would serve a stale body and fail this check.
+
+The fixture tree carries a combining mark (`e` + U+0301), CRLF newlines and a
+two-paragraph document whose chunk has two non-adjacent spans, so the committed
+bodies pin code-point slicing (not graphemes or bytes), `\r` preservation and
+the `"\n\n"` span join.
 
 Usage:
 
@@ -43,12 +55,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -111,6 +125,31 @@ SOURCES = {
         "改変された原本は必ず拒否される。\n"
     ),
     "astral.md": "# Astral\n\n𝔘𝔫𝔦𝔠𝔬𝔡𝔢 beyond the basic plane stays intact. 🚀\n",
+    # A combining mark after its base: the body must keep the two code points
+    # (no NFC folding), and the reader must slice code points, not graphemes.
+    "combining.md": (
+        "# Combining\n"
+        "\n"
+        "The cafe\u0301 gate keeps a combining mark: e\u0301 is two code points, "
+        "never one precomposed character.\n"
+    ),
+    # CRLF newlines: the body must keep the `\r`, so a newline-translating
+    # slicer or line re-joiner changes the digest.
+    "crlf.md": (
+        "# CRLF\r\n"
+        "\r\n"
+        "The gate keeps its carriage returns:\r\n"
+        "a translated newline would change every body.\r\n"
+    ),
+    # Two paragraphs under one heading: the reference chunk has two
+    # non-adjacent spans, so its body exercises the `"\n\n"` gap join.
+    "multispan.md": (
+        "# Multi span\n"
+        "\n"
+        "The release gate names alpha in the first paragraph.\n"
+        "\n"
+        "The release gate names beta in the second paragraph.\n"
+    ),
 }
 
 #: `(title, path)` in build order.  The last row duplicates `notes.txt` with
@@ -122,8 +161,11 @@ DOCUMENTS = (
     ("Field notes", "notes.txt"),
     ("Build settings", "config.toml"),
     ("Inner note", "notes/inner.md"),
-    ("語料の検索", "語料.txt"),
+    ("语料の検索", "語料.txt"),
     ("Astral sample", "astral.md"),
+    ("Combining marks", "combining.md"),
+    ("CRLF sample", "crlf.md"),
+    ("Multi span", "multispan.md"),
     ("Field notes", "notes.txt"),
 )
 
@@ -142,12 +184,14 @@ QUERIES = (
 )
 
 #: One mutation per source-integrity failure the reader must not serve through.
-#: `document` is a path in [`SOURCES`]; `spans` picks a chunk row at runtime.
+#: `document` is a path in [`SOURCES`]; `None` marks a probe that mutates a row
+#: or the source set instead (spans, the provenance row) and picks its target at
+#: runtime.
 #:
 #: `reference` is the expected class on the reference side, or `None` where the
-#: reference does not refuse (Python's slice clamps out-of-range spans); those
-#: rows must instead prove the reference served a *different* body, which is the
-#: `reference_lossy` record.
+#: reference does not refuse (Python's slice clamps, inverts or negatively
+#: indexes malformed spans); those rows must instead prove the reference served
+#: a *different* body, which is the `reference_lossy` record.
 PROBES = (
     {
         "name": "byte_change",
@@ -180,10 +224,34 @@ PROBES = (
         "reference": None,
     },
     {
+        # `[[end, start]]`: Python serves `""`, the port refuses.
+        "name": "start_after_end",
+        "document": None,
+        "port": "source_spans",
+        "reference": None,
+    },
+    {
+        # `[[-5, -1]]`: Python indexes from the end and invents a body; the
+        # port's `Vec<(u64, u64)>` decode rejects it as `malformed_row`.
+        "name": "negative_spans",
+        "document": None,
+        "port": "malformed_row",
+        "reference": None,
+    },
+    {
         "name": "sha256_tampered",
         "document": "guide.md",
         "port": "source_changed",
         "reference": "source_changed",
+    },
+    {
+        # A `chunks` row whose document has no `source_files` provenance: the
+        # reference raises `TypeError` on `None["path"]`, the port refuses with
+        # a typed `source_missing`.
+        "name": "missing_source_files",
+        "document": None,
+        "port": "source_missing",
+        "reference": "source_missing",
     },
 )
 
@@ -319,8 +387,14 @@ def unescape(text: str) -> str:
     return "".join(result)
 
 
-def parse_dump(text: str) -> dict:
-    """Parse `sag2-bench dump` into `{qid: {item: [rows]}}` plus the header."""
+def parse_dump(text: str, require_source_dir: bool | None = None) -> dict:
+    """Parse `sag2-bench dump` into `{qid: {item: [rows]}}` plus the header.
+
+    `require_source_dir` is the replay's mode: `True` demands the `# source_dir`
+    header a contentless dump emits, `False` refuses it, `None` ignores it.
+    A mismatch means the dump describes a different reader than the replay, so
+    it is a harness failure (exit 3), never a row comparison.
+    """
     rows: dict[str, dict[str, list[list[str]]]] = {}
     header: dict[str, str] = {}
     for line in text.split("\n"):
@@ -338,6 +412,16 @@ def parse_dump(text: str) -> dict:
         item = unescape(fields[1])
         rows.setdefault(qid, {}).setdefault(item, []).append(
             [unescape(field) for field in fields[2:]]
+        )
+    if require_source_dir is True and "source_dir" not in header:
+        raise HarnessFailure(
+            "the dump has no `# source_dir` header: a materialised dump is not a "
+            "contentless read surface"
+        )
+    if require_source_dir is False and "source_dir" in header:
+        raise HarnessFailure(
+            "the dump carries `# source_dir`: a contentless read cannot be compared "
+            "as a materialised dump"
         )
     return {"header": header, "queries": rows}
 
@@ -364,7 +448,7 @@ def port_dump(
             f"the port could not dump {index}: exit {completed.returncode}: "
             f"{(completed.stderr or completed.stdout).strip()}"
         )
-    return parse_dump(completed.stdout)
+    return parse_dump(completed.stdout, require_source_dir=tree is not None)
 
 
 def port_read_surface(
@@ -575,16 +659,41 @@ def apply_probe(name: str, db_path: Path, tree: Path) -> dict:
     db.row_factory = sqlite3.Row
     try:
         touched = {"document_id": None, "chunk_id": None}
-        if name == "spans_out_of_range":
-            target = _spans_target(db, tree)
-            if target is None:
-                raise HarnessFailure(
-                    "the fixture has no chunk that stops before its document ends"
-                )
-            identifier, start, length = target
+        if name == "missing_source_files":
+            row = db.execute(
+                "SELECT document_id FROM source_files ORDER BY document_id LIMIT 1"
+            ).fetchone()
+            if row is None:
+                raise HarnessFailure("the fixture has no source_files row to delete")
+            db.execute("DELETE FROM source_files WHERE document_id = ?", (row[0],))
+            db.commit()
+            touched["document_id"] = row[0]
+            return touched
+        if name in {"spans_out_of_range", "start_after_end", "negative_spans"}:
+            if name == "spans_out_of_range":
+                target = _spans_target(db, tree)
+                if target is None:
+                    raise HarnessFailure(
+                        "the fixture has no chunk that stops before its document ends"
+                    )
+                identifier, start, length = target
+                spans = [[start, length + 64]]
+            else:
+                row = db.execute(
+                    "SELECT id, document_id, start_char, end_char FROM chunks "
+                    "ORDER BY id LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    raise HarnessFailure("the fixture has no chunk row to mutate")
+                identifier, document_id, start, end = row
+                if end <= start:
+                    raise HarnessFailure(f"chunk {identifier} has no positive span")
+                # `start > end` and a negative pair: Python clamps/indexes from
+                # the end, the port refuses.
+                spans = [[end, start]] if name == "start_after_end" else [[-5, -1]]
             db.execute(
                 "UPDATE chunks SET spans = ? WHERE id = ?",
-                (json.dumps([[start, length + 64]], separators=(",", ":")), identifier),
+                (json.dumps(spans, separators=(",", ":")), identifier),
             )
             db.commit()
             touched["chunk_id"] = identifier
@@ -685,6 +794,10 @@ def reference_class(identity: dict) -> str:
         return "source_not_utf8"
     if name == "TypeError" and "slice indices" in detail:
         return "source_spans"
+    # `sag2.py:541` subscripts the `None` a missing provenance row yields; the
+    # port refuses with `SourceMissing`.  Both mean "no `source_files` row".
+    if name == "TypeError" and "not subscriptable" in detail:
+        return "source_missing"
     return name.lower() or "error"
 
 
@@ -812,6 +925,148 @@ def read_coverage(surface: dict) -> dict:
         "chunks": sum(len(record["chunks"]) for record in surface.values()),
         "errors": sum(1 for record in surface.values() if record["error"]),
     }
+
+
+def freshness_queries(surface: dict) -> tuple[str, str, int] | None:
+    """Two queries whose read surfaces both surface a chunk of one document."""
+    by_document: dict[int, list[str]] = {}
+    for qid, record in surface.items():
+        if record["error"]:
+            continue
+        for document_id in sorted({chunk["document_id"] for chunk in record["chunks"]}):
+            by_document.setdefault(document_id, []).append(qid)
+    for document_id in sorted(by_document):
+        qids = by_document[document_id]
+        if len(qids) >= 2:
+            return qids[0], qids[1], document_id
+    return None
+
+
+def freshness_probe(
+    bench: Path, db_path: Path, tree: Path, surface: dict, texts: dict[str, str]
+) -> list[dict]:
+    """Rewrite a source between two queries in **one** `dump` process.
+
+    The reader caches a document per public query, not per handle, so the first
+    query serves the original body and the second must re-read, see the changed
+    digest and refuse (`source_changed`).  A FIFO is the deterministic way to
+    hand the two opens different bytes; it needs a POSIX host (the checker's
+    golden is already Linux-only).
+    """
+    if not hasattr(os, "mkfifo"):
+        raise HarnessFailure("the freshness probe needs `os.mkfifo` (POSIX)")
+    pair = freshness_queries(surface)
+    if pair is None:
+        raise HarnessFailure(
+            "no two queries surface a chunk of the same document; freshness is unmeasured"
+        )
+    first, second, document_id = pair
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        row = db.execute(
+            "SELECT path FROM source_files WHERE document_id = ?", (document_id,)
+        ).fetchone()
+    finally:
+        db.close()
+    if row is None:
+        raise HarnessFailure(f"document {document_id} has no source_files row")
+    relative = row[0]
+    if Path(relative).is_absolute() or ".." in Path(relative).parts:
+        raise HarnessFailure(
+            f"the freshness document's path {relative!r} escapes the tree"
+        )
+    target = Path(tempfile.mkdtemp(prefix="sag2-source-freshness-"))
+    try:
+        copied_db, copied_tree = copy_fixture(db_path, tree, target / "fixture")
+        path = copied_tree / relative
+        original = path.read_bytes()
+        changed = original + b" "
+        path.unlink()
+        os.mkfifo(path)
+        queries = target / "freshness.tsv"
+        queries.write_text(
+            f"{first}\t{texts[first]}\n{second}\t{texts[second]}\n", encoding="utf-8"
+        )
+        writer_errors: list[BaseException] = []
+
+        def writer() -> None:
+            try:
+                for payload in (original, changed):
+                    with open(path, "wb") as handle:
+                        handle.write(payload)
+            except BaseException as error:  # noqa: BLE001 - reported below
+                writer_errors.append(error)
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        try:
+            read = port_read_surface(
+                bench,
+                copied_db,
+                queries,
+                copied_tree,
+                {first: texts[first], second: texts[second]},
+            )
+        finally:
+            thread.join(timeout=30)
+        if writer_errors:
+            raise HarnessFailure(f"the freshness writer failed: {writer_errors[0]}")
+
+        divergences: list[dict] = []
+        # The body digest the baseline surface recorded for this query/chunk;
+        # the first read must reproduce it from the FIFO's original bytes.
+        baseline = {
+            (qid, chunk["id"]): chunk["content_sha256"]
+            for qid, record in surface.items()
+            for chunk in record["chunks"]
+        }
+        served = [
+            chunk
+            for chunk in read.get(first, {}).get("chunks", [])
+            if chunk["document_id"] == document_id
+        ]
+        if not served:
+            divergences.append(
+                {
+                    "item": "freshness.first-query",
+                    "expected": "a chunk of the document",
+                    "actual": "none",
+                }
+            )
+        elif any(
+            baseline.get((first, chunk["id"])) != chunk["content_sha256"]
+            for chunk in served
+        ):
+            divergences.append(
+                {
+                    "item": "freshness.first-query-body",
+                    "expected": "the baseline body digest",
+                    "actual": "another digest",
+                }
+            )
+        second_record = read.get(second, {})
+        if second_record.get("error") != "source_changed":
+            divergences.append(
+                {
+                    "item": "freshness.second-query",
+                    "expected": "source_changed",
+                    "actual": second_record.get("error") or "no error",
+                }
+            )
+        if any(
+            chunk["document_id"] == document_id
+            for chunk in second_record.get("chunks", [])
+        ):
+            divergences.append(
+                {
+                    "item": "freshness.second-query-served",
+                    "expected": "no chunk from the changed document",
+                    "actual": "a chunk",
+                }
+            )
+        return divergences
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
 
 
 # --------------------------------------------------------------------------
@@ -1129,6 +1384,17 @@ def differential(
                 }
             )
         probes.append(entries)
+
+    # 5b. Freshness: one `dump` process, two queries, the file rewritten between
+    # them.  The fixture's absolute-path row is excluded because it deliberately
+    # names a file outside the tree.
+    relative_texts = {qid: text for qid, text in QUERIES}
+    relative_read = {
+        qid: record for qid, record in reference_read.items() if qid in relative_texts
+    }
+    divergences += freshness_probe(
+        bench, reference_db, tree, relative_read, relative_texts
+    )
 
     # 6. Non-vacuity: the read surfaces and the build surface must hold content.
     coverage = read_coverage(reference_read)

@@ -183,16 +183,22 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `sag2-cli search`, `sag2-bench dump`, `sag2-bench search-dump`, and
   `sag2-bench build`); without it the open is the new
   `OpenError::SourceDirRequired`, replacing `OpenError::SourceDirUnsupported`.
-  Reads rebuild each chunk with `sag2_core::source_content(spans)` after
-  reading and sha256-checking its document **once per query**; failures are the
-  typed `QueryError::SourceMissing` / `SourceIo` / `SourceChanged` /
-  `SourceNotUtf8` / `SourceSpans`, never empty or lossy content. A materialised
-  index clears the option at open, so a source tree supplied to it changes
-  nothing. Gate D's `C6-source` fixture now also reads through the new path and
-  compares every hit field with the direct-SQL oracle, and
-  `tools/differential/source_dir.py` compares the reference and the port in
-  both directions plus six source-mutation probes (out-of-range spans is the
-  one documented divergence: Python clamps, the port refuses).
+  Reads rebuild each chunk from the document's cached code points with
+  `sag2_core::source_content_from(spans)` after reading and sha256-checking its
+  document **once per query**, so a chunk's body costs its spans rather than
+  the whole document; failures are the typed `QueryError::SourceMissing` /
+  `SourceIo` / `SourceChanged` / `SourceNotUtf8` / `SourceSpans`, never empty
+  or lossy content. The tree is resolved once at open, so a relative/symlinked
+  `--source-dir` reads and reports the same absolute path the reference does.
+  A materialised index clears the option at open, so a source tree supplied to
+  it changes nothing. Gate D's `C6-source` fixture now also reads through the
+  new path and compares every hit field with the direct-SQL oracle (that oracle
+  shares the slicer and path join, so the independent cross-check is the
+  `golden-source` replay, not this gate). `tools/differential/source_dir.py`
+  compares the reference and the port in both directions plus nine mutation
+  probes (out-of-range, inverted and negative spans are the documented
+  divergences: Python clamps/indexes from the end, the port refuses) and a
+  cross-query freshness probe.
 - `default_index_workers()` clamps at 16 instead of 8 (`1..=16`). The
   8000-document corpus (`docs=8000,words=400,seed=7`, `chunk_chars=2200`)
   builds in 2,791 ms at 8 workers and 2,373 ms at 16 (median of two measured
@@ -503,11 +509,15 @@ do not depend on an out-of-tree report.
 - **A `source_dir` build does not verify a recorded file hash.** `sag2.py:258-262`
   re-reads every source file and raises "Source changed since indexing" when its
   sha256 no longer matches the `source_files` row. The port's `Document` carries
-  no sha256 (`build.rs:52-61`), so the check is inexpressible, and the hash it
-  writes to `source_files` always describes the bytes it just read. Nothing can
-  serve a stale `source_dir` build either: this reader refuses that layout
-  outright (`open.rs:1770-1772`), and a rebuild re-chunks from the bytes on
-  disk. Divergence U3 of audit 2026-11-21, recorded rather than implemented.
+  no sha256 (`build.rs:52-61`), so the check is inexpressible at build time, and
+  the hash it writes to `source_files` always describes the bytes it just read.
+  A stale `source_dir` build is still refused, at **read** time: the contentless
+  reader opens that layout, reads each source file once per query and compares
+  it with `source_files.sha256`, reporting `QueryError::SourceChanged` when they
+  differ (the differential's `byte_change`, `file_truncated` and
+  `sha256_tampered` probes pin it). Divergence U3 of audit 2026-11-21: the
+  build-time check is recorded rather than implemented; the read-time check is
+  implemented.
 - **`NamePattern` folds one character at a time, which is what the reference
   does — except where its table is newer.** The reference compiles the pattern
   with `IGNORECASE` alone (`sag2.py:314-326`), which is the `regex` module's
