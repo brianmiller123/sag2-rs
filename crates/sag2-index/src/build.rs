@@ -42,10 +42,19 @@ pub enum DocumentIdx<'a> {
     Text(&'a str),
 }
 
+/// `sag2.py:182`'s default path for a row that names no file.
+///
+/// The statistics pass resolves the same `None` to `"document.md"`
+/// (`chunking.py:67`), so only a pathless row chunks twice (design §9 R13).
+/// Exposed because the insert chunking is observable through `source_files`
+/// and because the diversity-subset test must drive the same second pass
+/// without copying the literal.
+pub const INSERT_CHUNK_PATH: &str = "document.txt";
+
 /// One corpus row (`sag2.py:182-187`, design §2.5).
 ///
 /// `path` is the **raw** row path.  The index build resolves `None` to
-/// `"document.txt"` (`sag2.py:182`), while `chunk_document` resolves its own
+/// [`INSERT_CHUNK_PATH`], while `chunk_document` resolves its own
 /// `None` to `"document.md"` (`chunking.py:67`); the two defaults are
 /// deliberately not unified (design §9 R13).
 #[derive(Debug, Clone, Copy)]
@@ -54,7 +63,7 @@ pub struct Document<'a> {
     pub title: &'a str,
     /// The document text.
     pub text: &'a str,
-    /// The raw row path; `None` becomes `"document.txt"` at build time.
+    /// The raw row path; `None` becomes [`INSERT_CHUNK_PATH`] at build time.
     ///
     /// An empty value is the reference's present null and present `""`: both
     /// are falsy for `chunking.py:67`, so they chunk as `document.md` and do
@@ -526,11 +535,16 @@ fn metadata_needs_recreating(db: &Connection) -> Result<bool, rusqlite::Error> {
 /// inserts) and its diversity terms.
 ///
 /// `terms` are the row's contribution to the diversity idf: its whole text.
-/// The statistics chunks add nothing — chunk content is sliced from that same
-/// text and joined by non-alphanumeric `"\n\n"` gaps, so no alphanumeric run
-/// can cross a span join, which makes `diversity_tokens(chunk.content)` a
-/// subset of the whole-document terms (`tests/diversity_subset.rs`).  Every
-/// row has them; only a row with insert inputs keeps the chunks.
+/// The statistics chunks add nothing.  Chunk content is cut from that same
+/// text along `sentence_ranges` / Markdown block boundaries, which are always
+/// non-alphanumeric (sentence punctuation or `'\n'`), so a span boundary never
+/// splits an alphanumeric run; adjacent and overlapping spans are merged into
+/// one contiguous slice first (`sag2_core::chunk`), and every remaining seam
+/// carries either `needs_gap`'s non-alphanumeric `"\n\n"` or a newline that
+/// already ends one side, so no run is split there either.  Hence
+/// `diversity_tokens(chunk.content) ⊆ diversity_tokens(text)`
+/// (`tests/diversity_subset.rs`).  Every row has them; only a row with insert
+/// inputs keeps the chunks.
 fn prepare_row(
     row: &CorpusRow,
     chunk_chars: usize,
@@ -542,9 +556,12 @@ fn prepare_row(
     let terms: BTreeSet<String> = diversity_tokens(&row.text).into_iter().collect();
     // The deleted per-chunk pass was redundant only while every statistics
     // chunk's terms are whole-document terms.  Assert that premise in debug
-    // builds — which every gate and differential run uses — so a changed
-    // separator or chunking policy fails loudly instead of silently dropping
-    // diversity terms; release builds carry no check.
+    // builds so a changed separator or chunking policy fails loudly instead of
+    // silently dropping diversity terms; release builds carry no check.  The
+    // debug differential (`tools/differential/run.py`) builds every seed
+    // corpus and gate C's search stage builds its corpora, so both exercise
+    // this on real input; gate A only opens prebuilt fixtures, gate B is
+    // sortkeys, and gate D's default fixture is the tokenizer.
     #[cfg(debug_assertions)]
     {
         let path = row.path.as_deref().unwrap_or("document.md");
@@ -570,7 +587,7 @@ fn prepare_row(
     // `document.md`.
     let chunks = match row.path {
         Some(_) => chunks,
-        None => chunk_document(&row.text, chunk_chars, Some("document.txt"))
+        None => chunk_document(&row.text, chunk_chars, Some(INSERT_CHUNK_PATH))
             .map_err(BuildError::Chunk)?,
     };
     Ok((

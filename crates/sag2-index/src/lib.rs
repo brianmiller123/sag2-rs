@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::retrieve::RankRequest;
 
-pub use build::{BuildError, Document, DocumentIdx};
+pub use build::{BuildError, Document, DocumentIdx, INSERT_CHUNK_PATH};
 pub use expand::{
     ExpansionError, ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Seed, Selected,
 };

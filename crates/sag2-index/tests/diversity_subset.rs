@@ -7,19 +7,24 @@
 //! `diversity_tokens(chunk.content) ⊆ diversity_tokens(text)`.
 //!
 //! That inclusion is a property of `chunk_document`, not a probabilistic
-//! guess: chunk content is concatenated whole sentence ranges (plus an
-//! overlap prefix of whole sentences), the separators are `"\n\n"` or a
-//! newline that already ends a range, and `diversity_tokens` is a per-code-point
-//! casefold plus maximal alphanumeric-run split.  A sentence boundary is
-//! always a non-alphanumeric code point, so no alphanumeric run is ever cut
-//! across a span boundary.  This test pins that property over the fixture
+//! guess, and it has two halves.  (a) A span boundary never splits an
+//! alphanumeric run: spans are `sentence_ranges` / Markdown block ranges, which
+//! end on sentence punctuation or `'\n'`, both non-alphanumeric.  (b) A seam
+//! between spans never splits one either: adjacent and overlapping spans are
+//! merged into one contiguous slice first, and every remaining seam carries
+//! either `needs_gap`'s `"\n\n"` or a newline that already ends one side (the
+//! concatenation is direct when a part ends with `'\n'` or the next starts with
+//! one).  `diversity_tokens` is a per-code-point casefold plus maximal
+//! alphanumeric-run split, so neither seam can create a term the whole text
+//! does not already have.  This test pins that property over the fixture
 //! shapes `tools/differential/corpora.py` generates (anchors plus all twelve
 //! `_filler` kinds) and over the adversarial shapes the assignment names:
 //! empty/whitespace text, a 3000-character word, `\r\n`, astral code points,
 //! combining marks, code blocks, and span boundaries that fall between
 //! multi-byte characters.  `build.rs::prepare_row` asserts the same inclusion
-//! in debug builds, so every gate and differential run checks it on its own
-//! corpus as well.
+//! in debug builds; the debug differential
+//! (`tools/differential/run.py`) builds every seed corpus and gate C's search
+//! stage builds its corpora, so those check it on real input.
 //!
 //! Mutation check performed when this test was introduced: changing
 //! `source_content_from`'s gap from `"\n\n"` to a letter (`"a"`) makes it
@@ -29,6 +34,7 @@
 use std::collections::BTreeSet;
 
 use sag2_core::{chunk_document, diversity_tokens, DEFAULT_CHUNK_CHARS};
+use sag2_index::INSERT_CHUNK_PATH;
 
 /// The build's `chunk_chars` (the reference `DEFAULT_CHUNK_CHARS`).
 const TARGET: usize = DEFAULT_CHUNK_CHARS;
@@ -48,17 +54,20 @@ fn assert_subset(text: &str, path: Option<&str>, label: &str) {
     }
 }
 
-/// Assert both chunkings the build performs for one row.
+/// Assert both chunkings a row can take.
 ///
-/// The statistics pass chunks with the raw row path (`None` → `document.md`);
-/// a pathless row then chunks the insert copy again with `document.txt`
-/// (`build.rs::prepare_row`).  Both chunk sets must satisfy the property for
-/// the deletion to be safe, because the statistics pass is the one whose
-/// per-chunk loop is deleted.
+/// The statistics pass always chunks with the raw row path (`chunk_document`
+/// resolves `None` to `document.md`).  Only a pathless row chunks a second
+/// time, for the insert copy, under
+/// [`INSERT_CHUNK_PATH`](sag2_index::INSERT_CHUNK_PATH): a path-bearing row
+/// resolves both chunkings to the same path, and `prepare_row` reuses the
+/// first result.  Both sets must satisfy the property — the statistics set
+/// because its per-chunk loop was the one deleted, the insert set because the
+/// insert pass consumes it.
 fn check(text: &str, path: Option<&str>, label: &str) {
     assert_subset(text, path, label);
-    if path != Some("document.txt") {
-        assert_subset(text, Some("document.txt"), label);
+    if path.is_none() {
+        assert_subset(text, Some(INSERT_CHUNK_PATH), label);
     }
 }
 
