@@ -24,6 +24,11 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// `ASCII_KEY_BYTES` / `ascii_key_bucket`: the same source file `dict.rs`
+// includes, so the generator and the library agree on which byte lengths have a
+// short ASCII key list.
+include!("src/ascii_keys.rs");
+
 /// Rule 5 of design §4.1 only looks up 2- and 3-codepoint substrings.
 const FREQ_MAX_CHARS: usize = 3;
 /// One anchor per 64 entries (design §4.3).
@@ -80,9 +85,10 @@ fn write_freq_tables(out_dir: &Path, total: u64, freq: &BTreeMap<String, u32>) {
     // "is it one of these keys" and no anchor search is needed.  The lists come
     // from the same key filter as the blob (a dense bit table answered in one
     // load but cost 264 KiB of `.rodata` for the four keys the certified
-    // dictionary holds).
-    let mut ascii2: Vec<&str> = Vec::new();
-    let mut ascii3: Vec<&str> = Vec::new();
+    // dictionary holds).  One list per `ASCII_KEY_BYTES` entry: a pure-ASCII key
+    // whose length the table has no bucket for is a build error, so raising
+    // `FREQ_MAX_CHARS` cannot silently drop a bucket.
+    let mut ascii_keys: Vec<Vec<&str>> = vec![Vec::new(); ASCII_KEY_BYTES.len()];
     // `BTreeMap` iterates in `str` order, which is UTF-8 byte order.
     for (word, value) in freq {
         if word.chars().count() <= FREQ_MAX_CHARS && *value > 0 {
@@ -93,11 +99,15 @@ fn write_freq_tables(out_dir: &Path, total: u64, freq: &BTreeMap<String, u32>) {
             blob.push(0);
             entries += 1;
             if word.is_ascii() {
-                match word.len() {
-                    2 => ascii2.push(word.as_str()),
-                    3 => ascii3.push(word.as_str()),
-                    _ => {}
-                }
+                let bucket = ascii_key_bucket(word.len()).unwrap_or_else(|| {
+                    panic!(
+                        "pure-ASCII FREQ key {word:?} is {} byte(s), but the short key lists \
+                         cover {ASCII_KEY_BYTES:?} (`src/ascii_keys.rs`); either add the bucket \
+                         or keep it out of the blob's filter",
+                        word.len()
+                    )
+                });
+                ascii_keys[bucket].push(word.as_str());
             }
         }
         if word.is_ascii() {
@@ -128,18 +138,23 @@ fn write_freq_tables(out_dir: &Path, total: u64, freq: &BTreeMap<String, u32>) {
         writeln!(source, "    ({word:?}, {value}),").expect("write consts");
     }
     writeln!(source, "];").expect("write consts");
-    writeln!(
-        source,
-        "/// `FREQ` keys of exactly two ASCII code points, ascending."
-    )
-    .expect("write consts");
-    writeln!(source, "pub static ASCII_FREQ2: &[&str] = &{ascii2:?};").expect("write consts");
-    writeln!(
-        source,
-        "/// `FREQ` keys of exactly three ASCII code points, ascending."
-    )
-    .expect("write consts");
-    writeln!(source, "pub static ASCII_FREQ3: &[&str] = &{ascii3:?};").expect("write consts");
+    // One `ASCII_FREQ{bytes}` constant per bucket, indexed by the shared table
+    // rather than by a second hand-written length match.  `const` (not
+    // `static`) so `dict.rs` can compose them into its own lookup table.
+    for length in ASCII_KEY_BYTES {
+        let bucket = ascii_key_bucket(length).expect("every bucket has an index");
+        writeln!(
+            source,
+            "/// `FREQ` keys of exactly {length} ASCII code points, ascending."
+        )
+        .expect("write consts");
+        writeln!(
+            source,
+            "pub const ASCII_FREQ{length}: &[&str] = &{:?};",
+            ascii_keys[bucket]
+        )
+        .expect("write consts");
+    }
     // Design §4.2: exactly these three lowercase dictionary entries straddle
     // the ASCII/CJK boundary.  `tokenize` no longer scans for them separately
     // (the whole-block cut keeps them whole), but the invariant is still worth

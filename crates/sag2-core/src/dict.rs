@@ -12,6 +12,25 @@
 //! `build.rs` emits those keys from the same filter the blob uses.
 
 include!(concat!(env!("OUT_DIR"), "/dict_consts.rs"));
+// `ASCII_KEY_BYTES` / `ascii_key_bucket`: the same source file `build.rs`
+// includes, so "which byte lengths have a short ASCII key list" has one owner.
+include!("ascii_keys.rs");
+
+/// The generated short ASCII key lists, one per [`ASCII_KEY_BYTES`] entry:
+/// the single place that maps a bucket to its keys.
+///
+/// The two dispatch sites read it with a **constant** index
+/// (`ASCII_KEY_LISTS[0]` for two bytes, `[1]` for three), which `rustc` folds
+/// to the selected list, so the hot path is the same code as indexing
+/// `ASCII_FREQ2`/`ASCII_FREQ3` directly.  They have to repeat the *lengths*
+/// (`match len { 2 => …, 3 => … }`) to get that folding, so the correspondence
+/// between those literals and this table is pinned twice: `build.rs` refuses to
+/// emit a pure-ASCII key the table cannot place, and
+/// `tests::the_ascii_key_buckets_cover_every_emitted_list` /
+/// `ascii_cut::tests::every_generated_bucket_is_reachable_through_the_flush_dispatch`
+/// walk the table through both sites, so adding a bucket without extending the
+/// dispatch is a test failure rather than a silent fall-through.
+pub(crate) const ASCII_KEY_LISTS: [&[&str]; ASCII_KEY_BYTES.len()] = [ASCII_FREQ2, ASCII_FREQ3];
 
 static FREQ_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/freq.bin"));
 static FREQ_ANCHORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/freq_anchors.bin"));
@@ -106,16 +125,16 @@ pub fn max_key_chars() -> usize {
 /// Same question for a 2- or 3-codepoint substring, without allocating.
 ///
 /// A window made only of ASCII code points is answered from the short-key
-/// lists, which hold exactly the ASCII keys the blob holds; anything else (a
-/// non-ASCII code point, which can still be a key, or a length no list covers)
-/// takes the UTF-8 encoding and the anchor search.
+/// lists; anything else (a non-ASCII code point, which can still be a key, or a
+/// length no list covers) takes the UTF-8 encoding and the anchor search.
 pub fn contains_chars(chars: &[char]) -> bool {
     if let Some(known) = ascii_key(chars) {
         // Release builds answer from the list only.  Debug builds also run the
         // anchor search and require the same answer, so a stale key list, a
         // length bucket that disagrees with the blob, or an ASCII test that
         // admits a multi-byte code point fails here rather than silently
-        // changing the token stream.
+        // changing the token stream.  (The other dispatch site,
+        // `ascii_cut::is_short_key`, carries the same check.)
         debug_assert_eq!(
             known,
             contains_encoded(chars),
@@ -131,12 +150,15 @@ pub fn contains_chars(chars: &[char]) -> bool {
 ///
 /// Rule 3-4 only asks about windows of two or three code points, and an ASCII
 /// window of that length is at most three bytes, so comparing the window with
-/// the (today four) keys of its bucket is the whole lookup.
+/// the keys of its bucket is the whole lookup.  Which lists exist is
+/// [`ASCII_KEY_BYTES`]' / [`ascii_key_bucket`]'s answer and the lists are
+/// [`ASCII_KEY_LISTS`]; the two length literals here are the price of the
+/// constant index that keeps this path allocation- and call-free.
 #[inline]
 fn ascii_key(chars: &[char]) -> Option<bool> {
     let keys: &[&str] = match chars.len() {
-        2 => ASCII_FREQ2,
-        3 => ASCII_FREQ3,
+        2 => ASCII_KEY_LISTS[0],
+        3 => ASCII_KEY_LISTS[1],
         _ => return None,
     };
     if chars.iter().any(|character| !character.is_ascii()) {
@@ -166,7 +188,9 @@ pub fn ascii_freq(word: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains, contains_chars};
+    use super::{
+        ascii_key, ascii_key_bucket, contains, contains_chars, ASCII_KEY_BYTES, ASCII_KEY_LISTS,
+    };
 
     /// Rule 5 asks `FREQ.get(word, 0) > 0` for every 2- and 3-codepoint
     /// substring, so `contains` must agree with the dictionary for *every*
@@ -271,11 +295,10 @@ mod tests {
             );
         }
 
-        // Exhaustive over both ASCII spaces.  The sweep asks the fast path
-        // directly (in a debug build `contains_chars` also runs the anchor
-        // search, which would make 2.1 M windows minutes of test time); the
-        // dispatch itself is checked on the 2-codepoint space below and by the
-        // debug assertion on every tokenized document.
+        // Exhaustive over both ASCII spaces, against the key sets derived above
+        // (not against the blob: the production path's own `debug_assert_eq!`
+        // runs a blob search per window, which is what makes this sweep the
+        // slow part of the suite in a debug build).
         let mut wrong2: Vec<String> = Vec::new();
         let mut wrong3: Vec<String> = Vec::new();
         for first in 0x20_u8..0x7f {
@@ -314,5 +337,66 @@ mod tests {
         for window in [['語', '料', '庫'], ['a', 'b', '語']] {
             assert_eq!(super::ascii_key(&window), None, "{window:?}");
         }
+    }
+
+    /// The table and this module's dispatch site.  `build.rs` places every
+    /// pure-ASCII key it emits with [`ascii_key_bucket`] and fails the build
+    /// when the table has no bucket for its length, so the emitted lists can
+    /// only hold keys of the lengths [`ASCII_KEY_BYTES`] claims.  This pins the
+    /// dispatch's side of that contract: each bucket's list holds keys of
+    /// exactly that length, every one of them is found through [`ascii_key`],
+    /// the table is ascending, and a length outside it has neither a bucket nor
+    /// a list.  (`ascii_cut::tests::
+    /// every_generated_bucket_is_reachable_through_the_flush_dispatch` walks the
+    /// same table through the other dispatch site.)
+    #[test]
+    fn the_ascii_key_buckets_cover_every_emitted_list() {
+        assert_eq!(ASCII_KEY_LISTS.len(), ASCII_KEY_BYTES.len());
+        for (bucket, &bytes) in ASCII_KEY_BYTES.iter().enumerate() {
+            assert!(bytes > 0, "a zero-length bucket cannot be a key");
+            if bucket > 0 {
+                assert!(
+                    ASCII_KEY_BYTES[bucket - 1] < bytes,
+                    "{ASCII_KEY_BYTES:?} is not ascending"
+                );
+            }
+            assert_eq!(
+                ascii_key_bucket(bytes),
+                Some(bucket),
+                "the {bytes}-byte bucket index"
+            );
+            for key in ASCII_KEY_LISTS[bucket] {
+                assert_eq!(key.len(), bytes, "{key:?} does not belong to its bucket");
+                let window: Vec<char> = key.chars().collect();
+                assert_eq!(
+                    ascii_key(&window),
+                    Some(true),
+                    "{key:?} must be found through its own bucket"
+                );
+            }
+        }
+        let longest = *ASCII_KEY_BYTES.last().expect("at least one bucket");
+        // A length the table does not claim has no bucket — which is the
+        // `panic!` in `build.rs` — and no list here.
+        for bytes in [0, 1, longest + 1, longest + 2, longest + 8] {
+            assert_eq!(
+                ascii_key_bucket(bytes),
+                None,
+                "{bytes} bytes must have no bucket"
+            );
+            let window: Vec<char> = "a".repeat(bytes).chars().collect();
+            assert_eq!(
+                ascii_key(&window),
+                None,
+                "{bytes}-byte windows have no list"
+            );
+        }
+        // The certified dictionary's two buckets, so a rebuild that moves them
+        // is a failure here as well as in the sweep above.
+        assert_eq!(ASCII_KEY_LISTS[ascii_key_bucket(2).unwrap()], ["C#", "c#"]);
+        assert_eq!(
+            ASCII_KEY_LISTS[ascii_key_bucket(3).unwrap()],
+            ["C++", "c++"]
+        );
     }
 }

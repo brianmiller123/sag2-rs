@@ -183,39 +183,68 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   maximal run of single-character routes and is pure ASCII, and every key the
   blob holds is at most three code points, so the question is exactly "is the
   buffer one of `ASCII_FREQ2`/`ASCII_FREQ3`" (no pure-ASCII key is one byte)
-  and a buffer of four or more bytes is `false` without a lookup. P1 split
-  `cut_run` before the change: the whole-buffer `dict::contains` was 3 722.6 ms
-  of 5 376.5 ms `cut_run` CPU (69.24%) over 3 215 984 calls, **0** of them
-  hits — 1 158 ns per call for an anchor binary search plus a linear window
-  scan. C4 (control vs candidate, 5 interleaved rounds × 10 samples per arm,
-  `docs=8000,words=400,seed=7`, 16 workers) builds in 1 727.9 → 1 440.0 ms:
-  pooled 50-sample median difference **−287.9 ms = −16.66%** (round-median
-  16.78%, 5/5 rounds saving 278.4–295.5 ms), 20.60× the 13.98 ms
-  control-vs-control wider half-band, 32.7σ. Peak `VmHWM` falls ≈0.8 MiB
-  (132 120 → 131 252 KiB median) because the anchor search no longer faults in
-  the blob. The pure-CJK corpus never calls `cut_run` (P1 probe: 0 calls) and
-  measures 1.62% slower (0/5 rounds, 1.36× its own 40.7 ms band) — inside R3's
-  +2% ceiling, read as a layout effect, with its artifact and statistics row
-  unchanged. Guards: `#[cfg(debug_assertions)]` requires the list and the
-  anchor search to agree for **every** flush buffer a build produces (compiled
-  out of release — `strings` finds no trace), and
-  `ascii_cut::tests::every_flush_buffer_is_answered_by_the_short_key_lists`
-  compares the two over every 1- and 2-byte ASCII word, a 20³ three-byte space
-  holding the dictionary's characters, and 20 000 random 4–48-byte words; a
-  3-byte arm forced to `false` fails it with
-  `the short ASCII key list disagrees for "C++"`, and the long arm forced to
-  `true` fails with `… for "\0"`. Neither mutation changes an artifact: with
-  the certified dictionary the middle branch is unreachable (a dictionary word
-  always out-scores its own single-character chain), so the branch is kept
-  exact rather than deleted. Three earlier candidates were measured from the
-  same base and reverted under R6 — the materialised DAG replaced by first-byte
-  buckets (+0.88%, 0.61× the band), a stack `route` scratch (+0.49%, 0.79×) and
-  the single-character fallback's frequency-1 score shortcut (+0.32%, 1.03×) —
-  so the DAG, the `route` allocation and the `ascii_freq` call stay. Both
-  corpora keep the canonical artifact sha256 (`dddbc75a…92c931` /
-  `7bce1ed8…e4961`) and a byte-identical `index_statistics` row (`e75fcc4b…` /
-  `7207f2e0…`), as does the 2 000-document corpus (`c562ce9a…`, `c13b3419…`)
-  (`#B2-ab`).
+  and a buffer of four or more bytes is `false` without a lookup. Which byte
+  lengths have a list is one table (`src/ascii_keys.rs`, included by both
+  `dict.rs` and `build.rs`) behind `dict::ASCII_KEY_LISTS`; both dispatch sites
+  (`ascii_cut::is_short_key` and rule 3-4's `dict::ascii_key`) index it with a
+  **constant** and keep the length literal, which compiles to the same code as
+  indexing the lists directly — a call-through helper was measured 3.0% slower
+  and rejected under R10, and the shipped form's release binary is `de5191d`'s
+  up to 23 bytes of `.text` in `emit_block`'s unwind tail. `build.rs` **fails
+  the build** naming the word if it would emit a pure-ASCII key that table
+  cannot place, so raising `FREQ_MAX_CHARS` cannot silently drop a bucket
+  (`FREQ_MAX_CHARS = 4` panics on `AT&T`: `pure-ASCII FREQ key "AT&T" is
+  4 byte(s), but the short key lists cover [2, 3]`). P1 split `cut_run` before
+  the change: the whole-buffer `dict::contains` was 3 722.6 ms of 5 376.5 ms
+  `cut_run` CPU (69.24%) over 3 215 984 calls, **0** of them hits — 1 158 ns per call for an anchor binary
+  search plus a linear window scan. C4 (control vs candidate, 5 interleaved
+  rounds × 10 samples per arm, `docs=8000,words=400,seed=7`, 16 workers) builds
+  in 1 727.9 → 1 440.0 ms: pooled 50-sample median difference **−287.9 ms =
+  −16.66%** (round-median 16.78%, 5/5 rounds saving 278.4–295.5 ms), 20.60× the
+  13.98 ms control-vs-control wider half-band, 32.7σ. Peak `VmHWM` falls
+  ≈0.8 MiB (132 120 → 131 252 KiB median) because the anchor search no longer
+  faults in the blob. Guards: each dispatch site carries a
+  `#[cfg(debug_assertions)]` cross-check against the anchor search (on the buffers and rule 3-4 windows a build
+  produces; the corpora's buffers are all misses, so it can only catch a false
+  *positive* there); the invariant in both directions — that the lists hold
+  exactly the blob's pure-ASCII keys — is
+  `dict::tests::the_short_ascii_key_lists_agree_with_the_blob` (exact key sets,
+  the whole printable 2-codepoint space through `contains_chars`, the whole
+  3-codepoint ASCII space through `ascii_key`);
+  `dict::tests::the_ascii_key_buckets_cover_every_emitted_list` and
+  `ascii_cut::tests::every_generated_bucket_is_reachable_through_the_flush_dispatch`
+  walk the table through both sites, so a bucket added without extending the
+  dispatch fails a test instead of falling through; and `build.rs` is the
+  build-time tripwire. `ascii_cut::tests::
+  every_flush_buffer_is_answered_by_the_short_key_lists` compares the dispatch
+  with the blob over 116 054 words (128 + 128² + 43³ = 79 507 over
+  `[a-z0-9._%-]` plus `C#+`, 5 keys × 7 forms, 20 000 random 4–48-byte words,
+  counted by the test itself); it is the only oracle with debug assertions off,
+  and two mutations (the bucket lists swapped; the uncovered-length arm forced
+  to `true`) fail it there with `the short key list answered wrongly for
+  ["C#", "c#", …]` and `… for ["\0", "\u{1}", …]`, while in a debug build the
+  same mutations trip the product assertion with `the short ASCII key list
+  disagrees for "C#"` and `… for "\0"`.
+  Neither mutation changes an artifact, and that is structural rather than a
+  gap: a buffer starts at a position whose one-byte step is the fallback (no
+  pure-ASCII dictionary entry is one byte) — i.e. where no `ASCII_WORDS` entry
+  matched — and every pure-ASCII `FREQ` key *is* an `ASCII_WORDS` entry, so no
+  buffer can equal one for any dictionary — the argument is structural (a
+  buffered position has no `ASCII_WORDS` match; every pure-ASCII `FREQ` key is
+  an `ASCII_WORDS` entry), not a property of today's `dict.txt`. The pure-CJK
+  corpus never calls
+  `cut_run` (P1 probe: 0 calls) and measures 1.62% slower — systematic, 5/5
+  rounds, ≈8.2 standard errors, attributed to binary layout since the diff
+  runs no code there — inside R3's +2% ceiling with about one standard error
+  of margin; its artifact and statistics row are unchanged. Three earlier
+  candidates were measured from the same base and reverted under R6 — the
+  materialised DAG replaced by first-byte buckets (+0.88%, 0.61× the band), a
+  stack `route` scratch (+0.49%, 0.79×) and the single-character fallback's
+  frequency-1 score shortcut (+0.32%, 1.03×) — so the DAG, the `route`
+  allocation and the `ascii_freq` call stay. Both corpora keep the canonical
+  artifact sha256 (`dddbc75a…92c931` / `7bce1ed8…e4961`) and a byte-identical
+  `index_statistics` row (`e75fcc4b…` / `7207f2e0…`), as does the
+  2 000-document corpus (`c562ce9a…`, `c13b3419…`) (`#B2-ab`).
 - Rule 3-4's `FREQ` membership query skips the ~4 000-anchor binary search for
   all-ASCII windows. An all-ASCII 2- or 3-codepoint window has a
   one-byte-per-code-point encoding, so `build.rs` emits the short ASCII keys as
