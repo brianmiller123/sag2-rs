@@ -498,30 +498,29 @@ pub(crate) struct RankedRow {
 /// A materialised index needs no state: the row already carries `content`.
 /// A contentless one (`sag2.py:533-558`) reads each document's source file once
 /// per query, verifies it against `source_files.sha256`, and rebuilds each chunk
-/// from the document's cached character vector with
-/// [`sag2_core::source_content_from`] — never with a second slicer.
+/// from the document's code points with [`sag2_core::source_content_from`] —
+/// never with a second slicer.
 ///
-/// The cache is keyed by `document_id` because that is the reference's unit:
-/// `_retrieve_snapshot` reads a document the first time it materialises one of
-/// its chunks (`sag2.py:536-545`).  A `Session` is one public query, so every
-/// materialisation inside it shares the cache.  Keeping the characters (not
-/// just the text) makes a chunk's body cost proportional to its spans rather
-/// than to the whole document, which is what the reference's `str[start:end]`
-/// costs.
+/// The unit is `document_id`, as in `_retrieve_snapshot` (`sag2.py:536-545`), so
+/// a document is read once and its code points decode once for every hit it
+/// contributes.  [`Materializer::materialize`] groups the ranked rows by
+/// document and fills all of one document's hits before touching the next, so
+/// the buffer is the **current** document only: a query that hits many large
+/// documents never holds their text at once.  Every public entry point
+/// materialises its rows exactly once per `Session` (`retrieve`,
+/// `retrieve_with_decision` and `retrieve_expansion` in `pool.rs`), which is
+/// what keeps "one read per document per query" true.
 pub(crate) struct Materializer<'a> {
     /// The source tree, or `None` for a materialised index.
     source_dir: Option<&'a Path>,
-    /// Documents already read and verified in this query.
-    documents: HashMap<i64, SourceDocument>,
+    /// The document being materialised, as code points (the slicing unit).
+    /// Reused between documents and released when the query's last document is
+    /// filled.
+    characters: Vec<char>,
     /// How many source files were read (the "one read per document per query"
     /// probe).
     #[cfg(test)]
     reads: usize,
-}
-
-/// One document's source text as code points (the slicing unit).
-struct SourceDocument {
-    characters: Vec<char>,
 }
 
 impl<'a> Materializer<'a> {
@@ -530,7 +529,7 @@ impl<'a> Materializer<'a> {
     pub(crate) fn new(source_dir: Option<&'a Path>) -> Self {
         Materializer {
             source_dir,
-            documents: HashMap::new(),
+            characters: Vec::new(),
             #[cfg(test)]
             reads: 0,
         }
@@ -540,6 +539,13 @@ impl<'a> Materializer<'a> {
     #[cfg(test)]
     pub(crate) fn reads(&self) -> usize {
         self.reads
+    }
+
+    /// The code points this materialiser is holding (`#[cfg(test)]`): `0`
+    /// between documents and after the query, never the whole hit set.
+    #[cfg(test)]
+    pub(crate) fn buffered_characters(&self) -> usize {
+        self.characters.len()
     }
 
     /// `sag2.py:525-532`: read the `chunks` rows for `ranked` and attach scores.
@@ -563,7 +569,12 @@ impl<'a> Materializer<'a> {
         };
         let mut statement = db.prepare_cached(sql)?;
         let mut rows = statement.query([ids_json])?;
-        let mut by_id = HashMap::with_capacity(ranked.len());
+        let mut hits: Vec<Hit> = Vec::with_capacity(ranked.len());
+        // Hit positions per document, in first-row order.  Only these indices
+        // are held; the bodies are filled after all rows are decoded, one
+        // document at a time.
+        let mut groups: Vec<(i64, Vec<usize>)> = Vec::new();
+        let mut group_of: HashMap<i64, usize> = HashMap::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get(0)?;
             let document_id: i64 = row.get(1)?;
@@ -573,9 +584,16 @@ impl<'a> Materializer<'a> {
             let characters: i64 = row.get(7)?;
             let (content, full_doc) = match self.source_dir {
                 None => (row.get(4)?, Some(row.get(5)?)),
-                Some(_) => (self.content(db, document_id, id, &spans)?, None),
+                Some(_) => (String::new(), None),
             };
-            let hit = Hit {
+            if self.source_dir.is_some() {
+                let group = *group_of.entry(document_id).or_insert_with(|| {
+                    groups.push((document_id, Vec::new()));
+                    groups.len() - 1
+                });
+                groups[group].1.push(hits.len());
+            }
+            hits.push(Hit {
                 id,
                 document_id,
                 title: row.get(2)?,
@@ -588,62 +606,39 @@ impl<'a> Materializer<'a> {
                 })?,
                 source_id: row.get(8)?,
                 score: 0.0,
-            };
-            by_id.insert(id, hit);
+            });
         }
-        let mut hits = Vec::with_capacity(ranked.len());
+        // Close the row stream before the per-document `source_files` lookups:
+        // they issue another statement on the same connection while the bodies
+        // are filled below.
+        drop(rows);
+        for (document_id, positions) in groups {
+            self.read_document(db, document_id)?;
+            {
+                let characters = &self.characters;
+                for position in positions {
+                    let hit = &mut hits[position];
+                    hit.content = source_body(characters, hit.id, &hit.spans)?;
+                }
+            }
+            self.characters.clear();
+        }
+        // The last document's buffer is not part of the result: release it so
+        // the query holds no document text once materialisation is over.
+        self.characters = Vec::new();
+        let mut by_id: HashMap<i64, Hit> = hits.into_iter().map(|hit| (hit.id, hit)).collect();
+        let mut ordered = Vec::with_capacity(ranked.len());
         for (id, score) in ranked {
             let mut hit = by_id.remove(id).ok_or(QueryError::MissingChunk(*id))?;
             hit.score = *score;
-            hits.push(hit);
+            ordered.push(hit);
         }
-        Ok(hits)
+        Ok(ordered)
     }
 
-    /// The chunk body a contentless row's spans select from its document.
-    fn content(
-        &mut self,
-        db: &Connection,
-        document_id: i64,
-        id: i64,
-        spans: &[(u64, u64)],
-    ) -> Result<String, QueryError> {
-        if !self.documents.contains_key(&document_id) {
-            let document = self.read_document(db, document_id)?;
-            self.documents.insert(document_id, document);
-        }
-        let document = self
-            .documents
-            .get(&document_id)
-            .expect("the document was just read");
-        let characters = document.characters.len() as u64;
-        let mut ranges = Vec::with_capacity(spans.len());
-        for &(start, end) in spans {
-            if start > end || end > characters {
-                return Err(QueryError::SourceSpans {
-                    id,
-                    start,
-                    end,
-                    characters,
-                });
-            }
-            ranges.push((
-                usize::try_from(start).unwrap_or(usize::MAX),
-                usize::try_from(end).unwrap_or(usize::MAX),
-            ));
-        }
-        Ok(sag2_core::source_content_from(
-            &document.characters,
-            &ranges,
-        ))
-    }
-
-    /// Read and verify one document's source file (`sag2.py:543-549`).
-    fn read_document(
-        &mut self,
-        db: &Connection,
-        document_id: i64,
-    ) -> Result<SourceDocument, QueryError> {
+    /// Read and verify one document's source file (`sag2.py:543-549`), leaving
+    /// its code points in `self.characters`.
+    fn read_document(&mut self, db: &Connection, document_id: i64) -> Result<(), QueryError> {
         let row: Option<(String, String)> = db
             .query_row(
                 "SELECT path, sha256 FROM source_files WHERE document_id = ?1",
@@ -670,10 +665,41 @@ impl<'a> Materializer<'a> {
             return Err(QueryError::SourceChanged { path });
         }
         let text = String::from_utf8(bytes).map_err(|_| QueryError::SourceNotUtf8 { path })?;
-        Ok(SourceDocument {
-            characters: text.chars().collect(),
-        })
+        // `Chars` reports the UTF-8 length as its size hint, so the buffer is
+        // sized in bytes: exact for ASCII, and never more than the file's own
+        // bytes per code point otherwise.  The buffer is reused between
+        // documents, so a query allocates at most one document's worth.
+        self.characters.clear();
+        self.characters.extend(text.chars());
+        Ok(())
     }
+}
+
+/// The chunk body a contentless row's spans select from one document's code
+/// points.
+///
+/// The spans are bounds-checked against the document before slicing: the
+/// reference clamps, inverts and negatively indexes malformed spans
+/// (`sag2.py:533-558`), the port refuses with [`QueryError::SourceSpans`] rather
+/// than inventing a body.
+fn source_body(characters: &[char], id: i64, spans: &[(u64, u64)]) -> Result<String, QueryError> {
+    let length = characters.len() as u64;
+    let mut ranges = Vec::with_capacity(spans.len());
+    for &(start, end) in spans {
+        if start > end || end > length {
+            return Err(QueryError::SourceSpans {
+                id,
+                start,
+                end,
+                characters: length,
+            });
+        }
+        ranges.push((
+            usize::try_from(start).unwrap_or(usize::MAX),
+            usize::try_from(end).unwrap_or(usize::MAX),
+        ));
+    }
+    Ok(sag2_core::source_content_from(characters, &ranges))
 }
 
 /// The lowercase hex sha256 of `bytes`, the form `source_files.sha256` stores.
@@ -829,28 +855,37 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let db = contentless_db(directory.path());
         let mut materializer = Materializer::new(Some(directory.path()));
+        // The ranked order interleaves the two documents: each body still comes
+        // from one read of its document, and the result keeps the ranked order.
         let hits = materializer
-            .materialize(&db, &[(1, 0.0), (2, 0.0), (3, 0.0)])
+            .materialize(&db, &[(1, 0.0), (3, 0.0), (2, 0.0)])
             .expect("materialise");
-        assert_eq!(hits.len(), 3);
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.id, hit.content.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "ab"), (3, "gh"), (2, "def")]
+        );
         assert_eq!(
             materializer.reads(),
             2,
             "two chunks of document 1 share one read; document 2 adds one"
         );
-        let again = materializer
-            .materialize(&db, &[(2, 0.0)])
-            .expect("materialise again");
-        assert_eq!(again[0].content, "def");
         assert_eq!(
-            materializer.reads(),
-            2,
-            "the query's cache still holds both documents"
+            materializer.buffered_characters(),
+            0,
+            "`retrieve` returns `materialize`'s result directly, so the query \
+             holds no document's code points once that call returns"
         );
         let mut next_query = Materializer::new(Some(directory.path()));
         next_query
             .materialize(&db, &[(3, 0.0)])
             .expect("materialise");
         assert_eq!(next_query.reads(), 1, "a new query reads its document once");
+        assert_eq!(
+            next_query.buffered_characters(),
+            0,
+            "a finished query releases the document buffer"
+        );
     }
 }

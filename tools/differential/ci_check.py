@@ -46,8 +46,9 @@ no longer binds the caps).
 `--source-golden` is the same checker for the independent `golden-source/`
 tree (`plans/source-dir-reader.md` §4-5): it replays the **contentless**
 (`source_dir`) fixture — `sag2-bench build --source-dir`, then `dump
---source-dir` — against the reference rows the exporter recorded, and re-runs
-the six source-integrity mutation probes against the port-built index.  The
+--source-dir` — against the reference rows the exporter recorded, re-runs the
+nine source-integrity mutation probes and the cross-query freshness probe
+against the port-built index.  The
 tree has its own manifest, its own selector pins and its own byte budget
 (`SOURCE_SIZE_LIMIT`); no byte of the main `golden/` is involved, and the
 mutation recipes and comparators are the ones `source_dir.py` defines, so the
@@ -1767,6 +1768,47 @@ def source_freshness(
     return source_dir.freshness_probe(bench, index, tree, surface, texts)
 
 
+def join_discriminating_rows(golden: dict) -> list[int]:
+    """Chunk ids whose committed body a contiguous `start_char..end_char` slice cannot produce.
+
+    A reader that ignored `spans` and served `text[start_char:end_char]` would
+    serve the same bytes for every chunk whose inter-span gaps are all
+    `"\\n\\n"`: `source_content`'s join is the contiguous slice there.  Those
+    rows cannot tell the two strategies apart, so the fixture must carry at
+    least one multi-span chunk whose gap is **not** `"\\n\\n"` and whose
+    committed digest therefore differs from the contiguous slice.  An empty
+    result means the golden would pass a contiguous slicer.
+    """
+    paths = {row["document_id"]: row["path"] for row in golden["build"]["source_files"]}
+    texts = {
+        document_id: golden["sources"][path].decode("utf-8")
+        for document_id, path in paths.items()
+    }
+    digests = {
+        chunk["id"]: chunk["content_sha256"]
+        for record in golden["read"].values()
+        for chunk in record["chunks"]
+    }
+    found = []
+    for chunk in golden["build"]["chunks"]:
+        spans = (
+            json.loads(chunk["spans"])
+            if isinstance(chunk["spans"], str)
+            else chunk["spans"]
+        )
+        if len(spans) < 2:
+            continue
+        text = texts[chunk["document_id"]]
+        gaps = [text[spans[i][1] : spans[i + 1][0]] for i in range(len(spans) - 1)]
+        if all(gap == "\n\n" for gap in gaps):
+            continue
+        contiguous = text[chunk["start_char"] : chunk["end_char"]]
+        digest = digests.get(chunk["id"])
+        if digest is not None and digest != sha256(contiguous.encode("utf-8")):
+            found.append(chunk["id"])
+    return found
+
+
 def check_source(golden: dict, bench: Path, work: Path) -> int:
     """Replay the contentless golden: build rows, read rows and every probe."""
     lines: list[str] = []
@@ -1866,6 +1908,14 @@ def check_source(golden: dict, bench: Path, work: Path) -> int:
         raise GoldenError("the committed build surface holds no chunks rows")
     if not golden["build"].get("source_files"):
         raise GoldenError("the committed build surface holds no source_files rows")
+    # A reader that ignored `spans` and sliced `start_char..end_char` must not
+    # pass this golden: one committed chunk has a gap that is not `"\n\n"` and a
+    # body only the span join produces.
+    if not join_discriminating_rows(golden):
+        raise GoldenError(
+            "the committed source golden holds no multi-span chunk whose gap is "
+            'not "\\n\\n" with a body a contiguous start..end slicer cannot produce'
+        )
 
     for divergence in divergences:
         emit(divergence_line(divergence))

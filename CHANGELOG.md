@@ -183,13 +183,20 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `sag2-cli search`, `sag2-bench dump`, `sag2-bench search-dump`, and
   `sag2-bench build`); without it the open is the new
   `OpenError::SourceDirRequired`, replacing `OpenError::SourceDirUnsupported`.
-  Reads rebuild each chunk from the document's cached code points with
+  Reads rebuild each chunk from the document's code points with
   `sag2_core::source_content_from(spans)` after reading and sha256-checking its
   document **once per query**, so a chunk's body costs its spans rather than
-  the whole document; failures are the typed `QueryError::SourceMissing` /
-  `SourceIo` / `SourceChanged` / `SourceNotUtf8` / `SourceSpans`, never empty
+  the whole document; the materialiser groups the ranked rows by `document_id`
+  and fills every hit of one document before reading the next, so a query holds
+  **one** document's buffer instead of every document it hit (24 documents ×
+  2,000,000 characters, one chunk each: peak RSS 247,876 → 64,304 KiB, wall
+  0.32 s → 0.23 s, dumps byte-identical; 100 hits in one 4.76 M-character
+  document stay at 0.03 s). Failures are the typed `QueryError::SourceMissing`
+  / `SourceIo` / `SourceChanged` / `SourceNotUtf8` / `SourceSpans`, never empty
   or lossy content. The tree is resolved once at open, so a relative/symlinked
-  `--source-dir` reads and reports the same absolute path the reference does.
+  `--source-dir` reads and reports the same absolute path the reference does,
+  and `CorpusIndex::source_dir()` returns that resolved path (not the caller's
+  spelling).
   A materialised index clears the option at open, so a source tree supplied to
   it changes nothing. Gate D's `C6-source` fixture now also reads through the
   new path and compares every hit field with the direct-SQL oracle (that oracle
@@ -198,7 +205,11 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   compares the reference and the port in both directions plus nine mutation
   probes (out-of-range, inverted and negative spans are the documented
   divergences: Python clamps/indexes from the end, the port refuses) and a
-  cross-query freshness probe.
+  cross-query freshness probe. Its fixture's `multispan.md` chunk has three
+  spans whose last gap is a repeated heading, not `"\n\n"`, so the committed
+  body is the span join and a reader that ignored `spans` and sliced
+  `start_char..end_char` fails the golden (`ci_check.join_discriminating_rows`
+  refuses a golden without such a row).
 - `default_index_workers()` clamps at 16 instead of 8 (`1..=16`). The
   8000-document corpus (`docs=8000,words=400,seed=7`, `chunk_chars=2200`)
   builds in 2,791 ms at 8 workers and 2,373 ms at 16 (median of two measured

@@ -31,9 +31,11 @@ pins the cache scope to one public query — hoisting the materialiser into the
 pool would serve a stale body and fail this check.
 
 The fixture tree carries a combining mark (`e` + U+0301), CRLF newlines and a
-two-paragraph document whose chunk has two non-adjacent spans, so the committed
-bodies pin code-point slicing (not graphemes or bytes), `\r` preservation and
-the `"\n\n"` span join.
+two-paragraph document whose chunk has three non-adjacent spans (the last gap is
+a repeated heading, not `"\n\n"`), so the committed bodies pin code-point
+slicing (not graphemes or bytes), `\r` preservation and the `"\n\n"` span join —
+and a reader that sliced `start_char..end_char` instead of the spans would serve
+different bytes for that chunk.
 
 Usage:
 
@@ -141,14 +143,22 @@ SOURCES = {
         "The gate keeps its carriage returns:\r\n"
         "a translated newline would change every body.\r\n"
     ),
-    # Two paragraphs under one heading: the reference chunk has two
-    # non-adjacent spans, so its body exercises the `"\n\n"` gap join.
+    # Two paragraphs under one heading, then a second heading with the same
+    # text: the reference chunk has three non-adjacent spans, so its body
+    # exercises the `"\n\n"` gap join — and the third gap is
+    # `"\n\n# Multi span\n\n"`, not `"\n\n"`, so a reader that ignored `spans`
+    # and sliced `start_char..end_char` would serve the heading line too and
+    # fail the committed digest.
     "multispan.md": (
         "# Multi span\n"
         "\n"
         "The release gate names alpha in the first paragraph.\n"
         "\n"
         "The release gate names beta in the second paragraph.\n"
+        "\n"
+        "# Multi span\n"
+        "\n"
+        "The release gate names gamma after a repeated heading.\n"
     ),
 }
 

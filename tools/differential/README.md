@@ -645,9 +645,15 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
   index opened without it is `OpenError::SourceDirRequired`; a **materialised**
   index ignores the value at open, so a wrong directory cannot change a result.
 * The body is rebuilt with `sag2_core::source_content_from(spans)` over the
-  document's cached code points — the same slicer the build used, never a second
-  one — and `full_doc` is `None`.  One `Vec<char>` per document per query makes
-  a chunk's body cost its spans, not the whole document.
+  document's code points — the same slicer the build used, never a second one —
+  and `full_doc` is `None`.  `Materializer::materialize` groups the ranked rows
+  by `document_id` and fills every hit of one document before reading the next,
+  releasing its code points: a query holds **one** document's text, never every
+  document it hit, and a chunk's body costs its spans rather than the whole
+  document.  (24 documents × 2,000,000 characters, one chunk each: peak RSS
+  118 MB for one `Vec<char>` per document became 64 MB, wall 0.32 s → 0.23 s,
+  dumps byte-identical; 100 hits in one 4.76 M-character document stay at
+  0.03 s.)
 * Each document is read and digest-checked **once per query** (`Session`), keyed
   by `document_id`, exactly like the reference's per-`retrieve` cache.  The
   cache is per public query, not per handle: a file changed between two queries
@@ -681,7 +687,7 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
 
 1. the reference builds the contentless index from a 10-row corpus (Latin, CJK,
    astral, a nested path, a duplicate row, two chunks on one document, a
-   combining mark, CRLF newlines and a two-span chunk) and queries it;
+   combining mark, CRLF newlines and a three-span chunk) and queries it;
 2. the port `sag2-bench dump --source-dir` reads the **same database** and its
    hop-0 rows and full chunk DOM are compared field by field (ids, order, score
    bits, `spans`, `characters`, `source_id`, and the sha256 of the body the
@@ -717,11 +723,14 @@ This run is **local-only**: it imports the Python reference
 own budget).  `python3 tools/differential/ci_check.py --source-golden` replays
 it without a reference: it rebuilds with `--source-dir`, compares the build and
 read rows through the same comparators, re-runs all nine probes and the
-freshness probe against the port build.  `test_ci_check.py` mutates the
-committed tree (dropped/altered selector, stale digest, altered/missing/unlisted
-file, reordered queries, changed probe list, changed interpreter pin,
-corpus/source digest mismatch) and each mutation must exit `3`; faked port
-surfaces must produce exit `1` naming the item.
+freshness probe against the port build, and refuses a golden that a contiguous
+`start_char..end_char` slicer would pass — `multispan.md`'s chunk has three
+spans whose last gap is `"\n\n# Multi span\n\n"`, not `"\n\n"`, so its
+committed body is the span join only (`ci_check.join_discriminating_rows`).
+`test_ci_check.py` mutates the committed tree (dropped/altered selector, stale
+digest, altered/missing/unlisted file, reordered queries, changed probe list,
+changed interpreter pin, corpus/source digest mismatch) and each mutation must
+exit `3`; faked port surfaces must produce exit `1` naming the item.
 
 `dump`'s per-term re-reads are reference-parity, not a defect: with
 `--max-hops 1` the diagnostic block materialises each expansion term's ranking

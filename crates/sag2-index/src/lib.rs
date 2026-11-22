@@ -243,6 +243,12 @@ impl CorpusIndex {
     /// This is the **effective** mode: a materialised index clears the value at
     /// open, so a caller that passed a tree to it sees `None` here and gets
     /// exactly the rows it would get without one.
+    ///
+    /// A contentless index's value is the tree resolved **once at open**
+    /// (`signature::resolve`, matching the reference's `source_dir.resolve()` in
+    /// `sag2.py:210`): absolute, and symlink-free when the path exists.  It is
+    /// therefore not necessarily the spelling the caller passed — comparing it
+    /// with a relative or symlinked argument will not be equal.
     pub fn source_dir(&self) -> Option<&Path> {
         self.source_dir.as_deref()
     }

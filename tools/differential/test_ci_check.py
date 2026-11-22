@@ -1093,6 +1093,7 @@ def run_source(golden: SourceGolden, surfaces=None) -> tuple[int, str]:
         sys.executable,
     ]
     with redirect_stdout(output), redirect_stderr(output), ExitStack() as stack:
+        freshness = None
         if surfaces is not None:
             build, read, probe_surfaces = surfaces
             stack.enter_context(
@@ -1130,10 +1131,15 @@ def run_source(golden: SourceGolden, surfaces=None) -> tuple[int, str]:
                     return_value={"document_id": 1, "chunk_id": None},
                 )
             )
-            stack.enter_context(
+            # `check_source` must run the freshness probe; a healthy tree also
+            # returns `[]`, so the call itself is asserted below rather than its
+            # (empty) result.  Deleting the call must fail a test.
+            freshness = stack.enter_context(
                 mock.patch.object(ci_check, "source_freshness", return_value=[])
             )
         code = ci_check.main(arguments)
+    if freshness is not None:
+        freshness.assert_called_once()
     return code, output.getvalue()
 
 
@@ -1157,6 +1163,27 @@ class SourceGoldenValidationTest(unittest.TestCase):
         )
         self.assertEqual(len(data["build"]["chunks"]), 10)
         self.assertEqual(len(data["build"]["source_files"]), 9)
+
+    def test_the_committed_tree_discriminates_a_contiguous_slicer(self) -> None:
+        data = ci_check.load_source_golden(self.golden.root)
+        self.assertEqual(
+            ci_check.join_discriminating_rows(data),
+            [10],
+            "the multispan chunk's gap is not \"\\n\\n\", so its body is not the "
+            "contiguous start..end slice",
+        )
+
+    def test_a_golden_without_a_gap_row_is_not_discriminating(self) -> None:
+        data = ci_check.load_source_golden(self.golden.root)
+        for chunk in data["build"]["chunks"]:
+            spans = (
+                json.loads(chunk["spans"])
+                if isinstance(chunk["spans"], str)
+                else chunk["spans"]
+            )
+            if len(spans) > 1:
+                chunk["spans"] = json.dumps([[spans[0][0], spans[-1][1]]])
+        self.assertEqual(ci_check.join_discriminating_rows(data), [])
 
     def test_a_dropped_selector_is_exit_three(self) -> None:
         manifest = self.golden.manifest()
@@ -1272,6 +1299,47 @@ class SourceGoldenDivergenceTest(unittest.TestCase):
         code, output = self.run_surfaces(build=build)
         self.assertEqual(ci_check.EXIT_DIVERGENCE, code, output)
         self.assertIn("DIVERGENCE build.build.chunks[0]", output)
+
+    def test_a_contiguous_slice_body_is_named(self) -> None:
+        # A reader that ignored `spans` and served `text[start_char:end_char]`
+        # must fail: the multispan chunk's gap is a repeated heading, not
+        # `"\n\n"`, so its committed body is the span join only.
+        data = ci_check.load_source_golden(self.golden.root)
+        chunk_id = ci_check.join_discriminating_rows(data)[0]
+        chunk = next(
+            entry for entry in data["build"]["chunks"] if entry["id"] == chunk_id
+        )
+        spans = (
+            json.loads(chunk["spans"])
+            if isinstance(chunk["spans"], str)
+            else chunk["spans"]
+        )
+        path = next(
+            row["path"]
+            for row in data["build"]["source_files"]
+            if row["document_id"] == chunk["document_id"]
+        )
+        text = data["sources"][path].decode("utf-8")
+        contiguous = text[spans[0][0] : spans[-1][1]]
+        read = copy.deepcopy(self.read)
+        changed = 0
+        for record in read.values():
+            for served in record["chunks"]:
+                if served["id"] == chunk_id:
+                    served["content_sha256"] = hashlib.sha256(
+                        contiguous.encode("utf-8")
+                    ).hexdigest()
+                    changed += 1
+        self.assertGreater(changed, 0)
+        code, output = self.run_surfaces(read=read)
+        self.assertEqual(ci_check.EXIT_DIVERGENCE, code, output)
+        self.assertIn("content_sha256", output)
+
+    def test_a_golden_without_a_discriminating_row_is_exit_three(self) -> None:
+        with mock.patch.object(ci_check, "join_discriminating_rows", return_value=[]):
+            code, output = self.run_surfaces()
+        self.assertEqual(ci_check.EXIT_GOLDEN, code, output)
+        self.assertIn("no multi-span chunk whose gap is", output)
 
     def test_a_one_ulp_score_is_named(self) -> None:
         read = copy.deepcopy(self.read)
