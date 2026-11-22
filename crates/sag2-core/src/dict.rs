@@ -7,18 +7,14 @@
 //!
 //! Lookup is allocation-free: binary search over ~4 000 anchors, then a linear
 //! scan of at most 64 NUL-terminated entries.  A window whose code points are
-//! all ASCII skips that search: it has a direct index at 7 bits per byte, and
-//! `build.rs` derives one bit per ASCII 2- and 3-codepoint key from the same
-//! key filter the blob uses, so the bit answers the same question.
+//! all ASCII never reaches that search: it has a one-byte-per-code-point
+//! encoding, so the answer is "is the window one of the short ASCII keys", and
+//! `build.rs` emits those keys from the same filter the blob uses.
 
 include!(concat!(env!("OUT_DIR"), "/dict_consts.rs"));
 
 static FREQ_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/freq.bin"));
 static FREQ_ANCHORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/freq_anchors.bin"));
-/// One bit per ASCII 2-codepoint key, indexed `b0 << 7 | b1`.
-static FREQ_ASCII2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/freq_ascii2.bin"));
-/// One bit per ASCII 3-codepoint key, indexed `b0 << 14 | b1 << 7 | b2`.
-static FREQ_ASCII3: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/freq_ascii3.bin"));
 
 /// The entry starting at `offset` and the offset of the next entry.
 fn entry(offset: usize) -> (&'static [u8], usize) {
@@ -109,47 +105,44 @@ pub fn max_key_chars() -> usize {
 
 /// Same question for a 2- or 3-codepoint substring, without allocating.
 ///
-/// A window made only of ASCII code points is answered from the
-/// build-generated bitmaps, which hold exactly the ASCII keys the blob holds;
-/// anything else (a non-ASCII code point, or a length the bitmaps do not cover)
+/// A window made only of ASCII code points is answered from the short-key
+/// lists, which hold exactly the ASCII keys the blob holds; anything else (a
+/// non-ASCII code point, which can still be a key, or a length no list covers)
 /// takes the UTF-8 encoding and the anchor search.
 pub fn contains_chars(chars: &[char]) -> bool {
-    if let Some(known) = ascii_grams(chars) {
-        // Release builds answer from the bit only.  Debug builds also run the
-        // anchor search and require the same answer, so a shifted index, a
-        // dropped key or a bitmap generated from a different key set fails here
-        // rather than silently changing the token stream.
+    if let Some(known) = ascii_key(chars) {
+        // Release builds answer from the list only.  Debug builds also run the
+        // anchor search and require the same answer, so a stale key list, a
+        // length bucket that disagrees with the blob, or an ASCII test that
+        // admits a multi-byte code point fails here rather than silently
+        // changing the token stream.
         debug_assert_eq!(
             known,
             contains_encoded(chars),
-            "the ASCII gram bitmap disagrees for {chars:?}"
+            "the short ASCII key list disagrees for {chars:?}"
         );
         return known;
     }
     contains_encoded(chars)
 }
 
-/// The bitmap's answer for an all-ASCII 2- or 3-codepoint window, or `None`
-/// when the window has no direct index.
+/// The list's answer for an all-ASCII 2- or 3-codepoint window, or `None` when
+/// the window has a non-ASCII code point or a length no list covers.
+///
+/// Rule 3-4 only asks about windows of two or three code points, and an ASCII
+/// window of that length is at most three bytes, so comparing the window with
+/// the (today four) keys of its bucket is the whole lookup.
 #[inline]
-fn ascii_grams(chars: &[char]) -> Option<bool> {
-    let first = *chars.first()? as usize;
-    let second = *chars.get(1)? as usize;
-    if first >= 128 || second >= 128 {
-        return None;
-    }
-    let (bitmap, bit) = match chars.len() {
-        2 => (FREQ_ASCII2, first << 7 | second),
-        3 => {
-            let third = chars[2] as usize;
-            if third >= 128 {
-                return None;
-            }
-            (FREQ_ASCII3, first << 14 | second << 7 | third)
-        }
+fn ascii_key(chars: &[char]) -> Option<bool> {
+    let keys: &[&str] = match chars.len() {
+        2 => ASCII_FREQ2,
+        3 => ASCII_FREQ3,
         _ => return None,
     };
-    Some(bitmap[bit / 8] & (1 << (bit % 8)) != 0)
+    if chars.iter().any(|character| !character.is_ascii()) {
+        return None;
+    }
+    Some(keys.iter().any(|key| key.chars().eq(chars.iter().copied())))
 }
 
 /// Encode the window into a stack buffer and search the blob.
@@ -205,13 +198,17 @@ mod tests {
         );
     }
 
-    /// The ASCII bitmaps must answer exactly what the blob answers: every
-    /// ASCII key the table stores is a set bit, and every other printable
-    /// 2-codepoint ASCII window is a clear one.  A rebuild that wrote the bits
-    /// from a different key filter, or an index shift, fails here.
+    /// The short ASCII key lists must hold exactly the ASCII keys the blob
+    /// holds, and every ASCII window must answer "this window is one of those
+    /// keys" — the whole printable 2-codepoint space (95 × 95) and the whole
+    /// 3-codepoint ASCII space (128³ = 2 097 152 windows).  A stale list, a
+    /// length bucket that disagrees with the blob, or an ASCII test that
+    /// admits a multi-byte code point has nowhere to hide.
     #[test]
-    fn the_ascii_bitmaps_agree_with_the_blob() {
-        let mut keys = 0_usize;
+    fn the_short_ascii_key_lists_agree_with_the_blob() {
+        let mut keys2: Vec<[u8; 2]> = Vec::new();
+        let mut keys3: Vec<[u8; 3]> = Vec::new();
+        let mut one_byte: Vec<String> = Vec::new();
         for line in include_str!("../data/dict.txt").lines() {
             let mut fields = line.split_whitespace();
             let (Some(word), Some(frequency)) = (fields.next(), fields.next()) else {
@@ -223,34 +220,99 @@ mod tests {
             {
                 continue;
             }
-            let window: Vec<char> = word.chars().collect();
-            assert!(contains_chars(&window), "{word:?} is a stored key");
-            keys += 1;
+            match word.as_bytes() {
+                [first, second] => keys2.push([*first, *second]),
+                [first, second, third] => keys3.push([*first, *second, *third]),
+                _ => one_byte.push(word.to_owned()),
+            }
         }
-        // The certified dictionary holds exactly four ASCII keys: `C#`, `c#`,
-        // `C++`, `c++`.  If that set moves, the bitmaps' key filter moves with
-        // it and this count has to be re-derived instead of assumed.
+        // The generated lists are in `str` order (`build.rs` walks a
+        // `BTreeMap`); the dictionary file is not.
+        keys2.sort_unstable();
+        keys3.sort_unstable();
+        // The certified dictionary holds exactly four short ASCII keys:
+        // `C#`, `c#`, `C++`, `c++`.  If that set moves, the generated lists move
+        // with it and these counts have to be re-derived instead of assumed.
         assert_eq!(
-            keys, 4,
-            "the certified dictionary's ASCII short keys changed"
+            keys2,
+            [*b"C#", *b"c#"],
+            "the certified dictionary's 2-codepoint ASCII keys changed"
+        );
+        assert_eq!(
+            keys3,
+            [*b"C++", *b"c++"],
+            "the certified dictionary's 3-codepoint ASCII keys changed"
+        );
+        assert!(
+            one_byte.is_empty(),
+            "single-byte ASCII short keys appeared: {one_byte:?}"
         );
 
-        let mut rejected = 0_usize;
+        // Every key answers through both paths, and the generated buckets hold
+        // it in exactly one place.
+        for &[first, second] in &keys2 {
+            let window = [char::from(first), char::from(second)];
+            let text: String = window.iter().collect();
+            assert!(contains(&text), "{text:?} must be a stored key");
+            assert_eq!(
+                super::ascii_key(&window),
+                Some(true),
+                "{text:?} must answer through the 2-codepoint list"
+            );
+        }
+        for &[first, second, third] in &keys3 {
+            let window = [char::from(first), char::from(second), char::from(third)];
+            let text: String = window.iter().collect();
+            assert!(contains(&text), "{text:?} must be a stored key");
+            assert_eq!(
+                super::ascii_key(&window),
+                Some(true),
+                "{text:?} must answer through the 3-codepoint list"
+            );
+        }
+
+        // Exhaustive over both ASCII spaces.  The sweep asks the fast path
+        // directly (in a debug build `contains_chars` also runs the anchor
+        // search, which would make 2.1 M windows minutes of test time); the
+        // dispatch itself is checked on the 2-codepoint space below and by the
+        // debug assertion on every tokenized document.
+        let mut wrong2: Vec<String> = Vec::new();
+        let mut wrong3: Vec<String> = Vec::new();
         for first in 0x20_u8..0x7f {
             for second in 0x20_u8..0x7f {
                 let window = [char::from(first), char::from(second)];
-                let text: String = window.iter().collect();
-                let in_blob = contains(&text);
-                assert_eq!(contains_chars(&window), in_blob, "{window:?}");
-                if !in_blob {
-                    rejected += 1;
+                let expected = keys2.binary_search(&[first, second]).is_ok();
+                if super::ascii_key(&window) != Some(expected) {
+                    wrong2.push(window.iter().collect::<String>());
+                }
+                assert_eq!(contains_chars(&window), expected, "{window:?}");
+            }
+        }
+        for first in 0_u8..128 {
+            for second in 0_u8..128 {
+                for third in 0_u8..128 {
+                    let window = [char::from(first), char::from(second), char::from(third)];
+                    let expected = keys3.binary_search(&[first, second, third]).is_ok();
+                    if super::ascii_key(&window) != Some(expected) {
+                        wrong3.push(window.iter().collect::<String>());
+                    }
                 }
             }
         }
-        assert_eq!(
-            rejected,
-            95 * 95 - 2,
-            "ASCII 2-codepoint windows off the key set"
+        assert!(
+            wrong2.is_empty() && wrong3.is_empty(),
+            "ASCII windows answered wrongly: 2-codepoint {:?}, 3-codepoint {:?}",
+            &wrong2[..wrong2.len().min(5)],
+            &wrong3[..wrong3.len().min(5)]
         );
+
+        // A non-ASCII window of either length has no list entry and must ask
+        // the blob: `Some(_)` here would answer false for a real key.
+        for window in [['語', '料'], ['a', '語']] {
+            assert_eq!(super::ascii_key(&window), None, "{window:?}");
+        }
+        for window in [['語', '料', '庫'], ['a', 'b', '語']] {
+            assert_eq!(super::ascii_key(&window), None, "{window:?}");
+        }
     }
 }

@@ -178,32 +178,41 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Changed
 
-- The `FREQ` membership query rule 3-4 runs for every 2- and 3-codepoint window
-  answers all-ASCII windows from a build-generated bit instead of the
-  ~4 000-anchor binary search. `build.rs` sets one bit per ASCII key from the
-  same key filter the blob uses (`freq_ascii2.bin` / `freq_ascii3.bin`, 2 KiB
-  and 256 KiB), `dict::contains_chars` indexes them at 7 bits per byte when
-  every code point is ASCII and otherwise falls back to the UTF-8 encoding plus
-  `contains_bytes`, and `short_entries()` — Gate D's whole-key comparison — and
-  `freq_contains` are untouched, so the table's key set and order cannot move.
-  Two guards keep the bitmaps tied to the blob:
-  `#[cfg(debug_assertions)]` requires the bit and the anchor search to agree for
-  every window the tokenizer asks about, and
-  `dict::tests::the_ascii_bitmaps_agree_with_the_blob` re-derives the four ASCII
-  keys the certified dictionary holds (`C#`, `c#`, `C++`, `c++`) and compares
-  all 9 025 printable 2-codepoint ASCII windows with the blob; a bitmap that
-  answers "true" for every ASCII window fails the debug check with
-  `the ASCII gram bitmap disagrees for ['b', 'a']` on its first window. 8000
-  documents (`docs=8000,words=400,seed=7`, `chunk_chars=2200`, 16 workers,
-  5 interleaved rounds × 10 measured samples per arm) build in 2332.4 → 1760.3
-  ms — pooled 50-sample median difference **−572.1 ms = −24.53%** (paired
-  −24.29%, 5/5 rounds at −527.3…−586.7 ms, 9.72× the control-vs-control wider
-  half-band of 58.8 ms, 13.6σ). The pure-CJK corpus is unchanged-to-faster
-  (3418.9 → 3411.2 ms, −7.7 ms / −0.22%, inside its 14.6 ms band): its windows
-  are non-ASCII, so they still take the anchor search. Both corpora keep the
-  canonical artifact sha256 (`dddbc75a…92c931` / `7bce1ed8…e4961`) and a
-  byte-identical `index_statistics` row (`e75fcc4b…` / `7207f2e0…`); peak
-  `VmHWM` is 131.6 MiB (ASCII) and 419.8 MiB (CJK), both unchanged (`#B2-aa`).
+- Rule 3-4's `FREQ` membership query skips the ~4 000-anchor binary search for
+  all-ASCII windows. An all-ASCII 2- or 3-codepoint window has a
+  one-byte-per-code-point encoding, so `build.rs` emits the short ASCII keys as
+  two ascending constant slices (`ASCII_FREQ2`, `ASCII_FREQ3` — today `C#`,
+  `c#`, `C++`, `c++`, derived from the same `chars().count() <= 3 && value > 0`
+  filter as the blob) and `dict::contains_chars` answers such a window by
+  comparing it with the keys of its bucket (at most two short compares); a
+  window with a non-ASCII code point can still be a key, so it falls back to
+  the UTF-8 encoding plus `contains_bytes`. A dense bit table was measured
+  first and replaced before release (QC F-001): it answered in one load but
+  cost 264 192 B of `.rodata` (2 048 + 262 144) for four keys, and its
+  3-codepoint half was never read on either corpus. R9 (control = that table's
+  binary, 5 interleaved rounds × 10 samples per arm) measures the key list
+  **18.7 ms faster** (1 732.5 vs 1 751.2 ms; 5/5 rounds, +1.07%) and the
+  release binary sheds 257.5 KiB (23 742 432 → 23 478 720 B, `.rodata`
+  15 616 444 → 15 352 252 B), so the shortcut's whole gain is 2332.4 → 1760.3
+  ms = **−572.1 ms / −24.53%** (5/5 rounds saving 527.3–586.7 ms, 9.72× the
+  58.8 ms control-vs-control wider half-band). Two guards keep the lists tied
+  to the blob: `#[cfg(debug_assertions)]` requires the list and the anchor
+  search to agree for every window the tokenizer asks about, and
+  `dict::tests::the_short_ascii_key_lists_agree_with_the_blob` pins the four
+  keys as exact lists (a dictionary rebuild that moves them fails) and sweeps
+  the whole printable 2-codepoint space (95²) and the whole 3-codepoint ASCII
+  space (128³ = 2 097 152 windows) against them; a list made to answer "true"
+  for every window fails the debug check with
+  `the short ASCII key list disagrees for [' ', ' ']`. `short_entries()` —
+  Gate D's whole-key comparison — and `freq_contains` are untouched, so the
+  table's key set and order cannot move. The pure-CJK corpus is
+  unchanged-to-faster (3418.9 → 3411.2 ms, −7.7 ms / −0.22%, inside its
+  14.6 ms band): its windows are non-ASCII, so they take the anchor search
+  exactly as before. Both corpora keep the canonical artifact sha256
+  (`dddbc75a…92c931` / `7bce1ed8…e4961`) and a byte-identical
+  `index_statistics` row (`e75fcc4b…` / `7207f2e0…`); peak `VmHWM` is
+  128.5 MiB (ASCII, 131 632 KiB) and 409.9 MiB (CJK, 419 772 KiB), both
+  unchanged (`#B2-aa`).
 - `prepare_row` records a document's diversity terms from the whole text alone;
   the per-chunk `diversity_tokens(chunk.content)` pass is gone. The union
   `sag2.py:373-376` takes is unchanged because chunk content is a span slice
