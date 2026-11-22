@@ -178,6 +178,32 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Changed
 
+- The `FREQ` membership query rule 3-4 runs for every 2- and 3-codepoint window
+  answers all-ASCII windows from a build-generated bit instead of the
+  ~4 000-anchor binary search. `build.rs` sets one bit per ASCII key from the
+  same key filter the blob uses (`freq_ascii2.bin` / `freq_ascii3.bin`, 2 KiB
+  and 256 KiB), `dict::contains_chars` indexes them at 7 bits per byte when
+  every code point is ASCII and otherwise falls back to the UTF-8 encoding plus
+  `contains_bytes`, and `short_entries()` — Gate D's whole-key comparison — and
+  `freq_contains` are untouched, so the table's key set and order cannot move.
+  Two guards keep the bitmaps tied to the blob:
+  `#[cfg(debug_assertions)]` requires the bit and the anchor search to agree for
+  every window the tokenizer asks about, and
+  `dict::tests::the_ascii_bitmaps_agree_with_the_blob` re-derives the four ASCII
+  keys the certified dictionary holds (`C#`, `c#`, `C++`, `c++`) and compares
+  all 9 025 printable 2-codepoint ASCII windows with the blob; a bitmap that
+  answers "true" for every ASCII window fails the debug check with
+  `the ASCII gram bitmap disagrees for ['b', 'a']` on its first window. 8000
+  documents (`docs=8000,words=400,seed=7`, `chunk_chars=2200`, 16 workers,
+  5 interleaved rounds × 10 measured samples per arm) build in 2332.4 → 1760.3
+  ms — pooled 50-sample median difference **−572.1 ms = −24.53%** (paired
+  −24.29%, 5/5 rounds at −527.3…−586.7 ms, 9.72× the control-vs-control wider
+  half-band of 58.8 ms, 13.6σ). The pure-CJK corpus is unchanged-to-faster
+  (3418.9 → 3411.2 ms, −7.7 ms / −0.22%, inside its 14.6 ms band): its windows
+  are non-ASCII, so they still take the anchor search. Both corpora keep the
+  canonical artifact sha256 (`dddbc75a…92c931` / `7bce1ed8…e4961`) and a
+  byte-identical `index_statistics` row (`e75fcc4b…` / `7207f2e0…`); peak
+  `VmHWM` is 131.6 MiB (ASCII) and 419.8 MiB (CJK), both unchanged (`#B2-aa`).
 - `prepare_row` records a document's diversity terms from the whole text alone;
   the per-chunk `diversity_tokens(chunk.content)` pass is gone. The union
   `sag2.py:373-376` takes is unchanged because chunk content is a span slice

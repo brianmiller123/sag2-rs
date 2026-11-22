@@ -6,7 +6,10 @@
 //! * `data/dict.txt` - the certified jieba 0.42.1 dictionary, copied byte for
 //!   byte.  The build extracts the codepoint-length <= 3 entries into a sorted
 //!   NUL-separated blob with one `u32` anchor every 64 entries, and the
-//!   (handful of) pure-ASCII entries the Python DAG can match.
+//!   (handful of) pure-ASCII entries the Python DAG can match.  The same pass
+//!   writes one bit per all-ASCII 2- and 3-codepoint key
+//!   (`freq_ascii2.bin` / `freq_ascii3.bin`), which is the direct-index answer
+//!   `dict.rs` gives those windows instead of the anchor search.
 //! * `data/allkeys-9.0.0.txt` - the DUCET 9.0.0 table, compiled into the
 //!   packed collation arrays `collate.rs` binary-searches.
 //!
@@ -72,6 +75,12 @@ fn write_freq_tables(out_dir: &Path, total: u64, freq: &BTreeMap<String, u32>) {
     let mut entries = 0_usize;
     let mut ascii: Vec<(&str, u32)> = Vec::new();
     let mut crossing: Vec<&str> = Vec::new();
+    // Rule 3-4 also asks about all-ASCII 2- and 3-codepoint substrings, which
+    // have a direct bit index at 7 bits per ASCII byte.  The bits are set from
+    // the same key filter as the blob, so the two cannot disagree about the key
+    // set (Gate D still compares `short_entries()`, i.e. the blob).
+    let mut ascii2 = vec![0_u8; 128 * 128 / 8];
+    let mut ascii3 = vec![0_u8; 128 * 128 * 128 / 8];
     // `BTreeMap` iterates in `str` order, which is UTF-8 byte order.
     for (word, value) in freq {
         if word.chars().count() <= FREQ_MAX_CHARS && *value > 0 {
@@ -81,6 +90,22 @@ fn write_freq_tables(out_dir: &Path, total: u64, freq: &BTreeMap<String, u32>) {
             blob.extend_from_slice(word.as_bytes());
             blob.push(0);
             entries += 1;
+            if word.is_ascii() {
+                match word.as_bytes() {
+                    [first, second] => {
+                        set_bit(&mut ascii2, usize::from(*first) << 7 | usize::from(*second));
+                    }
+                    [first, second, third] => {
+                        set_bit(
+                            &mut ascii3,
+                            usize::from(*first) << 14
+                                | usize::from(*second) << 7
+                                | usize::from(*third),
+                        );
+                    }
+                    _ => {}
+                }
+            }
         }
         if word.is_ascii() {
             ascii.push((word.as_str(), *value));
@@ -90,6 +115,8 @@ fn write_freq_tables(out_dir: &Path, total: u64, freq: &BTreeMap<String, u32>) {
         }
     }
     fs::write(out_dir.join("freq.bin"), &blob).expect("write freq blob");
+    fs::write(out_dir.join("freq_ascii2.bin"), &ascii2).expect("write ascii 2-gram bits");
+    fs::write(out_dir.join("freq_ascii3.bin"), &ascii3).expect("write ascii 3-gram bits");
     let mut anchor_bytes = Vec::with_capacity(anchors.len() * 4);
     for anchor in &anchors {
         anchor_bytes.extend_from_slice(&anchor.to_le_bytes());
@@ -119,6 +146,11 @@ fn write_freq_tables(out_dir: &Path, total: u64, freq: &BTreeMap<String, u32>) {
         panic!("cross-script dictionary entries changed: {crossing:?}, expected {expected:?}");
     }
     fs::write(out_dir.join("dict_consts.rs"), source).expect("write dict consts");
+}
+
+/// Set one bit of a `FREQ` bitmap.
+fn set_bit(bitmap: &mut [u8], bit: usize) {
+    bitmap[bit / 8] |= 1 << (bit % 8);
 }
 
 /// True for a dictionary word made only of `re_han_default` characters that
