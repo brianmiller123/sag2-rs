@@ -6,7 +6,9 @@
 //!   `BatchedJudge` implements it with the reference's payload construction.
 //! * [`Transport`] is the request level (`JevClient.request`).  `OracleJudge`
 //!   is the fixture transport of `tests/test_sag2.py:31-62`; P3 adds the HTTP
-//!   transport, journal and retry matrix, which is why nothing here retries.
+//!   transport, journal and retry matrix (`sag2-http`), so nothing here retries.
+//!   The retry classes live in [`JudgeError`] (design §8.2): a transport
+//!   reports them and [`BatchedJudge`] passes them through unchanged.
 //!
 //! The payload is compared byte for byte (design §1.3 C-1), so the pieces the
 //! reference orders deliberately stay ordered: `state_data`'s keys, the
@@ -17,6 +19,7 @@
 use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "tiktoken")]
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::Object;
 #[cfg(feature = "tiktoken")]
@@ -88,10 +91,49 @@ pub trait Judge: Send + Sync {
     }
 }
 
-/// A failure of the judge.  Transport retry classes belong to P3; the payload
-/// builder only reports contract violations and data gaps.
+/// A failure of the judge.
+///
+/// The transport-level classes are defined here (design §8.2) so that every
+/// transport reports the same vocabulary; the retry loop that produces them
+/// is the transport's (`JevClient.request`, `sag2.py:782-815`; the HTTP
+/// transport is `sag2-http`, design §10 P3).  [`BatchedJudge`] neither
+/// retries nor classifies: a transport's error passes through it unchanged,
+/// and the payload builder itself reports only [`Contract`](Self::Contract)
+/// and [`DataGap`](Self::DataGap).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum JudgeError {
+    /// 499: the client closed; the reference retries without limit and does not
+    /// count these as limited retries (`sag2.py:788-796`).
+    ClientClosed {
+        /// The number of the attempt that received the 499.
+        attempt: u32,
+    },
+    /// 408/429/5xx: at most three retries (`sag2.py:790-791`, `:806-808`).
+    Retryable {
+        /// The response status.
+        status: u16,
+        /// The number of the attempt that failed last.
+        attempt: u32,
+        /// The failing response's `Retry-After`, when it carried one.  It is
+        /// reported, not obeyed: the reference's delay ignores it (`sag2.py:809`).
+        retry_after: Option<Duration>,
+    },
+    /// Connection failure or timeout: at most three retries (`sag2.py:804-808`).
+    Transport {
+        /// Which of the two ended the attempt.
+        kind: TransportKind,
+        /// The number of the attempt that failed last.
+        attempt: u32,
+    },
+    /// Any other 4xx, or `raise_for_status` (`sag2.py:798`).
+    Fatal {
+        /// The status or the body that ended the request for good.
+        reason: FatalReason,
+    },
+    /// The caller cancelled the request through the transport's cancel channel
+    /// (design §10 P3, decision ①); nothing is in flight any more.
+    Cancelled,
     /// A request/response broke the contract (`sag2.py:868-871`, `:887-895`).
     Contract {
         /// The violated rule, in the reference's wording.
@@ -104,9 +146,82 @@ pub enum JudgeError {
     },
 }
 
+/// Which failure ended the attempt at the connection level: the two the
+/// reference's retry loop catches (`sag2.py:804-805`).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TransportKind {
+    /// `TimeoutError` (`failures["timeout"]`).
+    Timeout,
+    /// `aiohttp.ClientConnectionError` (`failures["connection"]`).
+    Connection,
+}
+
+impl std::fmt::Display for TransportKind {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TransportKind::Timeout => write!(formatter, "timeout"),
+            TransportKind::Connection => write!(formatter, "connection failure"),
+        }
+    }
+}
+
+/// Why a judge request failed for good: the reference neither retries it nor
+/// reads a response from it.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FatalReason {
+    /// A status that is neither retried nor a success: any 4xx outside the
+    /// retried set, which `raise_for_status` rejects (`sag2.py:790`,
+    /// `:798`), or another non-2xx status.
+    Status {
+        /// The response status.
+        status: u16,
+    },
+    /// A body that is not a judge response: `response.json()` fails on it, or
+    /// the object lacks what `score` reads (`sag2.py:799`, `:886`, `:896`).
+    UndecodableBody,
+}
+
+impl std::fmt::Display for FatalReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FatalReason::Status { status } => {
+                write!(formatter, "HTTP {status}, a status that is not retried")
+            }
+            FatalReason::UndecodableBody => {
+                write!(formatter, "the response body is not a judge response")
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for JudgeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            JudgeError::ClientClosed { attempt } => {
+                write!(
+                    formatter,
+                    "judge request attempt {attempt} got HTTP 499: the client closed"
+                )
+            }
+            JudgeError::Retryable { status, attempt, retry_after } => {
+                write!(
+                    formatter,
+                    "judge request attempt {attempt} got HTTP {status}, a retryable status"
+                )?;
+                match retry_after {
+                    Some(delay) => write!(formatter, " (retry after {delay:?})"),
+                    None => Ok(()),
+                }
+            }
+            JudgeError::Transport { kind, attempt } => {
+                write!(formatter, "judge request attempt {attempt} failed: {kind}")
+            }
+            JudgeError::Fatal { reason } => {
+                write!(formatter, "judge request failed for good: {reason}")
+            }
+            JudgeError::Cancelled => write!(formatter, "judge request cancelled by the caller"),
             JudgeError::Contract { detail } => write!(formatter, "{detail}"),
             JudgeError::DataGap { digest } => {
                 write!(formatter, "no recorded judge response for digest {digest}")
@@ -245,7 +360,10 @@ pub struct Response {
 }
 
 /// The request-level seam.  Implementations return the raw judge response; the
-/// payload builder validates it.  Retry/backoff belongs here (P3).
+/// payload builder validates it.  Retry/backoff belongs here: the loop of
+/// `JevClient.request` (`sag2.py:782-815`) is the transport's, and it stops
+/// with the transport-level [`JudgeError`] variants, which the payload builder
+/// returns unchanged.
 #[cfg(feature = "tiktoken")]
 pub trait Transport: Send + Sync {
     /// Send one payload and return the response; retries belong to the
@@ -320,7 +438,8 @@ pub struct Usage {
 ///
 /// It packs candidates into requests under the [`CONTEXT_BUDGET`] and
 /// [`BATCH_BUDGET`] token budgets, then validates each response against the
-/// contract (answer key set, `noul` type, `0.0..=1.0` score).
+/// contract (answer key set, `noul` type, `0.0..=1.0` score).  It does not
+/// retry: a transport's error is returned as it came (design §8.2).
 #[cfg(feature = "tiktoken")]
 pub struct BatchedJudge<T: Transport> {
     transport: T,

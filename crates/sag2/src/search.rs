@@ -171,6 +171,7 @@ pub struct SearchResult {
 
 /// A failure of the search loop.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SearchError {
     /// `sag2.py:941-942`.
     Hops(u8),

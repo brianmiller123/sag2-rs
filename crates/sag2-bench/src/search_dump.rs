@@ -1184,6 +1184,12 @@ fn search_class(error: &SearchError) -> &'static str {
         SearchError::Expansion(inner) => expansion_class(inner),
         SearchError::Judge(JudgeError::Contract { .. }) => "judge_contract",
         SearchError::Judge(JudgeError::DataGap { .. }) => "judge_data_gap",
+        SearchError::Judge(JudgeError::ClientClosed { .. }) => "judge_client_closed",
+        SearchError::Judge(JudgeError::Retryable { .. }) => "judge_retryable",
+        SearchError::Judge(JudgeError::Transport { .. }) => "judge_transport",
+        SearchError::Judge(JudgeError::Fatal { .. }) => "judge_fatal",
+        SearchError::Judge(JudgeError::Cancelled) => "judge_cancelled",
         SearchError::Dpp(_) => "dpp",
+        _ => "other",
     }
 }

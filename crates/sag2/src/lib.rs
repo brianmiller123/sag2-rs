@@ -92,7 +92,9 @@ pub use judge::{
     Transport, BATCH_BUDGET, CONTEXT_BUDGET, CRITERION, EVIDENCE_SCORE_NOTE, HISTORY_NOTE,
     QUESTION_OVERHEAD, STATE_OVERHEAD,
 };
-pub use judge::{BatchDetail, Judge, JudgeError, RoundUsage, Usage, UsageBatch};
+pub use judge::{
+    BatchDetail, FatalReason, Judge, JudgeError, RoundUsage, TransportKind, Usage, UsageBatch,
+};
 pub use sag2_index::{
     default_index_workers, inspect, open_readonly, open_recorded, AnalysisError, BuildError,
     ChunkError, CorpusIndex, DictionaryAnalysis, Document, DocumentIdx, ExpansionError,
