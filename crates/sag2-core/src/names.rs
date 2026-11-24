@@ -268,4 +268,18 @@ mod tests {
         assert_eq!(sentences("a！！ b"), vec!["a", "b"]);
         assert_eq!(sentences(""), vec![""]);
     }
+
+    /// `test_sentence_boundaries_preserve_english_initials_and_split_chinese`
+    /// (`SAG-Benchmark/sag2/tests/test_sag2.py:431-438`).
+    #[test]
+    fn sentences_split_preserves_english_initials_and_splits_chinese() {
+        assert_eq!(
+            sentences("台风登陆。救援开始！人员安全吗？仍在核查"),
+            vec!["台风登陆", "救援开始", "人员安全吗", "仍在核查"]
+        );
+        assert_eq!(
+            sentences("J. R. Smith arrived. Help! Why?\nNext"),
+            vec!["J. R. Smith arrived", "Help", "Why", "Next"]
+        );
+    }
 }
