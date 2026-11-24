@@ -8,6 +8,7 @@
 //! plus one, duplicates (by `title + "\n" + text`) keep their gap, and chunk
 //! ids are the global insertion counter.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -262,12 +263,21 @@ pub fn build(
         None
     };
 
-    let mut seen: HashSet<String> = HashSet::new();
+    // Duplicate detection is keyed by the first 16 bytes of the SHA-256 of a
+    // document's `full_doc` — the stripped title, a newline, the text, the
+    // bytes `prepare_row` inserts — so the set holds 16 bytes per corpus
+    // document instead of a copy of every `full_doc`.  Two documents are
+    // therefore duplicates exactly when their `full_doc` bytes are equal,
+    // unless two of them collide on 128 bits; a 64-bit key was rejected for
+    // collision risk.
+    let mut seen: HashSet<[u8; 16]> = HashSet::new();
     let mut rows: Vec<CorpusRow> = Vec::new();
     for (position, document) in corpus.iter().enumerate() {
-        let title = py_strip(document.title).to_owned();
-        let (content, source_sha256, source_path) = match options.source_dir.as_deref() {
-            None => (document.text.to_owned(), None, None),
+        let title = py_strip(document.title);
+        // A materialised build chunks the caller's text and borrows it; a
+        // contentless one chunks what it reads from `source_dir` and owns it.
+        let (text, source_sha256, source_path) = match options.source_dir.as_deref() {
+            None => (Cow::Borrowed(document.text), None, None),
             Some(source_dir) => {
                 let relative = document.path.ok_or(BuildError::MissingPath { position })?;
                 let file = source_dir.join(relative);
@@ -278,22 +288,17 @@ pub fn build(
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| BuildError::NotUtf8 { path: file.clone() })?
                     .to_owned();
-                (text, Some(sha256_hex(&bytes)), Some(relative))
+                (Cow::Owned(text), Some(sha256_hex(&bytes)), Some(relative))
             }
         };
-        if title.is_empty() || py_strip(&content).is_empty() {
+        if title.is_empty() || py_strip(&text).is_empty() {
             return Err(BuildError::EmptyDocument { position });
         }
-        let full_doc = format!("{title}\n{content}");
-        let duplicate = !seen.insert(full_doc.clone());
+        let duplicate = !seen.insert(full_doc_digest(title, &text));
         // A contentless index caches statistics over the deduplicated corpus
         // (`sag2.py:284-290`, `356-367`); a materialised one caches them over
         // the original corpus, duplicates included (`sag2.py:328-401`).
-        let statistics_title = if contentless {
-            title.clone()
-        } else {
-            document.title.to_owned()
-        };
+        let statistics_title = if contentless { title } else { document.title };
         if contentless {
             if duplicate {
                 continue;
@@ -313,48 +318,48 @@ pub fn build(
             rows.push(CorpusRow {
                 position,
                 statistics_title,
-                text: content,
-                path: document.path.map(str::to_owned),
+                text,
+                path: document.path,
                 insert: None,
             });
             continue;
         }
 
-        // `sag2.py:187`: `str(doc.get("idx", position))`.  A present null is
-        // `str(None)` = "None", which is not the position fallback.
-        let source_index = match document.idx {
-            DocumentIdx::Absent => position.to_string(),
-            DocumentIdx::Null => "None".to_owned(),
-            DocumentIdx::Text(idx) => idx.to_owned(),
+        // `sag2.py:187`: `str(doc.get("idx", position)).rsplit("_", 1)[0]`.  A
+        // present null is `str(None)` = "None", which is not the position
+        // fallback; neither that nor a position contains `_`, so only a
+        // textual `idx` is cut.
+        let source_id: Cow<'_, str> = match document.idx {
+            DocumentIdx::Absent => Cow::Owned(position.to_string()),
+            DocumentIdx::Null => Cow::Borrowed("None"),
+            DocumentIdx::Text(idx) => match idx.rsplit_once('_') {
+                Some((left, _)) => Cow::Borrowed(left),
+                None => Cow::Borrowed(idx),
+            },
         };
-        let source_id = source_index
-            .rsplit_once('_')
-            .map_or_else(|| source_index.clone(), |(left, _)| left.to_owned());
         rows.push(CorpusRow {
             position,
             statistics_title,
-            text: content,
-            path: document.path.map(str::to_owned),
-            insert: Some(InsertRow {
-                title,
-                full_doc,
-                source_id,
-            }),
+            text,
+            path: document.path,
+            insert: Some(InsertRow { title, source_id }),
         });
     }
-    // The duplicate-detection set holds a full-document copy per corpus row;
-    // its job is done once `rows` exists, and keeping it alive would carry a
-    // second copy of the corpus through the insert pass.
-    drop(seen);
 
     // P-6: prepare and insert one document-aligned batch at a time.  A row is
-    // still chunked once (`prepare_row`), but its `PreparedDocument` — chunk
-    // content, headings, token strings and spans — is dropped as soon as the
-    // batch that holds it has been inserted, so the peak retains
-    // `PREPARE_BATCH_DOCUMENTS` documents instead of the whole corpus.  Batches
-    // move neither row order nor the `document_id`/`chunk_id` assignment, and
-    // every INSERT still runs in corpus order.  The diversity frequencies are
-    // only consumed after the last batch, so accumulating them per batch loses
+    // still chunked once (`prepare_row`), but its `PreparedDocument` — the
+    // `full_doc` it inserts, chunk content, headings, token strings and spans
+    // — is dropped as soon as the batch that holds it has been inserted, so at
+    // most `PREPARE_BATCH_DOCUMENTS` of them are resident at once.  Besides
+    // those, a build keeps its rows for the whole run and 16 digest bytes per
+    // corpus document.  A materialised row borrows its text, statistics title
+    // and path from the caller's `corpus`, so it adds no copy of the corpus.  A
+    // contentless row owns the text it read from `source_dir`, because the
+    // caller's text is not what it chunks: there the corpus is still held
+    // twice, and the batch bounds only the prepared documents.  Batches move
+    // neither row order nor the `document_id`/`chunk_id` assignment, and every
+    // INSERT still runs in corpus order.  The diversity frequencies are only
+    // consumed after the last batch, so accumulating them per batch loses
     // nothing.
     let mut chunk_id = 0_i64;
     let mut document_count = 0_i64;
@@ -465,29 +470,38 @@ pub fn build(
 ///
 /// The statistics and the insert pass chunk this row once each; `path` keeps
 /// the raw value both resolve for themselves.
-struct CorpusRow {
+///
+/// A row borrows from the caller's corpus instead of copying it, so the rows
+/// of a materialised build add no second corpus to the peak: the statistics
+/// title, the path and the text are slices of the row's [`Document`].  Only a
+/// contentless build owns its text, because it chunks what it read from
+/// `source_dir`, not the caller's.
+struct CorpusRow<'a> {
     position: usize,
     /// The title `_load_statistics` tokenises and folds into a name: the raw
     /// one for a materialised index, the stripped one for a contentless one
     /// (`sag2.py:328-401`, `:356-367`).
-    statistics_title: String,
+    statistics_title: &'a str,
     /// The text both passes chunk.
-    text: String,
+    text: Cow<'a, str>,
     /// The raw row path.  `chunk_document` resolves its own `None` to
     /// `"document.md"`; the insert pass resolves `None` to `"document.txt"`
     /// (design §9 R13), so the two chunkings agree only when this is `Some`.
-    path: Option<String>,
+    path: Option<&'a str>,
     /// What the insert pass writes; `None` for a duplicate a materialised
     /// build skips after folding it into the statistics.
-    insert: Option<InsertRow>,
+    insert: Option<InsertRow<'a>>,
 }
 
 /// The insert inputs of a row that is not a skipped duplicate: the parts
 /// `_prepare_index_document` parallelises (`sag2.py:163-175`, `:274-282`).
-struct InsertRow {
-    title: String,
-    full_doc: String,
-    source_id: String,
+/// `full_doc` is built from `title` and the row's text when the row is
+/// prepared, so one batch's worth exists at a time instead of one per row.
+struct InsertRow<'a> {
+    /// The stripped title `full_doc` starts with.
+    title: &'a str,
+    /// Borrowed from a textual `idx`, owned for the position fallback.
+    source_id: Cow<'a, str>,
 }
 
 struct PreparedChunk {
@@ -546,13 +560,12 @@ fn metadata_needs_recreating(db: &Connection) -> Result<bool, rusqlite::Error> {
 /// (`tests/diversity_subset.rs`).  Every row has them; only a row with insert
 /// inputs keeps the chunks.
 fn prepare_row(
-    row: &CorpusRow,
+    row: &CorpusRow<'_>,
     chunk_chars: usize,
     profile: Profile,
     dictionary: Option<&DictionaryAnalysis>,
 ) -> Result<(Option<PreparedDocument>, BTreeSet<String>), BuildError> {
-    let chunks =
-        chunk_document(&row.text, chunk_chars, row.path.as_deref()).map_err(BuildError::Chunk)?;
+    let chunks = chunk_document(&row.text, chunk_chars, row.path).map_err(BuildError::Chunk)?;
     let terms: BTreeSet<String> = diversity_tokens(&row.text).into_iter().collect();
     // The deleted per-chunk pass was redundant only while every statistics
     // chunk's terms are whole-document terms.  Assert that premise in debug
@@ -564,7 +577,7 @@ fn prepare_row(
     // sortkeys, and gate D's default fixture is the tokenizer.
     #[cfg(debug_assertions)]
     {
-        let path = row.path.as_deref().unwrap_or("document.md");
+        let path = row.path.unwrap_or("document.md");
         for (index, chunk) in chunks.iter().enumerate() {
             for token in diversity_tokens(&chunk.content) {
                 debug_assert!(
@@ -593,10 +606,11 @@ fn prepare_row(
     Ok((
         Some(PreparedDocument {
             position: row.position,
-            title: insert.title.clone(),
-            full_doc: insert.full_doc.clone(),
-            source_id: insert.source_id.clone(),
-            title_tokens: join_tokens(&insert.title, profile, dictionary)?,
+            title: insert.title.to_owned(),
+            // The bytes the first pass keyed the duplicate set on.
+            full_doc: format!("{}\n{}", insert.title, row.text),
+            source_id: insert.source_id.to_string(),
+            title_tokens: join_tokens(insert.title, profile, dictionary)?,
             chunks: chunks
                 .into_iter()
                 .map(|chunk| {
@@ -633,7 +647,7 @@ const PREPARE_BATCH_DOCUMENTS: usize = 256;
 /// term, the number of rows in the batch that contain it.  `build` accumulates
 /// those counts across batches before `load_statistics` reads them.
 fn prepare_documents(
-    batch: &[CorpusRow],
+    batch: &[CorpusRow<'_>],
     chunk_chars: usize,
     index_workers: usize,
     profile: Profile,
@@ -709,7 +723,7 @@ fn join_tokens(
 #[derive(Clone, Copy)]
 struct StatisticsInput<'a> {
     /// The corpus rows the statistics derive from.
-    corpus: &'a [CorpusRow],
+    corpus: &'a [CorpusRow<'a>],
     /// Per diversity term, the number of corpus documents that contain it,
     /// counted from the single chunking pass and accumulated across batches
     /// (`prepare_documents` / `build`).
@@ -796,11 +810,11 @@ fn load_statistics(
     let mut title_phrases: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for document in corpus {
-        let words = tokenize_with_segmenter(profile, &document.statistics_title, dictionary)?;
+        let words = tokenize_with_segmenter(profile, document.statistics_title, dictionary)?;
         if words.len() >= 2 {
             title_phrases.insert(words);
         }
-        let name = sag2_core::casefold(&sag2_core::nfkc(&document.statistics_title));
+        let name = sag2_core::casefold(&sag2_core::nfkc(document.statistics_title));
         names
             .entry(fold_latin_accents(&name))
             .or_default()
@@ -1048,6 +1062,18 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The duplicate key of a document: the first 16 bytes of the SHA-256 of its
+/// `full_doc` (`"{title}\n{text}"`, the bytes `prepare_row` inserts).  The
+/// parts are hashed in place, so the first pass never builds the string.
+fn full_doc_digest(title: &str, text: &str) -> [u8; 16] {
+    let digest = Sha256::new()
+        .chain_update(title.as_bytes())
+        .chain_update(b"\n")
+        .chain_update(text.as_bytes())
+        .finalize();
+    digest[..16].try_into().expect("a 16-byte prefix of a 32-byte digest")
+}
+
 fn py_strip(text: &str) -> &str {
     text.trim_matches(|character: char| {
         character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character)
@@ -1200,6 +1226,69 @@ mod tests {
         assert_eq!(data["source_statistics_complete"], false);
         assert_eq!(data["frequencies"]["alice"], 1);
         assert_eq!(data["frequencies"]["target"], 1);
+    }
+
+    #[test]
+    fn a_duplicate_inserts_nothing_and_still_joins_the_statistics() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        // The third row repeats the second: the same `full_doc` bytes once the
+        // title is stripped, though the raw title differs.
+        let corpus = [
+            Document {
+                title: "Anchor",
+                text: "Alice Paul birthplace.",
+                path: None,
+                idx: DocumentIdx::Absent,
+            },
+            Document {
+                title: "Project Aurora",
+                text: "Bob Smith bridge target.",
+                path: None,
+                idx: DocumentIdx::Absent,
+            },
+            Document {
+                title: "  Project Aurora ",
+                text: "Bob Smith bridge target.",
+                path: None,
+                idx: DocumentIdx::Absent,
+            },
+        ];
+        let statistics = build(
+            &path,
+            &corpus,
+            "fixture",
+            &materialised(2200),
+            &RUNTIME_VERSIONS,
+            None,
+        )
+        .expect("build");
+
+        // It inserts nothing: only the first two rows reach `chunks`, each
+        // with its stripped title in `full_doc`.
+        assert_eq!(statistics.total, 2);
+        let db = Connection::open(&path).expect("open");
+        let inserted: Vec<(i64, String)> = db
+            .prepare("SELECT document_id, full_doc FROM chunks ORDER BY id")
+            .expect("statement")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("values");
+        assert_eq!(
+            inserted,
+            [
+                (1, "Anchor\nAlice Paul birthplace.".to_owned()),
+                (2, "Project Aurora\nBob Smith bridge target.".to_owned()),
+            ]
+        );
+
+        // It still joins the statistics: the diversity idf counts it in the
+        // corpus size (three rows) and among the rows holding its terms
+        // (`target` in two rows, `alice` in one).
+        let idf = |rows: f64| 1.0 + (4.0 / (1.0 + rows)).ln();
+        assert!((statistics.diversity_idf["alice"] - idf(1.0)).abs() < 1e-12);
+        assert!((statistics.diversity_idf["target"] - idf(2.0)).abs() < 1e-12);
     }
 
     #[test]
