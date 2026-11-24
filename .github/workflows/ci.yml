@@ -134,6 +134,9 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          # The repository is in sag2-rs, so its target directory is not ./target.
+          workspaces: sag2-rs -> target
       - name: Gate A
         working-directory: sag2-rs
         run: cargo run --locked -p sag2-cli -- verify --gate A --golden golden/
