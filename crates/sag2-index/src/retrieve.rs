@@ -417,11 +417,10 @@ pub(crate) fn decode_idfs(blob: &[u8]) -> Result<Vec<f64>, QueryError> {
         return Err(QueryError::InvalidRankStats);
     }
     let values: Vec<f64> = blob
-        .chunks_exact(8)
-        .map(|chunk| {
-            let bytes: [u8; 8] = chunk.try_into().expect("chunks_exact yields 8 bytes");
-            f64::from_le_bytes(bytes)
-        })
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|bytes| f64::from_le_bytes(*bytes))
         .collect();
     Ok(values.get(1..).unwrap_or(&[]).to_vec())
 }
