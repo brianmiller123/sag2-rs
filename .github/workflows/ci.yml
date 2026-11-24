@@ -87,10 +87,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The fixture is self-authored and dictionary-free, so it runs anywhere:
-      # `cargo test --offline -p sag2-core --test multilingual -- --nocapture`
+      # `cargo test --offline -p sag2-index --test multilingual -- --nocapture`
       # is the local form once the dependencies are cached.
       - name: multilingual fixture (word rate and R@10 table)
-        run: cargo test --locked -p sag2-core --test multilingual -- --nocapture
+        run: cargo test --locked -p sag2-index --test multilingual -- --nocapture
       # Japanese/Korean segmentation needs its runtime dictionary at run time,
       # but the feature itself must build with no dictionary present.
       # The feature is forwarded by sag2-index/sag2/sag2-cli, so building only
@@ -102,19 +102,46 @@ jobs:
           cargo build --locked -p sag2-cli --features lindera
 
   gates:
-    name: gates A-D (offline)
+    name: gates A-D
     runs-on: ubuntu-latest
     steps:
+      # The repository is checked out into sag2-rs and the reference into the
+      # sibling SAG-Benchmark, so `verify` reads ../SAG-Benchmark/sag2/scripts
+      # through its default path, exactly as on a developer machine.
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+        with:
+          path: sag2-rs
+          persist-credentials: false
+      # The reference is the commit golden/manifest.json certifies
+      # (.reference.commit); any other revision is a different contract.  An
+      # absent or empty value fails here, before anything is compared.
+      - name: read the certified reference commit from golden/manifest.json
+        id: reference
+        working-directory: sag2-rs
+        run: |
+          set -euo pipefail
+          commit=$(jq -er '.reference.commit' golden/manifest.json)
+          test -n "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: Zleap-AI/SAG-Benchmark
+          ref: ${{ steps.reference.outputs.commit }}
+          path: SAG-Benchmark
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
       - uses: Swatinem/rust-cache@v2
       - name: Gate A
+        working-directory: sag2-rs
         run: cargo run --locked -p sag2-cli -- verify --gate A --golden golden/
       - name: Gate B
+        working-directory: sag2-rs
         run: cargo run --locked -p sag2-cli -- verify --gate B --fixtures sortkeys,expansion --golden golden/
       - name: Gate C
+        working-directory: sag2-rs
         run: cargo run --locked -p sag2-cli -- verify --gate C --fixtures search --golden golden/
       - name: Gate D
+        working-directory: sag2-rs
         run: cargo run --locked -p sag2-cli -- verify --gate D --fixtures tokenizer,chunks,index --golden golden/
 
   bench-determinism:
@@ -330,8 +357,10 @@ jobs:
       # selectors and byte budget.  It rebuilds with `--source-dir`, replays the
       # reference read rows, re-runs the nine source-integrity probes and the
       # cross-query freshness probe.  `source_dir.py`, the cross-implementation
-      # run, is local-only: it imports the Python reference, which no job here
-      # has.  This step only replays the committed reference rows.
+      # run, is local-only: it imports the Python reference with its dependencies
+      # (`jieba`, `regex`, the compiled `sag_rank`), which no job installs; the
+      # `gates` job checks out only the reference's sources.  This step only
+      # replays the committed reference rows.
       - name: compare against the committed source_dir golden
         run: |
           python3 tools/differential/ci_check.py \

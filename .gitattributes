@@ -1,0 +1,8 @@
+# Keep every committed byte identical on every platform. A Windows runner's
+# core.autocrlf=true would otherwise rewrite these LF files to CRLF at checkout,
+# and some of them are digested or byte-compared (data/thai/words_th.txt,
+# data/dict.txt, golden/**, the bench fixtures).
+* text=auto eol=lf
+
+# The differential's deliberate CRLF sample: its line endings are what it tests.
+tools/differential/golden-source/sources/crlf.md -text
