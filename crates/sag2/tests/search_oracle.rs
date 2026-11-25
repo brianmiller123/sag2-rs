@@ -7,10 +7,12 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use sag2::{
-    search, Answer, BatchedJudge, Candidate, CorpusIndex, Hit, Judge, JudgeError, OracleJudge,
-    Payload, QueryMode, Response, SearchContext, SearchOptions, Transport,
+    search, Answer, BatchedJudge, Candidate, CorpusIndex, FatalReason, Hit, Judge, JudgeError,
+    OracleJudge, Payload, QueryMode, Response, SearchContext, SearchError, SearchOptions,
+    Transport, TransportKind,
 };
 use sag2_index::{Document, IndexOptions, Profile, RebuildPolicy};
 use sag2_json::Value;
@@ -209,6 +211,198 @@ impl Transport for Capture {
             failed_attempts: sag2_json::Object::new(),
         })
     }
+}
+
+/// Answers the first request through a [`Capture`] and fails every later one
+/// with the error it was built with.
+struct FailsAfterFirstRound {
+    answers: Capture,
+    requests: Mutex<usize>,
+    error: Mutex<Option<JudgeError>>,
+}
+
+impl FailsAfterFirstRound {
+    fn new(error: JudgeError) -> Self {
+        FailsAfterFirstRound {
+            answers: Capture::new(),
+            requests: Mutex::new(0),
+            error: Mutex::new(Some(error)),
+        }
+    }
+
+    /// Requests received so far.
+    fn requests(&self) -> usize {
+        *self.requests.lock().expect("request log")
+    }
+}
+
+impl Transport for FailsAfterFirstRound {
+    fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        let mut requests = self.requests.lock().expect("request log");
+        *requests += 1;
+        if *requests == 1 {
+            return self.answers.request(payload);
+        }
+        let mut error = self.error.lock().expect("error slot");
+        Err(error
+            .take()
+            .expect("search kept asking after the failing round"))
+    }
+}
+
+/// Runs a two-round search whose judge fails in the second round with
+/// `failure`, and returns the error `search` gave back.
+fn propagated_failure(index: &CorpusIndex, failure: JudgeError) -> JudgeError {
+    let judge = BatchedJudge::new(FailsAfterFirstRound::new(failure));
+    // Round one retrieves the two documents matching "Anchor".  Three
+    // expansion terms let its seed ("Anchor birthplace depicts the town.")
+    // reach documents that do not, so round two does call the judge.
+    let result = search(
+        index,
+        &judge,
+        "Anchor",
+        &SearchOptions {
+            candidate_k: 3,
+            seed_k: 1,
+            max_hops: 1,
+            expansion_term_limit: 3,
+            context: None,
+            query_mode: QueryMode::Lexical,
+        },
+    );
+    assert_eq!(
+        judge.transport().requests(),
+        2,
+        "the failure must be the second round, the last"
+    );
+    let Err(error) = result else {
+        panic!("search returned a result although a judge round failed");
+    };
+    let SearchError::Judge(error) = error else {
+        panic!("a failed judge round must be SearchError::Judge, got {error:?}");
+    };
+    error
+}
+
+/// A judge round that fails ends the search with the transport's error -
+/// variant and data unchanged - instead of a result built from the rounds
+/// that did succeed.
+#[test]
+fn a_failed_judge_round_fails_the_search_with_the_transport_error() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    /// The `Retry-After` the failing response carried.
+    const WAIT: Duration = Duration::from_secs(9);
+
+    let failure = JudgeError::ClientClosed { attempt: 7 };
+    let got = propagated_failure(&index, failure);
+    assert!(
+        matches!(got, JudgeError::ClientClosed { attempt: 7 }),
+        "search must return the transport's error unchanged, got {got:?}"
+    );
+
+    let failure = JudgeError::Retryable {
+        status: 503,
+        attempt: 4,
+        retry_after: Some(WAIT),
+    };
+    let got = propagated_failure(&index, failure);
+    assert!(
+        matches!(
+            got,
+            JudgeError::Retryable {
+                status: 503,
+                attempt: 4,
+                retry_after: Some(WAIT)
+            }
+        ),
+        "search must return the transport's error unchanged, got {got:?}"
+    );
+
+    let failure = JudgeError::Transport {
+        kind: TransportKind::Timeout,
+        attempt: 4,
+    };
+    let got = propagated_failure(&index, failure);
+    assert!(
+        matches!(
+            got,
+            JudgeError::Transport {
+                kind: TransportKind::Timeout,
+                attempt: 4
+            }
+        ),
+        "search must return the transport's error unchanged, got {got:?}"
+    );
+
+    let failure = JudgeError::Transport {
+        kind: TransportKind::Connection,
+        attempt: 3,
+    };
+    let got = propagated_failure(&index, failure);
+    assert!(
+        matches!(
+            got,
+            JudgeError::Transport {
+                kind: TransportKind::Connection,
+                attempt: 3
+            }
+        ),
+        "search must return the transport's error unchanged, got {got:?}"
+    );
+
+    let failure = JudgeError::Fatal {
+        reason: FatalReason::Status { status: 401 },
+    };
+    let got = propagated_failure(&index, failure);
+    assert!(
+        matches!(
+            got,
+            JudgeError::Fatal {
+                reason: FatalReason::Status { status: 401 }
+            }
+        ),
+        "search must return the transport's error unchanged, got {got:?}"
+    );
+
+    let failure = JudgeError::Fatal {
+        reason: FatalReason::UndecodableBody,
+    };
+    let got = propagated_failure(&index, failure);
+    assert!(
+        matches!(
+            got,
+            JudgeError::Fatal {
+                reason: FatalReason::UndecodableBody
+            }
+        ),
+        "search must return the transport's error unchanged, got {got:?}"
+    );
+
+    let failure = JudgeError::Cancelled;
+    let got = propagated_failure(&index, failure);
+    assert!(
+        matches!(got, JudgeError::Cancelled),
+        "search must return the transport's error unchanged, got {got:?}"
+    );
+}
+
+/// The model a caller names is the model the request bytes carry; `new` keeps
+/// the fixtures' name, which Gate C pins byte for byte.
+#[test]
+fn with_model_names_the_model_in_the_request() {
+    let judge = BatchedJudge::with_model(Capture::new(), "typesafe/jev-1.13");
+    let candidates = vec![candidate(
+        1,
+        "Anchor",
+        "Anchor birthplace depicts the town.",
+    )];
+    judge
+        .score("Anchor", &candidates, &[], None)
+        .expect("score");
+    let sent = judge.transport().payloads.lock().expect("payload log")[0].clone();
+    let request: serde_json::Value = serde_json::from_slice(&sent).expect("request JSON");
+    assert_eq!(request["model"], "typesafe/jev-1.13");
 }
 
 #[test]
