@@ -205,7 +205,11 @@ impl std::fmt::Display for JudgeError {
                     "judge request attempt {attempt} got HTTP 499: the client closed"
                 )
             }
-            JudgeError::Retryable { status, attempt, retry_after } => {
+            JudgeError::Retryable {
+                status,
+                attempt,
+                retry_after,
+            } => {
                 write!(
                     formatter,
                     "judge request attempt {attempt} got HTTP {status}, a retryable status"
