@@ -1721,6 +1721,36 @@ mod tests {
         let one = retrieve(&none, 1, None);
         let required = retrieve(&none, 100, Some("bridge"));
 
+        // Three keys besides the original: the excluded set, the limit and the
+        // required term are each part of the key.  So no later call shares the
+        // first call's key, and each ranking is stored under its own.
+        let first_key = RankRequest::new(expression, &none, 100).key(None);
+        let excluded_request = RankRequest::new(expression, &excluded, 100);
+        let limit_request = RankRequest::new(expression, &none, 1);
+        let term_request = RankRequest::new(expression, &none, 100);
+        let later_keys = [
+            ("the excluded set", excluded_request.key(None)),
+            ("the limit", limit_request.key(None)),
+            ("the required term", term_request.key(Some("bridge"))),
+        ];
+        for (part, key) in &later_keys {
+            assert!(
+                *key != first_key,
+                "{part} is part of the key: this call's key differs from the first call's"
+            );
+        }
+        let keys = [
+            first_key,
+            excluded_request.key(None),
+            limit_request.key(None),
+            term_request.key(Some("bridge")),
+        ];
+        let stored = {
+            let inner = pool.shared.lock();
+            keys.iter().all(|key| inner.cache.peek(key).is_some())
+        };
+        assert!(stored, "each ranking is stored under its own key");
+
         // Two hits — the repeated call and the one after the mutation — and
         // four misses: `_query_cache_misses == 4`.
         assert_eq!(
@@ -1741,24 +1771,6 @@ mod tests {
             "the required term keeps only the rows that match it"
         );
         assert!(required.iter().all(|hit| mentions(hit, "bridge")));
-
-        // Three keys besides the original: the excluded set, the limit and the
-        // required term are each part of the key.
-        let original_request = RankRequest::new(expression, &none, 100);
-        let excluded_request = RankRequest::new(expression, &excluded, 100);
-        let limit_request = RankRequest::new(expression, &none, 1);
-        let term_request = RankRequest::new(expression, &none, 100);
-        let keys = [
-            original_request.key(None),
-            excluded_request.key(None),
-            limit_request.key(None),
-            term_request.key(Some("bridge")),
-        ];
-        let inner = pool.shared.lock();
-        assert!(
-            keys.iter().all(|key| inner.cache.peek(key).is_some()),
-            "each ranking is stored under its own key"
-        );
     }
 
     /// `test_query_cache_evicts_least_recently_used_entry`
