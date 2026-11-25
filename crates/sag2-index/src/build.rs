@@ -1555,6 +1555,91 @@ mod tests {
     }
 
     #[test]
+    fn a_contentless_duplicate_leaves_no_source_file_chunk_or_statistics() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let first = "# Guide\n\nAlice Paul birthplace.";
+        let second = "# Manual\n\nBob Smith bridge target.";
+        fs::write(directory.path().join("dsid_1__Guide.md"), first).expect("write source");
+        fs::write(directory.path().join("dsid_2__Manual.md"), second).expect("write source");
+        fs::write(directory.path().join("dsid_3__Guide.md"), first).expect("write source");
+        // The third row repeats the first — the same stripped title over the
+        // same file bytes — under another path and `idx`.
+        let corpus = [
+            Document {
+                title: "Guide",
+                text: "ignored",
+                path: Some("dsid_1__Guide.md"),
+                idx: DocumentIdx::Text("dsid_1"),
+            },
+            Document {
+                title: "Manual",
+                text: "ignored",
+                path: Some("dsid_2__Manual.md"),
+                idx: DocumentIdx::Text("dsid_2"),
+            },
+            Document {
+                title: "  Guide ",
+                text: "ignored",
+                path: Some("dsid_3__Guide.md"),
+                idx: DocumentIdx::Text("dsid_3"),
+            },
+        ];
+        let path = directory.path().join("index.sqlite");
+        let options = IndexOptions {
+            chunk_chars: 512,
+            index_workers: 1,
+            source_dir: Some(directory.path().to_owned()),
+            profile: Profile::Sag2ZhV1,
+            dictionary_dir: None,
+            rebuild: RebuildPolicy::Always,
+            force: false,
+        };
+        let statistics =
+            build(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None).expect("build");
+
+        // The index holds the two distinct documents only: the duplicate
+        // leaves no chunk and no `source_files` row, and its gap stays.
+        assert_eq!(statistics.total, 2);
+        assert_eq!(statistics.document_count, 2);
+        let db = Connection::open(&path).expect("open");
+        let chunks: Vec<(i64, String)> = db
+            .prepare("SELECT document_id, source_id FROM chunks ORDER BY id")
+            .expect("statement")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("values");
+        assert_eq!(chunks, [(1, "dsid".to_owned()), (2, "dsid".to_owned())]);
+        let sources: Vec<(i64, String, String)> = db
+            .prepare("SELECT document_id, path, sha256 FROM source_files ORDER BY document_id")
+            .expect("statement")
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("values");
+        assert_eq!(
+            sources,
+            [
+                (
+                    1,
+                    "dsid_1__Guide.md".to_owned(),
+                    sha256_hex(first.as_bytes())
+                ),
+                (
+                    2,
+                    "dsid_2__Manual.md".to_owned(),
+                    sha256_hex(second.as_bytes())
+                ),
+            ]
+        );
+
+        // The statistics cover the deduplicated corpus too: two rows, so a
+        // term of one of them has idf 1 + ln(3/2), not 1 + ln(4/3).
+        let idf = |rows: f64| 1.0 + (3.0 / (1.0 + rows)).ln();
+        assert!((statistics.diversity_idf["alice"] - idf(1.0)).abs() < 1e-12);
+    }
+
+    #[test]
     fn index_workers_do_not_change_the_built_rows() {
         let directory = tempfile::tempdir().expect("temp dir");
         // Distinct rows, so the dedup path stays out of the way.
