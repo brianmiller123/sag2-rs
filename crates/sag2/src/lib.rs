@@ -117,8 +117,11 @@ pub use search::{
 #[cfg(feature = "async")]
 pub use async_index::{AsyncError, AsyncIndex};
 
-/// The judge model the reference client is constructed with
-/// (`tests/test_sag2.py:35`: `"jev-latest"`).
+/// The model name recorded in the fixtures (`tests/test_sag2.py:35`:
+/// `"jev-latest"`), which [`BatchedJudge::new`] sends.  It is not a reference
+/// default: the reference takes the model as a constructor argument
+/// (`sag2.py:757-764`) and its README documents `JEV_MODEL=typesafe/jev-1.13`.
+/// A real transport is built with [`BatchedJudge::with_model`].
 pub const DEFAULT_MODEL: &str = "jev-latest";
 
 /// `sag2.py:935-940` default candidate count (`candidate_k`).

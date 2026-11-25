@@ -338,6 +338,18 @@ fn a_failed_judge_round_fails_the_search_with_the_transport_error() {
     );
 }
 
+/// The model a caller names is the model the request bytes carry; `new` keeps
+/// the fixtures' name, which Gate C pins byte for byte.
+#[test]
+fn with_model_names_the_model_in_the_request() {
+    let judge = BatchedJudge::with_model(Capture::new(), "typesafe/jev-1.13");
+    let candidates = vec![candidate(1, "Anchor", "Anchor birthplace depicts the town.")];
+    judge.score("Anchor", &candidates, &[], None).expect("score");
+    let sent = judge.transport().payloads.lock().expect("payload log")[0].clone();
+    let request: serde_json::Value = serde_json::from_slice(&sent).expect("request JSON");
+    assert_eq!(request["model"], "typesafe/jev-1.13");
+}
+
 #[test]
 fn context_state_uses_the_history_branches_in_reference_order() {
     let judge = BatchedJudge::new(Capture::new());

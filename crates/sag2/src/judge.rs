@@ -450,11 +450,19 @@ pub struct BatchedJudge<T: Transport> {
 #[cfg(feature = "tiktoken")]
 impl<T: Transport> BatchedJudge<T> {
     /// Wrap `transport` with the reference payload builder and the embedded
-    /// `o200k_base` tokenizer.
+    /// `o200k_base` tokenizer, sending [`DEFAULT_MODEL`] as the model.
     pub fn new(transport: T) -> Self {
+        Self::with_model(transport, DEFAULT_MODEL)
+    }
+
+    /// [`new`](Self::new) for a real transport: `model` is the name every
+    /// request carries, as in the reference, where the model is a required
+    /// constructor argument (`sag2.py:757-764`).  [`DEFAULT_MODEL`] is the
+    /// name the fixtures recorded, not a reference default.
+    pub fn with_model(transport: T, model: impl Into<String>) -> Self {
         BatchedJudge {
             transport,
-            model: DEFAULT_MODEL.to_owned(),
+            model: model.into(),
             encoding: Mutex::new(
                 tiktoken_rs::o200k_base().expect("the embedded o200k_base asset is valid"),
             ),
