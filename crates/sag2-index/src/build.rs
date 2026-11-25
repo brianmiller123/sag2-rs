@@ -1071,7 +1071,9 @@ fn full_doc_digest(title: &str, text: &str) -> [u8; 16] {
         .chain_update(b"\n")
         .chain_update(text.as_bytes())
         .finalize();
-    digest[..16].try_into().expect("a 16-byte prefix of a 32-byte digest")
+    digest[..16]
+        .try_into()
+        .expect("a 16-byte prefix of a 32-byte digest")
 }
 
 fn py_strip(text: &str) -> &str {
