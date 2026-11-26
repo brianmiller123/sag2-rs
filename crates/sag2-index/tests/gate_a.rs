@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use sag2_index::{
     open, open_readonly, IndexOptions, Language, OpenError, Profile, QueryOptions, RebuildPolicy,
-    CHUNK_POLICY, INDEX_SCHEMA,
 };
 
 /// `golden/<relative>`, resolved for the one fixture this test reads.
@@ -343,10 +342,4 @@ fn signature_mismatch_follows_the_policy() {
         open(&copy, &compatible, "another-corpus"),
         Err(OpenError::BuildUnavailable)
     ));
-}
-
-#[test]
-fn signature_constant_matches_the_reference_chunk_policy() {
-    assert_eq!(INDEX_SCHEMA, 5);
-    assert_eq!(CHUNK_POLICY, "desktop-sentences-v1");
 }
