@@ -413,8 +413,9 @@ cell carries all three, so every `ci_check` run exercises the reader on them.
    the port's real counts could split.  The question lists are compared as one
    ordered union, and the recorded `batches` sizes are not compared.
 3. **The 32000/64000-token budget errors.** They depend on real token counts
-   and cannot trigger here.  Gate C-2 and the batched-judge unit tests cover
-   the budgets.
+   and cannot trigger here.  Gate C-2 compares no split; the boundaries are
+   pinned by `crates/sag2/tests/judge_budget.rs` (32000/32001, 64000/64001,
+   a multi-request round).
 4. **Nothing else in the state.** `state` itself, every question (including
    whether it carries `candidate_heading`), every score, the trace and the
    final ranking are compared byte for byte.
