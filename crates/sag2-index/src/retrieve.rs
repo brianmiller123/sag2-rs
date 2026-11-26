@@ -5,8 +5,9 @@
 //! itself part of the contract (`MATERIALIZED` and `+rowid` are load-bearing).
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -196,6 +197,23 @@ pub enum QueryError {
         /// The document the retrieval asked for.
         document_id: i64,
     },
+    /// The index names a source location the reader refuses.
+    ///
+    /// `source_files.path` is confined to the source tree: the value must be
+    /// relative, without a `..` component, and it must name a regular file.
+    /// The reference joins the value with `Path.__truediv__` (`sag2.py:543`),
+    /// so an absolute value replaces the tree and a `..` walks out of it: an
+    /// index from someone else could make `search` read any file, serve one
+    /// whose digest it records, or tell whether another exists and what it
+    /// holds.  The refusal comes before any filesystem access, so it answers
+    /// none of that.  A symlinked file stays readable exactly as the builder
+    /// reads it at build time: read-time equals build-time.  This is a
+    /// documented divergence from the reference (`tools/differential/README.md`).
+    SourcePath {
+        /// The location the index names: the source tree joined with the
+        /// stored value.
+        path: PathBuf,
+    },
     /// A contentless index's source file could not be read — deleted, moved, or
     /// unreadable (`path.read_bytes()`, `sag2.py:544`).
     SourceIo {
@@ -326,6 +344,13 @@ impl std::fmt::Display for QueryError {
                 formatter,
                 "source_files has no row for document {document_id}; the index cannot \
                  rebuild this chunk's text"
+            ),
+            QueryError::SourcePath { path } => write!(
+                formatter,
+                "refusing to read {}: the index names a source outside the source tree \
+                 or one that is not a regular file; rebuild the index from sources \
+                 inside the tree",
+                path.display()
             ),
             QueryError::SourceIo { path, error } => write!(
                 formatter,
@@ -650,13 +675,11 @@ impl<'a> Materializer<'a> {
         let root = self
             .source_dir
             .expect("a contentless materializer has a source directory");
-        // Python's `Path.__truediv__`: an absolute `path` replaces the source
-        // directory instead of appending to it (`sag2.py:543`).
-        let path = root.join(relative);
-        let bytes = fs::read(&path).map_err(|error| QueryError::SourceIo {
-            path: path.clone(),
-            error,
-        })?;
+        let path = root.join(&relative);
+        if !confined_to_tree(&relative) {
+            return Err(QueryError::SourcePath { path });
+        }
+        let bytes = read_source(&path)?;
         #[cfg(test)]
         {
             self.reads += 1;
@@ -674,6 +697,55 @@ impl<'a> Materializer<'a> {
         self.characters.extend(text.chars());
         Ok(())
     }
+}
+
+/// Whether a `source_files.path` value stays inside the source tree by its own
+/// components: not empty, and no prefix, root or `..` component.  `.` and the
+/// ordinary components resolve inside the tree whatever surrounds it.
+fn confined_to_tree(relative: &str) -> bool {
+    !relative.is_empty()
+        && Path::new(relative)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
+/// The most a source read reserves up front, whatever the file announces.
+const SOURCE_RESERVE_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// Read a source file without trusting its announced length.
+///
+/// Anything but a regular file is [`QueryError::SourcePath`] before a byte is
+/// read: a directory, a device or a FIFO announces no length to bound the read
+/// and can return data without end.  A symlink to a regular file is read
+/// through, exactly as the builder reads it at build time.  At most the
+/// announced length plus one byte is read; a file whose length changed between
+/// the metadata call and the read is [`QueryError::SourceChanged`], like one
+/// whose digest moved.
+fn read_source(path: &Path) -> Result<Vec<u8>, QueryError> {
+    let unreadable = |error| QueryError::SourceIo {
+        path: path.to_path_buf(),
+        error,
+    };
+    let file = File::open(path).map_err(unreadable)?;
+    let metadata = file.metadata().map_err(unreadable)?;
+    if !metadata.file_type().is_file() {
+        return Err(QueryError::SourcePath {
+            path: path.to_path_buf(),
+        });
+    }
+    let announced = metadata.len();
+    // Reserve what the file announces, as `fs::read` does, but never trust a
+    // size beyond what a document has: the digest is checked only afterwards.
+    let mut bytes = Vec::with_capacity(announced.min(SOURCE_RESERVE_LIMIT) as usize);
+    file.take(announced.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() as u64 != announced {
+        return Err(QueryError::SourceChanged {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(bytes)
 }
 
 /// The chunk body a contentless row's spans select from one document's code

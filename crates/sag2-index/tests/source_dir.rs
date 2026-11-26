@@ -157,38 +157,94 @@ fn a_non_utf8_source_with_a_matching_digest_is_refused() {
     }
 }
 
+/// Point the fixture's single document at `relative`, recording the digest of
+/// `served` — the text a reader that followed the row would materialise — and
+/// return the error `retrieve` reports with the tree it resolved.
+fn refusal_at(fixture: &Fixture, relative: &str, served: &str) -> (QueryError, PathBuf) {
+    rewrite(
+        &fixture.index,
+        "UPDATE source_files SET path = ?1, sha256 = ?2 WHERE document_id = 1",
+        &[&relative, &sha256_hex(served.as_bytes())],
+    );
+    let index = open(&fixture.index, Some(&fixture.tree)).expect("open");
+    let root = index
+        .source_dir()
+        .expect("a contentless handle has a tree")
+        .to_path_buf();
+    let error = retrieve(&index, "alpha").expect_err("the row's source must not be served");
+    (error, root)
+}
+
+/// Whether `error` is the refusal of `root / relative`, the location the row
+/// names.
+fn is_source_path(error: &QueryError, root: &Path, relative: &str) -> bool {
+    matches!(error, QueryError::SourcePath { path } if *path == root.join(relative))
+}
+
+fn utf8(path: &Path) -> String {
+    path.to_str().expect("utf-8 path").to_owned()
+}
+
 #[test]
-fn an_absolute_source_path_overrides_the_tree() {
+fn an_absolute_source_path_is_refused_not_read() {
     let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
     let elsewhere = fixture._directory.path().join("elsewhere");
     fs::create_dir_all(&elsewhere).expect("dir");
+    // A reader that followed the row would serve this file: its digest is the
+    // row's own.
     let absolute = elsewhere.join("absolute.txt");
     fs::write(&absolute, "Absolute gamma delta.").expect("write");
-    let documents = [Document {
-        title: "Absolute",
-        text: "",
-        path: Some(absolute.to_str().expect("utf-8 path")),
-        idx: DocumentIdx::Absent,
-    }];
-    CorpusIndex::open(
-        &fixture.index,
-        &documents,
-        "absolute-fixture",
-        IndexOptions {
-            source_dir: Some(fixture.tree.clone()),
-            rebuild: RebuildPolicy::Always,
-            ..IndexOptions::default()
-        },
-    )
-    .expect("build with an absolute row path");
-    // A *wrong* tree proves the absolute `source_files.path` wins, exactly as
-    // Python's `Path.__truediv__` does (`sag2.py:543`).
-    let wrong = fixture._directory.path().join("wrong");
-    fs::create_dir_all(&wrong).expect("dir");
-    let index = open(&fixture.index, Some(&wrong)).expect("open");
-    let hits = retrieve(&index, "absolute").expect("retrieve");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].content, "Absolute gamma delta.");
+    let (error, root) = refusal_at(&fixture, &utf8(&absolute), "Absolute gamma delta.");
+    assert!(
+        is_source_path(&error, &root, &utf8(&absolute)),
+        "expected SourcePath for {}, got {error}",
+        absolute.display()
+    );
+
+    // The refusal is decided on the row's value alone: a location that does
+    // not exist is refused the same way, not reported as missing.
+    let missing = elsewhere.join("missing.txt");
+    let (error, _) = refusal_at(&fixture, &utf8(&missing), "");
+    assert!(
+        matches!(&error, QueryError::SourcePath { path } if *path == missing),
+        "expected SourcePath for {}, got {error}",
+        missing.display()
+    );
+}
+
+#[test]
+fn a_parent_component_is_refused_not_resolved() {
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    let outside = fixture._directory.path().join("outside.txt");
+    fs::write(&outside, "Outside gamma delta.").expect("write");
+    fs::create_dir_all(fixture.tree.join("nested")).expect("dir");
+    // `..` is refused by the row's own components, whether it leaves the tree
+    // or only climbs out and back in.
+    for (relative, served) in [
+        ("../outside.txt", "Outside gamma delta."),
+        ("nested/../alpha.txt", "Alpha beta."),
+    ] {
+        let (error, root) = refusal_at(&fixture, relative, served);
+        assert!(
+            is_source_path(&error, &root, relative),
+            "expected SourcePath for {relative:?}, got {error}"
+        );
+    }
+}
+
+#[test]
+fn a_directory_named_as_a_source_is_refused_not_read() {
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    fs::create_dir_all(fixture.tree.join("subdir")).expect("dir");
+    // The tree itself (`.`) and the empty value resolve to a directory as
+    // well.
+    for relative in ["subdir", ".", ""] {
+        let (error, root) = refusal_at(&fixture, relative, "");
+        assert!(
+            is_source_path(&error, &root, relative),
+            "expected SourcePath for {relative:?}, got {error}"
+        );
+    }
 }
 
 #[test]
