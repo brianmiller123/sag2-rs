@@ -105,11 +105,12 @@ target/release/sag2-bench build \
 The job runs the built binary directly rather than `cargo run`, so cargo's
 `Finished`/`Running` chatter cannot land in the captured TSV: stdout is the
 table, stderr is the harness's own `index:`/`DETERMINISM:` lines, and both
-files are uploaded. It compares the TSV against `golden/synthetic-2000.tsv`:
-the header lines the golden lists, and its deterministic metric rows. The job
-passes only when the run prints `DETERMINISM: OK` (the harness already exits
-`3` when a rebuild disagrees with its own warmup) **and** every gated row
-matches the golden:
+files are uploaded. `tools/ci/compare_bench.py` compares the TSV against
+`golden/synthetic-2000.tsv`: the header lines the golden lists, and its
+deterministic metric rows. Its suite is `python3 tools/ci/test_compare_bench.py`
+(no build needed). The job passes only when the run prints `DETERMINISM: OK`
+(the harness already exits `3` when a rebuild disagrees with its own warmup)
+**and** every gated row matches the golden:
 
 | metric | repeat | golden |
 |---|---|---|
@@ -185,10 +186,10 @@ document (`wall_ms`, `documents`, `chunks`, `freq_keys`, `index_bytes`,
 line. The golden is therefore a subset of the tool's own TSV with exactly one
 table: a hand-written comment inside it is reported as a missing header line,
 and a stale table concatenated after a fresh one fails instead of winning
-last-write. A new metric in the emitter therefore needs the job's `known` list
-updated in the same commit (it sits in the `awk` program); until then the job
-reports the row as unexpected rather than quietly widening what the artifact
-may contain.
+last-write. A new metric in the emitter therefore needs the comparator's
+`KNOWN_METRICS` (`tools/ci/compare_bench.py`) updated in the same commit; until
+then the job reports the row as unexpected rather than quietly widening what
+the artifact may contain.
 
 **Ubuntu-only, deliberately.** The job runs on `ubuntu-latest` alone: the
 artifact's `index_bytes` has only been measured on Linux, macOS and Windows
