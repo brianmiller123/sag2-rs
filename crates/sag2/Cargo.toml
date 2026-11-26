@@ -16,7 +16,7 @@ default = ["tiktoken"]
 # 32000/64000-token packing).  Without it only a custom `Judge` can score.
 tiktoken = ["dep:tiktoken-rs"]
 # Async wrappers (`AsyncIndex`, `async_search`) on tokio's blocking pool.
-async = ["dep:tokio", "dep:futures-core"]
+async = ["dep:tokio"]
 # Japanese/Korean runtime-dictionary segmentation (needs Rust 1.88).
 lindera = ["sag2-index/lindera"]
 
@@ -31,9 +31,9 @@ tiktoken-rs = { version = "0.6", optional = true }
 # `spawn_blocking` and the bounded-concurrency `Semaphore` are all the async
 # feature uses; no reactor, no executor and no I/O driver.
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
-futures-core = { version = "0.3", optional = true }
 
 [dev-dependencies]
+futures-core = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync"] }
 
