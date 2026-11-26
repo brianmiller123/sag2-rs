@@ -361,6 +361,19 @@ impl QueryCache {
     }
 }
 
+#[cfg(test)]
+impl QueryCache {
+    /// The ranking stored for `key`, read without the recency update
+    /// [`get`](Self::get) performs on a hit (`#[cfg(test)]`).
+    ///
+    /// A test that inspects the cache between two calls must not make the
+    /// entry it finds young again: the eviction it is about to observe would
+    /// no longer fall on the least recently used entry.
+    fn peek(&self, key: &RankKey) -> Option<&Arc<Ranked>> {
+        self.entries.get(key).map(|entry| &entry.value)
+    }
+}
+
 /// The two points a test can inject an interleaving at (`#[cfg(test)]`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1311,7 +1324,7 @@ mod tests {
 
     use super::{label, QueryCache, QueryOptions, QueryPool, Ranked, Seam, SharedQuery};
     use crate::open::OpenError;
-    use crate::retrieve::{QueryError, RankKey, RankRequest, RankedRow};
+    use crate::retrieve::{Hit, QueryError, RankKey, RankRequest, RankedRow};
     use crate::{
         CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, PruningDecision, RebuildPolicy,
     };
@@ -1611,6 +1624,194 @@ mod tests {
         let mut store_nothing = QueryCache::new(0);
         store_nothing.put(second, value(2.0));
         assert!(store_nothing.entries.is_empty() && store_nothing.slots.is_empty());
+    }
+
+    /// A built index over four documents — two about an anchor, two about a
+    /// bridge, one chunk each — returning its path.  `"anchor" OR "bridge"`
+    /// ranks four rows, and only the two bridge rows contain `bridge`.
+    fn anchor_bridge_index(directory: &tempfile::TempDir) -> PathBuf {
+        let path = directory.path().join("anchor-bridge.sqlite");
+        let documents = [
+            ("Anchor north", "the anchor rests on the north bank"),
+            ("Anchor south", "the anchor rests on the south bank"),
+            ("Bridge east", "the bridge crosses the river to the east"),
+            ("Bridge west", "the bridge crosses the river to the west"),
+        ];
+        let corpus: Vec<Document> = documents
+            .into_iter()
+            .map(|(title, text)| Document {
+                title,
+                text,
+                path: None,
+                idx: DocumentIdx::Absent,
+            })
+            .collect();
+        CorpusIndex::open(
+            &path,
+            &corpus,
+            "fixture",
+            IndexOptions {
+                profile: Profile::Sag2ZhV1,
+                rebuild: RebuildPolicy::Always,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the fixture index");
+        path
+    }
+
+    /// [`QueryPool::retrieve`], plus whether the ranking came from the cache.
+    ///
+    /// The reference counts a hit where it looks the key up (`if key in
+    /// self._query_cache`, `sag2.py:492`); the port keeps no counter, so this
+    /// reads what is stored for the key around the call.  A hit leaves that
+    /// ranking in place; a miss stores a newly computed one.
+    fn retrieve_reporting_a_hit(
+        pool: &QueryPool,
+        request: &RankRequest,
+        term: Option<&str>,
+    ) -> (Vec<Hit>, bool) {
+        let key = request.key(term);
+        let before = pool.shared.lock().cache.peek(&key).cloned();
+        let hits = pool.retrieve(request, term).expect("the retrieval runs");
+        let after = pool.shared.lock().cache.peek(&key).cloned();
+        let from_cache = match (before, after) {
+            (Some(before), Some(after)) => Arc::ptr_eq(&before, &after),
+            _ => false,
+        };
+        (hits, from_cache)
+    }
+
+    /// `"bridge" in (row["title"] + row["content"]).lower()`: the reference's
+    /// check that a hit matches the required term.
+    fn mentions(hit: &Hit, term: &str) -> bool {
+        let text = format!("{}{}", hit.title, hit.content).to_lowercase();
+        text.contains(term)
+    }
+
+    /// `test_query_cache_preserves_filters_limit_and_only_stores_ids_and_scores`
+    /// (`SAG-Benchmark/sag2/tests/test_sag2.py:176-197`).
+    #[test]
+    fn cache_key_preserves_excluded_limit_and_required_term() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = anchor_bridge_index(&directory);
+        let pool = pool(&path, QueryOptions::default());
+        let expression = "\"anchor\" OR \"bridge\"";
+        let none = BTreeSet::new();
+        // `_query_cache_hits` / `_query_cache_misses`, per call: whether the
+        // cache served the ranking.
+        let mut from_cache = Vec::new();
+        let mut retrieve = |excluded: &BTreeSet<i64>, limit: usize, term: Option<&str>| {
+            let request = RankRequest::new(expression, excluded, limit);
+            let (hits, cached) = retrieve_reporting_a_hit(&pool, &request, term);
+            from_cache.push(cached);
+            hits
+        };
+
+        let mut original = retrieve(&none, 100, None);
+        assert_eq!(retrieve(&none, 100, None), original);
+
+        // Only `(id, score)` rows are cached — the reference's `isinstance`
+        // check — so the hits are the caller's to change.
+        original[0].title = "mutated caller result".to_owned();
+        let after_mutation = retrieve(&none, 100, None);
+
+        let excluded = BTreeSet::from([original[0].id]);
+        let without = retrieve(&excluded, 100, None);
+        let one = retrieve(&none, 1, None);
+        let required = retrieve(&none, 100, Some("bridge"));
+
+        // Three keys besides the original: the excluded set, the limit and the
+        // required term are each part of the key.  So no later call shares the
+        // first call's key, and each ranking is stored under its own.
+        let first_key = RankRequest::new(expression, &none, 100).key(None);
+        let excluded_request = RankRequest::new(expression, &excluded, 100);
+        let limit_request = RankRequest::new(expression, &none, 1);
+        let term_request = RankRequest::new(expression, &none, 100);
+        let later_keys = [
+            ("the excluded set", excluded_request.key(None)),
+            ("the limit", limit_request.key(None)),
+            ("the required term", term_request.key(Some("bridge"))),
+        ];
+        for (part, key) in &later_keys {
+            assert!(
+                *key != first_key,
+                "{part} is part of the key: this call's key differs from the first call's"
+            );
+        }
+        let keys = [
+            first_key,
+            excluded_request.key(None),
+            limit_request.key(None),
+            term_request.key(Some("bridge")),
+        ];
+        let stored = {
+            let inner = pool.shared.lock();
+            keys.iter().all(|key| inner.cache.peek(key).is_some())
+        };
+        assert!(stored, "each ranking is stored under its own key");
+
+        // Two hits — the repeated call and the one after the mutation — and
+        // four misses: `_query_cache_misses == 4`.
+        assert_eq!(
+            from_cache,
+            [false, true, true, false, false, false],
+            "only a repeated call is served from the cache"
+        );
+
+        assert_ne!(after_mutation[0].title, "mutated caller result");
+        assert!(!without.is_empty(), "the other rows remain");
+        assert!(
+            without.iter().all(|hit| !excluded.contains(&hit.id)),
+            "the excluded id is absent"
+        );
+        assert_eq!(one.len(), 1);
+        assert!(
+            required.len() < original.len(),
+            "the required term keeps only the rows that match it"
+        );
+        assert!(required.iter().all(|hit| mentions(hit, "bridge")));
+    }
+
+    /// `test_query_cache_evicts_least_recently_used_entry`
+    /// (`SAG-Benchmark/sag2/tests/test_sag2.py:225-235`).
+    #[test]
+    fn least_recently_used_entry_is_evicted() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = anchor_bridge_index(&directory);
+        // `monkeypatch.setattr(sag2, "QUERY_CACHE_ENTRIES", 2)`.
+        let pool = pool(
+            &path,
+            QueryOptions {
+                workers: 1,
+                cache_entries: 2,
+                source_dir: None,
+            },
+        );
+        let expression = "\"anchor\"";
+        let none = BTreeSet::new();
+        let mut from_cache = Vec::new();
+        let mut retrieve = |limit: usize| {
+            let request = RankRequest::new(expression, &none, limit);
+            let (_, cached) = retrieve_reporting_a_hit(&pool, &request, None);
+            from_cache.push(cached);
+        };
+
+        for limit in [1, 2, 1, 3] {
+            retrieve(limit);
+        }
+        // Limits 1 and 3 are the entries left — the next call for each is a
+        // hit — and 2 is gone: inserting 3 evicted it, because the third call
+        // had made 1 the more recently used of the two.
+        retrieve(1);
+        retrieve(3);
+        retrieve(2);
+        // One hit inside the loop, two more for 1 and 3, and four misses.
+        assert_eq!(
+            from_cache,
+            [false, false, true, false, true, true, false],
+            "limit 2 was evicted; `_query_cache_misses == 4`"
+        );
     }
 
     /// A second pool over `path`, opened fresh: its values were never subject
