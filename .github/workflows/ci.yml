@@ -183,141 +183,16 @@ jobs:
           # Echo both streams into the step log; the captured files stay separate.
           cat "$out/build.tsv" "$out/build.err"
           exit "$status"
-      # Only machine-independent values are gated: the DETERMINISM verdict and
-      # the counts/bytes in the golden. wall_ms and rss_* stay in the artifact,
-      # never compared. `# index_workers` is deliberately absent from the
-      # golden because it follows the runner's core count.
-      #
-      # The comparison fails closed on the capture's container as well as its
-      # values: a duplicate metric row, a second table, a line that is neither a
-      # `#` header nor a tab-separated `metric<TAB>repeat<TAB>value` row (fields
-      # are split on tabs only, so a space-separated row is malformed), and a
-      # metric name the emitter does not document are all failures, each
-      # printing the line.
+      # The gate's comparator and its rules are `tools/ci/compare_bench.py`; its
+      # suite is `python3 tools/ci/test_compare_bench.py`.
       - name: compare against the checked-in golden
         run: |
           set -euo pipefail
           golden=crates/sag2-bench/golden/synthetic-2000.tsv
           actual="$RUNNER_TEMP/bench-determinism/build.tsv"
           log="$RUNNER_TEMP/bench-determinism/build.err"
-          test -s "$actual" || {
-            echo "GOLDEN: FAIL - no TSV captured at $actual"
-            echo "The run must print exactly one table to stdout; the reference is"
-            echo "$golden (see crates/sag2-bench/README.md, 'CI determinism gate')."
-            exit 1
-          }
-          if ! grep -q '^DETERMINISM: OK' "$log"; then
-            echo "MISSING: DETERMINISM: OK (verdict in build.err)"
-            echo "GOLDEN: FAIL - compared against $golden"
-            exit 1
-          fi
-          awk -v golden_path="$golden" -v actual_path="$actual" '
-            BEGIN {
-              # Tab-only field splitting: the documented row shape is
-              # metric<TAB>repeat<TAB>value, so a space-separated row has NF 1
-              # and is reported as malformed instead of read as a metric.
-              FS = "\t"
-              n = split("wall_ms documents chunks freq_keys index_bytes rss_peak_kib rss_hwm_growth_kib", names, " ")
-              for (i = 1; i <= n; i++) known[names[i]] = 1
-            }
-            # File 1: the golden. Exactly one table, unique keys, known shapes.
-            FNR == NR {
-              if ($0 == "") next
-              if ($0 == "metric\trepeat\tvalue") { gtable++; next }
-              if ($0 ~ /^#/) { gheader[++gnh] = $0; next }
-              if (NF != 3 || $1 == "" || $2 == "") {
-                printf "GOLDEN malformed line (tab-separated metric<TAB>repeat<TAB>value required): %s\n", $0
-                bad = 1
-                next
-              }
-              key = $1 "\t" $2
-              if (key in want) {
-                printf "GOLDEN duplicate metric row: %s\n", key
-                bad = 1
-                next
-              }
-              want[key] = $3
-              gkey[++gnk] = key
-              next
-            }
-            # File 2: the captured run. Must be exactly one table.
-            {
-              if ($0 == "") next
-              if ($0 == "metric\trepeat\tvalue") { tables++; next }
-              if ($0 ~ /^#/) {
-                if ($0 in seen_header) {
-                  printf "DUPLICATE header line: %s\n", $0
-                  failed = 1
-                }
-                seen_header[$0] = 1
-                hlines++
-                next
-              }
-              if (NF != 3 || $1 == "" || $2 == "") {
-                printf "UNEXPECTED line (not a # header or a tab-separated metric<TAB>repeat<TAB>value row; the tool emits tabs, not spaces): %s\n", $0
-                failed = 1
-                next
-              }
-              key = $1 "\t" $2
-              if (key in act) {
-                printf "DUPLICATE metric row: %s\n", key
-                failed = 1
-                next
-              }
-              act[key] = $3
-              metric_of[key] = $1
-              line_of[key] = $0
-              akey[++ank] = key
-              next
-            }
-            END {
-              failed = failed || bad
-              if (gtable != 1) {
-                printf "GOLDEN: %d column headers (expected exactly 1)\n", gtable
-                failed = 1
-              }
-              if (tables != 1) {
-                printf "TABLE COUNT: %d column headers (expected exactly 1; a second table is rejected)\n", tables
-                failed = 1
-              }
-              for (i = 1; i <= gnh; i++)
-                if (!(gheader[i] in seen_header)) {
-                  printf "MISSING header line: %s\n", gheader[i]
-                  failed = 1
-                }
-              for (i = 1; i <= gnk; i++) {
-                key = gkey[i]
-                if (!(key in act)) {
-                  printf "MISSING metric: %s\n", key
-                  failed = 1
-                } else if (act[key] != want[key]) {
-                  printf "DRIFT %s: golden %s, run %s\n", key, want[key], act[key]
-                  failed = 1
-                }
-              }
-              for (i = 1; i <= ank; i++) {
-                key = akey[i]
-                if (!(metric_of[key] in known)) {
-                  printf "UNEXPECTED metric row: %s\n", line_of[key]
-                  failed = 1
-                }
-              }
-              if (failed) {
-                printf "GOLDEN: FAIL - %s does not match %s\n", actual_path, golden_path
-                print "A deliberate index-format change owns the golden change in the SAME commit:"
-                print "refresh it with the exact command in crates/sag2-bench/README.md, section"
-                print "\"CI determinism gate\". Never copy machine-dependent lines into the golden:"
-                print "wall_ms samples, wall_ms summary_{min,median,max,mean}, rss_*, or"
-                print "# index_workers (it follows the runner core count)."
-                print "If this is the first run on a new platform, that run calibrates index_bytes"
-                print "for the platform rather than proving drift: record the value, name the"
-                print "platform in the README, and refresh the golden in that same commit."
-                print "Never weaken the gate to make it green."
-                exit 1
-              }
-              printf "GOLDEN: OK (%d metrics, %d header lines, %d table)\n", gnk, hlines, tables
-            }
-          ' "$golden" "$actual"
+          python3 tools/ci/compare_bench.py \
+            --golden "$golden" --actual "$actual" --log "$log"
       - name: keep the TSV and the harness verdict for diagnosis
         if: always()
         uses: actions/upload-artifact@v4
@@ -362,10 +237,18 @@ jobs:
         run: python3 tools/differential/test_query_comparator.py
       - name: judge comparator mutations
         run: python3 tools/differential/test_judge_comparator.py
+      # The `bench-determinism` gate's comparator, against the committed bench
+      # golden.  It needs no binary either; that job only runs the script.
+      - name: bench comparator tests
+        run: python3 tools/ci/test_compare_bench.py
       # The PUD recall harness's self-test.  Its four end-to-end tests run
       # sag2-bench from target/release (the build above); without a binary they
-      # skip with exit 0, so that build is what keeps them running.
+      # skip with exit 0, so that build is what keeps them running.  SAG2_BENCH
+      # pins them to it: pud.resolve_bench prefers target/debug, which the
+      # shared cache can restore from another job's build.
       - name: PUD recall harness self-test
+        env:
+          SAG2_BENCH: target/release/sag2-bench
         run: python3 tools/recall/test_pud.py
       # `ci_check.py` exit 0 = every recorded item agrees; 1 = a named
       # divergence; 3 = missing/corrupt golden, missing binary, a vacuous
