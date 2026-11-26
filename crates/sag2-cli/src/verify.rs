@@ -749,11 +749,10 @@ fn run_gate_a(options: &Options) -> Result<ExitCode, String> {
             case.limit,
             case.term.as_deref(),
         );
-        let before = failures.len();
-        check(case, hits, &mut failures, &mut ulp_flips);
+        let passed = check(case, hits, &mut failures, &mut ulp_flips);
         let entry = per_fixture.entry(case.fixture.clone()).or_insert((0, 0));
         entry.0 += 1;
-        if failures.len() == before {
+        if passed {
             entry.1 += 1;
         }
     }
@@ -4114,14 +4113,20 @@ fn failures_empty(report: &serde_json::Value) -> bool {
         && report["ulp_flips"].as_array().is_some_and(Vec::is_empty)
 }
 
+/// Compares one case and returns whether it passed.
+///
+/// The verdict counts every difference, also once `failures` is full: the
+/// `MAX_FAILURES` cap limits storage only, so a failing case is never reported
+/// as passed because earlier cases filled the store.
 fn check(
     case: &Case,
     hits: Result<Vec<sag2_index::Hit>, QueryError>,
     failures: &mut Vec<Failure>,
     ulp_flips: &mut Vec<serde_json::Value>,
-) {
+) -> bool {
+    let before = failures.len();
     let hits = match (hits, &case.error) {
-        (Err(_), Some(_)) => return,
+        (Err(_), Some(_)) => return true,
         (Err(error), None) => {
             push_failure(
                 failures,
@@ -4131,7 +4136,7 @@ fn check(
                 format!("error: {error}"),
                 None,
             );
-            return;
+            return false;
         }
         (Ok(hits), Some(_)) => {
             push_failure(
@@ -4142,7 +4147,7 @@ fn check(
                 format!("{} hits", hits.len()),
                 None,
             );
-            return;
+            return false;
         }
         (Ok(hits), None) => hits,
     };
@@ -4261,6 +4266,9 @@ fn check(
             }));
         }
     }
+    let passed = failures.len() == before;
+    failures.truncate(MAX_FAILURES);
+    passed
 }
 
 /// `eq_str` (design §1.0): the serialised form must match byte for byte.
@@ -4319,6 +4327,8 @@ fn serialise_spans(spans: &[(u64, u64)]) -> String {
     text
 }
 
+/// Stores one difference; [`check`] trims `failures` back to `MAX_FAILURES`
+/// once the case's verdict is taken.
 fn push_failure(
     failures: &mut Vec<Failure>,
     case: &Case,
@@ -4327,15 +4337,13 @@ fn push_failure(
     actual: String,
     delta: Option<f64>,
 ) {
-    if failures.len() < MAX_FAILURES {
-        failures.push(Failure {
-            case_id: case.case_id.clone(),
-            path: path.into(),
-            expected,
-            actual,
-            delta,
-        });
-    }
+    failures.push(Failure {
+        case_id: case.case_id.clone(),
+        path: path.into(),
+        expected,
+        actual,
+        delta,
+    });
 }
 
 /// `eq_f64` (design §1.0), used only to classify a bit difference as an ulp flip.
@@ -5304,6 +5312,7 @@ fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
 mod tests {
     use super::{
         check, display_text, metadata_key_failure, serialise_spans, Case, Failure, HitGolden,
+        MAX_FAILURES,
     };
     use sag2_index::Hit;
 
@@ -5407,6 +5416,24 @@ mod tests {
         let failures = failures_for(case(vec![expected]), vec![hit()]);
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].path, "hits[0].characters");
+    }
+
+    #[test]
+    fn a_failing_case_stays_failed_once_the_failure_store_is_full() {
+        let mut expected = golden_hit();
+        expected.content = "other body".to_owned();
+        let failing = case(vec![expected]);
+        let mut failures = Vec::new();
+        let mut ulp_flips = Vec::new();
+        let mut passed = 0;
+        // One failing case more than the store holds.
+        for _ in 0..=MAX_FAILURES {
+            let actual = Ok(vec![hit()]);
+            passed += usize::from(check(&failing, actual, &mut failures, &mut ulp_flips));
+        }
+        assert_eq!(passed, 0, "a failing case was counted as passed");
+        assert_eq!(failures.len(), MAX_FAILURES);
+        assert!(ulp_flips.is_empty());
     }
 
     #[test]
