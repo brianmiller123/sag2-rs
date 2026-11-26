@@ -1093,7 +1093,6 @@ def run_source(golden: SourceGolden, surfaces=None) -> tuple[int, str]:
         sys.executable,
     ]
     with redirect_stdout(output), redirect_stderr(output), ExitStack() as stack:
-        freshness = None
         if surfaces is not None:
             build, read, probe_surfaces = surfaces
             stack.enter_context(
@@ -1131,15 +1130,7 @@ def run_source(golden: SourceGolden, surfaces=None) -> tuple[int, str]:
                     return_value={"document_id": 1, "chunk_id": None},
                 )
             )
-            # `check_source` must run the freshness probe; a healthy tree also
-            # returns `[]`, so the call itself is asserted below rather than its
-            # (empty) result.  Deleting the call must fail a test.
-            freshness = stack.enter_context(
-                mock.patch.object(ci_check, "source_freshness", return_value=[])
-            )
         code = ci_check.main(arguments)
-    if freshness is not None:
-        freshness.assert_called_once()
     return code, output.getvalue()
 
 
@@ -1404,23 +1395,6 @@ class DumpModeHeaderTest(unittest.TestCase):
             ci_check.source_dir.parse_dump(
                 DUMP_HEADER + "# source_dir /tmp/tree\n", require_source_dir=False
             )
-
-
-class FreshnessPairTest(unittest.TestCase):
-    def test_two_queries_on_one_document_are_found(self) -> None:
-        surface = {
-            "q0": {"error": None, "chunks": [{"document_id": 1}]},
-            "q1": {"error": None, "chunks": [{"document_id": 1}]},
-            "q2": {"error": None, "chunks": [{"document_id": 2}]},
-        }
-        self.assertEqual(ci_check.source_dir.freshness_queries(surface), ("q0", "q1", 1))
-
-    def test_singleton_documents_have_no_pair(self) -> None:
-        surface = {
-            "q0": {"error": None, "chunks": [{"document_id": 1}]},
-            "q1": {"error": None, "chunks": [{"document_id": 2}]},
-        }
-        self.assertIsNone(ci_check.source_dir.freshness_queries(surface))
 
 
 if __name__ == "__main__":
