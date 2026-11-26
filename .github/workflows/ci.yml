@@ -237,6 +237,10 @@ jobs:
         run: python3 tools/differential/test_query_comparator.py
       - name: judge comparator mutations
         run: python3 tools/differential/test_judge_comparator.py
+      # The `bench-determinism` gate's comparator, against the committed bench
+      # golden.  It needs no binary either; that job only runs the script.
+      - name: bench comparator tests
+        run: python3 tools/ci/test_compare_bench.py
       # The PUD recall harness's self-test.  Its four end-to-end tests run
       # sag2-bench from target/release (the build above); without a binary they
       # skip with exit 0, so that build is what keeps them running.  SAG2_BENCH

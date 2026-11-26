@@ -108,9 +108,10 @@ table, stderr is the harness's own `index:`/`DETERMINISM:` lines, and both
 files are uploaded. `tools/ci/compare_bench.py` compares the TSV against
 `golden/synthetic-2000.tsv`: the header lines the golden lists, and its
 deterministic metric rows. Its suite is `python3 tools/ci/test_compare_bench.py`
-(no build needed). The job passes only when the run prints `DETERMINISM: OK`
-(the harness already exits `3` when a rebuild disagrees with its own warmup)
-**and** every gated row matches the golden:
+(no build needed); CI runs it in the `differential-golden` job. The
+`bench-determinism` job passes only when the run prints `DETERMINISM: OK` (the
+harness already exits `3` when a rebuild disagrees with its own warmup) **and**
+every gated row matches the golden:
 
 | metric | repeat | golden |
 |---|---|---|
