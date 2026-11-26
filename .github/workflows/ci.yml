@@ -239,8 +239,12 @@ jobs:
         run: python3 tools/differential/test_judge_comparator.py
       # The PUD recall harness's self-test.  Its four end-to-end tests run
       # sag2-bench from target/release (the build above); without a binary they
-      # skip with exit 0, so that build is what keeps them running.
+      # skip with exit 0, so that build is what keeps them running.  SAG2_BENCH
+      # pins them to it: pud.resolve_bench prefers target/debug, which the
+      # shared cache can restore from another job's build.
       - name: PUD recall harness self-test
+        env:
+          SAG2_BENCH: target/release/sag2-bench
         run: python3 tools/recall/test_pud.py
       # `ci_check.py` exit 0 = every recorded item agrees; 1 = a named
       # divergence; 3 = missing/corrupt golden, missing binary, a vacuous
