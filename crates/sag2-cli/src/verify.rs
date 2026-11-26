@@ -4117,8 +4117,22 @@ fn failures_empty(report: &serde_json::Value) -> bool {
 ///
 /// The verdict counts every difference, also once `failures` is full: the
 /// `MAX_FAILURES` cap limits storage only, so a failing case is never reported
-/// as passed because earlier cases filled the store.
+/// as passed because earlier cases filled the store. Whichever path it takes,
+/// `check` leaves at most `MAX_FAILURES` entries in `failures`.
 fn check(
+    case: &Case,
+    hits: Result<Vec<sag2_index::Hit>, QueryError>,
+    failures: &mut Vec<Failure>,
+    ulp_flips: &mut Vec<serde_json::Value>,
+) -> bool {
+    let passed = compare_case(case, hits, failures, ulp_flips);
+    failures.truncate(MAX_FAILURES);
+    passed
+}
+
+/// The comparison behind [`check`], without the storage cap: it may leave more
+/// than `MAX_FAILURES` entries in `failures` for [`check`] to trim.
+fn compare_case(
     case: &Case,
     hits: Result<Vec<sag2_index::Hit>, QueryError>,
     failures: &mut Vec<Failure>,
@@ -4266,9 +4280,7 @@ fn check(
             }));
         }
     }
-    let passed = failures.len() == before;
-    failures.truncate(MAX_FAILURES);
-    passed
+    failures.len() == before
 }
 
 /// `eq_str` (design §1.0): the serialised form must match byte for byte.
@@ -4327,8 +4339,8 @@ fn serialise_spans(spans: &[(u64, u64)]) -> String {
     text
 }
 
-/// Stores one difference; [`check`] trims `failures` back to `MAX_FAILURES`
-/// once the case's verdict is taken.
+/// Stores one difference without a cap; [`check`] trims `failures` back to
+/// `MAX_FAILURES` once the case's verdict is taken.
 fn push_failure(
     failures: &mut Vec<Failure>,
     case: &Case,
@@ -5314,7 +5326,7 @@ mod tests {
         check, display_text, metadata_key_failure, serialise_spans, Case, Failure, HitGolden,
         MAX_FAILURES,
     };
-    use sag2_index::Hit;
+    use sag2_index::{Hit, QueryError};
 
     fn bits(value: f64) -> String {
         value
@@ -5433,6 +5445,23 @@ mod tests {
         }
         assert_eq!(passed, 0, "a failing case was counted as passed");
         assert_eq!(failures.len(), MAX_FAILURES);
+
+        // Both error paths store their failure and return early. Against the
+        // full store each must still fail and must leave the store at the cap.
+        let unexpected_error = case(vec![golden_hit()]);
+        let mut expected_error = case(Vec::new());
+        expected_error.error = Some("expected by the golden".to_owned());
+        for _ in 0..=MAX_FAILURES {
+            let error = Err(QueryError::InvalidRankStats);
+            for (shape, case, hits) in [
+                ("unexpected error", &unexpected_error, error),
+                ("expected error", &expected_error, Ok(vec![hit()])),
+            ] {
+                passed += usize::from(check(case, hits, &mut failures, &mut ulp_flips));
+                assert_eq!(failures.len(), MAX_FAILURES, "{shape}: grew the store");
+            }
+        }
+        assert_eq!(passed, 0, "an error path was counted as passed");
         assert!(ulp_flips.is_empty());
     }
 
