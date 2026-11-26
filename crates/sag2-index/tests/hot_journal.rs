@@ -49,6 +49,68 @@ fn journal_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The names `directory` lists, sorted.
+fn listing(directory: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(directory)
+        .expect("list the directory")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A temporary directory this process cannot create an entry in, with its
+/// mode restored on every exit path so the directory can still be removed.
+#[cfg(unix)]
+struct SealedDirectory {
+    temp: tempfile::TempDir,
+    mode: u32,
+}
+
+#[cfg(unix)]
+impl SealedDirectory {
+    fn seal(temp: tempfile::TempDir) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::metadata(temp.path())
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o555))
+            .expect("make the directory unwritable");
+        SealedDirectory { temp, mode }
+    }
+
+    fn path(&self) -> &Path {
+        self.temp.path()
+    }
+
+    /// Whether the process really cannot create an entry here: root, or a
+    /// filesystem that ignores the mode, still can.
+    fn is_sealed(&self) -> bool {
+        fs::write(self.path().join("probe"), b"probe").is_err()
+    }
+}
+
+#[cfg(unix)]
+impl SealedDirectory {
+    /// Put the original mode back, so the directory can be listed and
+    /// removed again.
+    fn unseal(&self) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _ = fs::set_permissions(self.temp.path(), fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SealedDirectory {
+    fn drop(&mut self) {
+        self.unseal();
+    }
+}
+
 /// The fixture corpus.  Owns its rows so [`documents`](Corpus::documents) can
 /// lend them as [`Document`]s without leaking.
 struct Corpus {
@@ -322,6 +384,144 @@ fn a_read_only_open_of_the_hot_pair_reports_the_dedicated_error() {
         .read_exact(&mut header)
         .expect("header");
     assert_eq!(header, JOURNAL_MAGIC);
+}
+
+/// A hot journal is verified on a copy beside the index, so a parent
+/// directory that refuses a new entry is the copy's own failure: typed, with
+/// the location and the OS error, not a refusal that names neither.
+#[cfg(unix)]
+#[test]
+fn an_unwritable_index_directory_is_a_verify_copy_error() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let clean = temp.path().join("clean.sqlite");
+    build(&clean, RebuildPolicy::Always);
+    let hot = temp.path().join("hot.sqlite");
+    interrupt(&clean, &hot);
+    let index_before = fs::read(&hot).expect("the index bytes");
+    let journal_before = fs::read(journal_path(&hot)).expect("the journal bytes");
+    let before = listing(temp.path());
+    let parent = temp.path().to_path_buf();
+    let sealed = SealedDirectory::seal(temp);
+    if !sealed.is_sealed() {
+        eprintln!(
+            "skipping: this process can create a file in a 0o555 directory, \
+             so an unwritable index directory cannot be produced"
+        );
+        return;
+    }
+
+    let corpus = Corpus::new();
+    let documents = corpus.documents();
+    let error = CorpusIndex::open(
+        &hot,
+        &documents,
+        FINGERPRINT,
+        options(RebuildPolicy::OnCorpusChange),
+    )
+    .expect_err("a hot journal whose verification copy cannot be made is refused");
+    match &error {
+        OpenError::VerifyCopy { path, source } => {
+            assert_eq!(
+                path.parent(),
+                Some(parent.as_path()),
+                "the failed location is beside the index: {}",
+                path.display()
+            );
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+            let message = error.to_string();
+            assert!(
+                message.contains(&path.display().to_string())
+                    && message.contains(&source.to_string()),
+                "the message names the location and the cause: {message}"
+            );
+            let cause = std::error::Error::source(&error).expect("VerifyCopy reports its cause");
+            assert_eq!(cause.to_string(), source.to_string());
+        }
+        other => panic!("expected VerifyCopy, got {other}"),
+    }
+    sealed.unseal();
+    assert_eq!(
+        listing(&parent),
+        before,
+        "a copy that could not be made leaves nothing beside the index"
+    );
+    assert_eq!(fs::read(&hot).expect("the index bytes after"), index_before);
+    assert_eq!(
+        fs::read(journal_path(&hot)).expect("the journal bytes after"),
+        journal_before
+    );
+}
+
+/// The copy beside the index is removed on the way out, whatever the verdict.
+#[test]
+fn a_verification_copy_leaves_nothing_behind() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let clean = temp.path().join("clean.sqlite");
+    build(&clean, RebuildPolicy::Always);
+    let hot = temp.path().join("hot.sqlite");
+    interrupt(&clean, &hot);
+    let before = listing(temp.path());
+
+    let corpus = Corpus::new();
+    let documents = corpus.documents();
+    let (index, outcome) = CorpusIndex::open(
+        &hot,
+        &documents,
+        FINGERPRINT,
+        options(RebuildPolicy::OnCorpusChange),
+    )
+    .expect("a hot journal is rebuilt, not refused");
+    assert_eq!(outcome.rebuilt, Some(RebuildReason::HotJournal));
+    drop(index);
+
+    assert_eq!(
+        listing(temp.path()),
+        before,
+        "the directory beside the index must be gone once the open returns"
+    );
+}
+
+/// `RebuildPolicy::Strict` refuses a hot journal without consulting the
+/// verdict, so it never makes the copy: on a location that refuses a new
+/// entry it still reports its own error, not the copy's.
+#[cfg(unix)]
+#[test]
+fn a_strict_open_of_a_hot_pair_needs_no_copy() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let clean = temp.path().join("clean.sqlite");
+    build(&clean, RebuildPolicy::Always);
+    let hot = temp.path().join("hot.sqlite");
+    interrupt(&clean, &hot);
+    let before = listing(temp.path());
+    let parent = temp.path().to_path_buf();
+    let sealed = SealedDirectory::seal(temp);
+    if !sealed.is_sealed() {
+        eprintln!(
+            "skipping: this process can create a file in a 0o555 directory, \
+             so an unwritable index directory cannot be produced"
+        );
+        return;
+    }
+
+    let corpus = Corpus::new();
+    let documents = corpus.documents();
+    let error = CorpusIndex::open(
+        &hot,
+        &documents,
+        FINGERPRINT,
+        options(RebuildPolicy::Strict),
+    )
+    .expect_err("Strict never writes a hot journal");
+    sealed.unseal();
+    assert_eq!(
+        listing(&parent),
+        before,
+        "Strict leaves nothing beside the index"
+    );
+    match error {
+        OpenError::HotJournal { journal } => assert_eq!(journal, journal_path(&hot)),
+        other => panic!("Strict must refuse a hot journal with HotJournal, got {other}"),
+    }
 }
 
 /// SQLite's hot test is one byte wide (`sqlite3.c:63254-63257`: read one byte,
