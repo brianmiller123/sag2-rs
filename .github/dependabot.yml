@@ -1,7 +1,7 @@
 version: 2
 updates:
-  # Cargo.lock is the file an update rewrites; THIRD_PARTY.md must then be regenerated
-  # (`python3 tools/ci/third_party.py`), or the `supply-chain` job's check fails.
+  # THIRD_PARTY.md lists the lockfile's packages, so the `supply-chain` job fails on a Dependabot
+  # PR until `python3 tools/ci/third_party.py` has regenerated it.
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
