@@ -5,7 +5,7 @@
 //! itself part of the contract (`MATERIALIZED` and `+rowid` are load-bearing).
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -207,8 +207,11 @@ pub enum QueryError {
     /// whose digest it records, or tell whether another exists and what it
     /// holds.  The refusal comes before any filesystem access, so it answers
     /// none of that.  A symlinked file stays readable exactly as the builder
-    /// reads it at build time: read-time equals build-time.  This is a
-    /// documented divergence from the reference (`tools/differential/README.md`).
+    /// reads it at build time: read-time equals build-time.  The check is on
+    /// the stored value's components, and a symlink is followed exactly as at
+    /// build time, so a link can lead out of the tree only when the tree
+    /// already contains such a link.  This is a documented divergence from the
+    /// reference (`tools/differential/README.md`).
     SourcePath {
         /// The location the index names: the source tree joined with the
         /// stored value.
@@ -716,16 +719,30 @@ const SOURCE_RESERVE_LIMIT: u64 = 8 * 1024 * 1024;
 ///
 /// Anything but a regular file is [`QueryError::SourcePath`] before a byte is
 /// read: a directory, a device or a FIFO announces no length to bound the read
-/// and can return data without end.  A symlink to a regular file is read
-/// through, exactly as the builder reads it at build time.  At most the
-/// announced length plus one byte is read; a file whose length changed between
-/// the metadata call and the read is [`QueryError::SourceChanged`], like one
-/// whose digest moved.
+/// and can return data without end.  Its kind is read from the path before the
+/// open: opening a FIFO that has no writer blocks in the kernel, so a check on
+/// the open handle would never run.  [`fs::metadata`] follows symlinks, so a
+/// link to a FIFO is refused the same way, and a link to a regular file is read
+/// through, exactly as the builder reads it at build time — the check is on
+/// the stored value's components, so a link can lead out of the tree only when
+/// the tree already contains such a link.  The handle's metadata is checked
+/// again after the open; the two calls are not one step, so a file replaced by
+/// a FIFO between them still blocks on the open.  At most the announced length
+/// plus one byte is read; a file whose length changed between the handle's
+/// metadata and the read is [`QueryError::SourceChanged`], like one whose
+/// digest moved.
 fn read_source(path: &Path) -> Result<Vec<u8>, QueryError> {
     let unreadable = |error| QueryError::SourceIo {
         path: path.to_path_buf(),
         error,
     };
+    // Before the open, not after it: a FIFO with no writer blocks in `open`.
+    let kind = fs::metadata(path).map_err(unreadable)?.file_type();
+    if !kind.is_file() {
+        return Err(QueryError::SourcePath {
+            path: path.to_path_buf(),
+        });
+    }
     let file = File::open(path).map_err(unreadable)?;
     let metadata = file.metadata().map_err(unreadable)?;
     if !metadata.file_type().is_file() {

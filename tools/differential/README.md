@@ -672,7 +672,10 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
   with `QueryError::SourcePath` (`source_path`) before any filesystem access,
   and refuses a value that names anything but a regular file the same way: an
   index from someone else must not make `search` read arbitrary files.  A
-  symlinked file stays readable, exactly as the builder reads it at build time.
+  symlinked file stays readable, exactly as the builder reads it at build time:
+  the check is on the stored value's components, and a symlink is followed
+  exactly as at build time, so a link can lead out of the tree only when the
+  tree already contains such a link.
 * Failure semantics match the reference and never degrade silently (the
   reference raises where noted):
 
@@ -680,7 +683,9 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
 |---|---|---|
 | `source_files` row missing | `QueryError::SourceMissing` (`source_missing`) | `TypeError` on `None["path"]` |
 | file deleted/unreadable | `QueryError::SourceIo` (`source_io`) | `FileNotFoundError` |
-| `source_files.path` absolute, with `..` or empty, or naming a non-regular file | `QueryError::SourcePath` (`source_path`) | **no error**: reads the file the value names |
+| `source_files.path` absolute or with `..` | `QueryError::SourcePath` (`source_path`) | **no error**: reads the file the value names |
+| `source_files.path` empty or naming a directory | `QueryError::SourcePath` (`source_path`) | `IsADirectoryError` |
+| `source_files.path` naming a FIFO or device | `QueryError::SourcePath` (`source_path`) | **no error**: reads it with no length bound |
 | sha256 mismatch | `QueryError::SourceChanged` (`source_changed`), message `Source changed since indexing; rebuild the index: <path>` | same `ValueError` |
 | not valid UTF-8 | `QueryError::SourceNotUtf8` (`source_not_utf8`) | `UnicodeDecodeError` |
 | `spans` outside the source | `QueryError::SourceSpans` (`source_spans`) | **no error**: `source[start:end]` clamps and returns a truncated body (`reference_lossy`) |

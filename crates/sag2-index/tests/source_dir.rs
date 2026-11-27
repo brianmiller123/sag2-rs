@@ -247,6 +247,94 @@ fn a_directory_named_as_a_source_is_refused_not_read() {
     }
 }
 
+/// Point the fixture's single document at `relative`, run the query on a
+/// thread of its own and return its error with the tree it resolved.
+///
+/// A reader that opened a FIFO named by the row would block in `open(2)` on a
+/// writer that never comes, and nothing can unblock it: the wait is bounded
+/// at 20 s, and its end fails the test naming the hang.
+#[cfg(unix)]
+fn refusal_without_blocking(fixture: &Fixture, relative: &str) -> (QueryError, PathBuf) {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+
+    rewrite(
+        &fixture.index,
+        "UPDATE source_files SET path = ?1 WHERE document_id = 1",
+        &[&relative],
+    );
+    let index = open(&fixture.index, Some(&fixture.tree)).expect("open");
+    let root = index
+        .source_dir()
+        .expect("a contentless handle has a tree")
+        .to_path_buf();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(retrieve(&index, "alpha"));
+    });
+    let result = match receiver.recv_timeout(Duration::from_secs(20)) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => panic!(
+            "retrieve hung for 20 s on {relative:?}: the reader opened the row's file \
+             instead of refusing it (opening a FIFO waits for a writer)"
+        ),
+        Err(RecvTimeoutError::Disconnected) => {
+            panic!("the query thread ended without an answer on {relative:?}")
+        }
+    };
+    let error = result.expect_err("the row's source must not be served");
+    (error, root)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_inside_the_tree_is_refused_not_opened() {
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    // Nothing ever opens the FIFO for writing, so a reader that opened it
+    // would block until the process is killed.  `mkfifo` is a command because
+    // no dependency of this crate creates one; a host without the command
+    // cannot run this test, so it fails instead of skipping.
+    let fifo = fixture.tree.join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("`mkfifo` is not installed; this test needs it to create a FIFO");
+    assert!(
+        status.success(),
+        "mkfifo {} failed with {status}",
+        fifo.display()
+    );
+    std::os::unix::fs::symlink(&fifo, fixture.tree.join("link")).expect("a link to the FIFO");
+    // The row names the FIFO, then a link to it: the file's kind is read
+    // through the link, so both are the non-regular file the row must refuse.
+    for relative in ["pipe", "link"] {
+        let (error, root) = refusal_without_blocking(&fixture, relative);
+        assert!(
+            is_source_path(&error, &root, relative),
+            "expected SourcePath for {relative:?}, got {error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_inside_the_tree_is_read_through() {
+    let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);
+    // The builder follows a link and stores the link's own path with the
+    // digest of the file it leads to — the digest this row already holds; the
+    // reader must serve that row as the builder read it.
+    std::os::unix::fs::symlink(fixture.tree.join("alpha.txt"), fixture.tree.join("link"))
+        .expect("a link to the source");
+    rewrite(
+        &fixture.index,
+        "UPDATE source_files SET path = 'link' WHERE document_id = 1",
+        &[],
+    );
+    let index = open(&fixture.index, Some(&fixture.tree)).expect("open");
+    let hits = retrieve(&index, "alpha").expect("a symlinked source is read as at build time");
+    assert_eq!(hits[0].content, "Alpha beta.");
+}
+
 #[test]
 fn empty_spans_materialise_empty_content_not_a_panic() {
     let fixture = fixture(&[("alpha.txt", "Alpha beta.")]);

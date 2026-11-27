@@ -993,6 +993,11 @@ fn recovered_ownership(path: &Path) -> Result<Ownership, OpenError> {
 
 /// The directory a hot-journal verification copy lives in: removed with its
 /// contents when dropped, on every exit path.
+///
+/// The directory `.<file name>.sag2-index-verify-<pid>-<n>` beside the index
+/// is removed when the verification ends or unwinds; a process killed hard
+/// during it (`SIGKILL`, power loss) leaves it — it holds only a copy, and it
+/// is safe to delete.
 struct VerifyDirectory(PathBuf);
 
 impl VerifyDirectory {
@@ -1014,7 +1019,9 @@ impl Drop for VerifyDirectory {
 /// The name is a hidden directory named after the index and this process, so
 /// it collides with neither an index nor its `<path>-journal` nor the copy of
 /// another open.  A leftover of a crashed process that had the same id is
-/// stepped over, never reused or removed.
+/// stepped over, never reused or removed.  What a process killed hard during
+/// its verification leaves behind is such a leftover ([`VerifyDirectory`]): it
+/// holds only a copy, and it is safe to delete.
 fn create_verify_directory(path: &Path) -> Result<VerifyDirectory, OpenError> {
     loop {
         let mut name = std::ffi::OsString::from(".");
