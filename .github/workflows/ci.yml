@@ -16,9 +16,16 @@ jobs:
     name: fmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
+      # No job pushes, so no checkout keeps the token in its git config (`persist-credentials: false`).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      # `dtolnay/rust-toolchain` takes the toolchain from its `@ref`, and a commit SHA names none:
+      # every use passes `toolchain:` (a quoted string: YAML reads a bare `1.88` as a number) and
+      # pins a commit of the action's `master` branch, the only ones its README says are kept.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
           components: rustfmt
       - run: cargo fmt --all --check
 
@@ -26,11 +33,14 @@ jobs:
     name: clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: default features
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: async feature
@@ -42,9 +52,13 @@ jobs:
     name: msrv (1.88)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.88
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.88'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --workspace --locked
 
   test:
@@ -55,9 +69,13 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked
       - name: async feature (linux)
         if: runner.os == 'Linux'
@@ -67,9 +85,13 @@ jobs:
     name: feature matrix
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: each crate without default features
         run: |
           for crate in sag2-json sag2-core sag2-rank-sys sag2-index sag2 sag2-cli sag2-linktest; do
@@ -86,9 +108,13 @@ jobs:
     name: multilingual fixture
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The fixture is self-authored and dictionary-free, so it runs anywhere:
       # `cargo test --offline -p sag2-index --test multilingual -- --nocapture`
       # is the local form once the dependencies are cached.
@@ -111,7 +137,7 @@ jobs:
       # The repository is checked out into sag2-rs and the reference into the
       # sibling SAG-Benchmark, so `verify` reads ../SAG-Benchmark/sag2/scripts
       # through its default path, exactly as on a developer machine.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           path: sag2-rs
           persist-credentials: false
@@ -126,14 +152,16 @@ jobs:
           commit=$(jq -er '.reference.commit' golden/manifest.json)
           test -n "$commit"
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Zleap-AI/SAG-Benchmark
           ref: ${{ steps.reference.outputs.commit }}
           path: SAG-Benchmark
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The repository is in sag2-rs, so its target directory is not ./target.
           workspaces: sag2-rs -> target
@@ -157,9 +185,13 @@ jobs:
     # (crates/sag2-bench/README.md).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: build the benchmark (release)
         run: cargo build --release --locked -p sag2-bench
       # Run the binary, not `cargo run`: cargo's `Finished`/`Running` lines are
@@ -195,7 +227,7 @@ jobs:
             --golden "$golden" --actual "$actual" --log "$log"
       - name: keep the TSV and the harness verdict for diagnosis
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bench-determinism-tsv
           path: |
@@ -214,16 +246,20 @@ jobs:
     # so the runner image cannot change the engine.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
       # CPython 3.10.18 carries Unicode 13.0.0: the interpreter whose
       # str.isalnum() tables decided the golden's classes.  ci_check.py pins
       # both versions in EXPECTED_PYTHON and EXPECTED_UNICODE, so the job runs
       # on that interpreter, not on the one the runner image happens to ship.
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.10.18'
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: build the port entry points (release)
         run: cargo build --release --locked -p sag2-cli -p sag2-bench
       # The checker's own suite needs no binary and no reference checkout; it
@@ -276,15 +312,35 @@ jobs:
             --work "$RUNNER_TEMP/differential-source-golden"
       - name: keep the index, dumps and report for diagnosis
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: differential-golden
           path: ${{ runner.temp }}/differential-golden
           if-no-files-found: warn
       - name: keep the contentless index, dumps and report for diagnosis
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: differential-source-golden
           path: ${{ runner.temp }}/differential-source-golden
           if-no-files-found: warn
+
+  supply-chain:
+    name: supply chain (advisories, licences, third-party notice)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      # The version the licence allow list in deny.toml was derived with; a newer cargo-deny
+      # can report a different licence set, so bump the two together.
+      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        with:
+          tool: cargo-deny@0.22.1
+      # The policy is deny.toml: RustSec advisories, and the licences the graph may carry.
+      - run: cargo deny --locked check advisories licenses
+      # THIRD_PARTY.md is generated, so a dependency change that did not regenerate it fails here.
+      - run: python3 tools/ci/third_party.py --check

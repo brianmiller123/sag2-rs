@@ -1,0 +1,43 @@
+# Read by `cargo deny --locked check advisories licenses`, the `supply-chain` job's check.
+
+[graph]
+# Optional dependencies are dependencies too: check every feature a workspace crate can enable.
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+# An unmaintained advisory is an error only for a crate a workspace crate depends on directly.
+unmaintained = "workspace"
+# 2026-11-26: review when the reference moves to SQLite ≥ 3.54.
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "Bundled SQLite 3.50.2 is pinned to the reference's version for byte-certification: design §2.3 rule 4 requires crates/sag2-rank-sys/vendor/sqlite3.h to be the same version as the bundled amalgamation.  The fix needs rusqlite 0.41 and SQLite ≥ 3.54 (rusqlite 0.41 also needs Rust 1.89, above MSRV 1.88), a certification change outside this plan.  Review when the reference moves to SQLite ≥ 3.54." },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Exactly the licences the dependency graph carries (`cargo deny --all-features list` on this
+# lockfile), each with a crate that carries it.
+allow = [
+    "0BSD",                            # adler2
+    "Apache-2.0",                      # anyhow
+    "Apache-2.0 WITH LLVM-exception",  # rustix, linux-raw-sys
+    "BSD-2-Clause",                    # cedarwood, zstd-sys
+    "BSD-3-Clause",                    # zstd, zstd-safe, zstd-sys, encoding_rs
+    "BSL-1.0",                         # ryu
+    # r-efi is the only crate offering it: `MIT OR Apache-2.0 OR LGPL-2.1-or-later`.
+    "LGPL-2.1-or-later",               # r-efi
+    "MIT",                             # memchr
+    "Unicode-3.0",                     # unicode-ident, icu_normalizer
+    "Unlicense",                       # aho-corasick, byteorder, csv
+    "Zlib",                            # adler32, miniz_oxide
+]
+
+[sources]
+# crates.io is the only registry in Cargo.lock.  A registry configured on a developer's machine
+# replaces it locally and does not appear there.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

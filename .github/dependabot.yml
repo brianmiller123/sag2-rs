@@ -1,0 +1,18 @@
+version: 2
+updates:
+  # THIRD_PARTY.md lists the lockfile's packages, so the `supply-chain` job fails on a Dependabot
+  # PR until `python3 tools/ci/third_party.py` has regenerated it.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  # The actions in ci.yml are pinned by commit SHA.  Each pin's comment names the ref it was
+  # resolved from (a release tag; `master` for dtolnay/rust-toolchain), so an update to a pin is
+  # reviewed against that ref.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
