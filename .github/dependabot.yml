@@ -1,0 +1,18 @@
+version: 2
+updates:
+  # Cargo.lock is the file an update rewrites; THIRD_PARTY.md must then be regenerated
+  # (`python3 tools/ci/third_party.py`), or the `supply-chain` job's check fails.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  # The actions in ci.yml are pinned by commit SHA.  Each pin's comment names the ref it was
+  # resolved from (a release tag; `master` for dtolnay/rust-toolchain), so an update to a pin is
+  # reviewed against that ref.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

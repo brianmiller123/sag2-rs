@@ -324,3 +324,23 @@ jobs:
           name: differential-source-golden
           path: ${{ runner.temp }}/differential-source-golden
           if-no-files-found: warn
+
+  supply-chain:
+    name: supply chain (advisories, licences, third-party notice)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.0'
+      # The version the licence allow list in deny.toml was derived with; a newer cargo-deny
+      # can report a different licence set, so bump the two together.
+      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        with:
+          tool: cargo-deny@0.22.1
+      # The policy is deny.toml: RustSec advisories, and the licences the graph may carry.
+      - run: cargo deny --locked check advisories licenses
+      # THIRD_PARTY.md is generated, so a dependency change that did not regenerate it fails here.
+      - run: python3 tools/ci/third_party.py --check
