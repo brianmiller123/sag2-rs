@@ -46,9 +46,8 @@ no longer binds the caps).
 `--source-golden` is the same checker for the independent `golden-source/`
 tree (`plans/source-dir-reader.md` §4-5): it replays the **contentless**
 (`source_dir`) fixture — `sag2-bench build --source-dir`, then `dump
---source-dir` — against the reference rows the exporter recorded, re-runs the
-nine source-integrity mutation probes and the cross-query freshness probe
-against the port-built index.  The
+--source-dir` — against the reference rows the exporter recorded, and re-runs
+the nine source-integrity mutation probes against the port-built index.  The
 tree has its own manifest, its own selector pins and its own byte budget
 (`SOURCE_SIZE_LIMIT`); no byte of the main `golden/` is involved, and the
 mutation recipes and comparators are the ones `source_dir.py` defines, so the
@@ -1762,12 +1761,6 @@ def source_apply_probe(name: str, db_path: Path, tree: Path) -> dict:
     return source_dir.apply_probe(name, db_path, tree)
 
 
-def source_freshness(
-    bench: Path, index: Path, tree: Path, surface: dict, texts: dict
-) -> list[dict]:
-    return source_dir.freshness_probe(bench, index, tree, surface, texts)
-
-
 def join_discriminating_rows(golden: dict) -> list[int]:
     """Chunk ids whose committed body a contiguous `start_char..end_char` slice cannot produce.
 
@@ -1886,9 +1879,6 @@ def check_source(golden: dict, bench: Path, work: Path) -> int:
                     "actual": f"{len(served)} chunk(s)",
                 }
             )
-    # Freshness: two queries in one `dump` process with the file rewritten
-    # between them; the second must re-read and report `source_changed`.
-    divergences += source_freshness(bench, index, tree, golden["read"], texts)
 
     if tuple(ran) != tuple(probe[0] for probe in EXPECTED_SOURCE_PROBES):
         raise GoldenError(

@@ -475,6 +475,7 @@ pub(crate) fn query_class(error: &QueryError) -> &'static str {
         QueryError::MissingChunk(_) => "missing_chunk",
         QueryError::SourceMissing { .. } => "source_missing",
         QueryError::SourceIo { .. } => "source_io",
+        QueryError::SourcePath { .. } => "source_path",
         QueryError::SourceChanged { .. } => "source_changed",
         QueryError::SourceNotUtf8 { .. } => "source_not_utf8",
         QueryError::SourceSpans { .. } => "source_spans",

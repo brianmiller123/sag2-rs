@@ -58,7 +58,7 @@ use crate::CorpusIndex;
 /// `rust_index_metadata.format_version` this build reads and writes.
 pub const FORMAT_VERSION: i64 = 1;
 
-/// Distinguishes concurrent recovery copies in the temp directory.
+/// Distinguishes the verification directories of concurrent opens in this process.
 static RECOVERY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// [`FORMAT_VERSION`] in the string form the provenance table stores.
@@ -459,9 +459,7 @@ pub enum OpenError {
     /// verified on a private copy.  A file with no tables at all is an empty
     /// database and is accepted.  The file is left byte-identical.
     NotAnIndex {
-        /// The tables that failed the check, in name order; empty when the
-        /// file could not be verified (a hot journal it cannot be recovered
-        /// from).
+        /// The tables that failed the check, in name order.
         tables: Vec<String>,
     },
     /// The file is this build's index, but its tables are not the schema this
@@ -513,6 +511,19 @@ pub enum OpenError {
     Statistics(StatisticsError),
     /// SQLite itself failed.
     Sqlite(crate::SqliteError),
+    /// The copy a hot-journal file is verified on could not be made or opened.
+    ///
+    /// The verdict on a hot journal is taken on a copy of the index and its
+    /// journal in a sibling directory of the index.  Every failure of making
+    /// or opening that copy is this error, naming the location that failed and
+    /// the OS error (`No space left on device`, `Permission denied`, …).
+    VerifyCopy {
+        /// The copy location that failed: the sibling directory, the copied
+        /// index, or its journal.
+        path: PathBuf,
+        /// What the failed step reported.
+        source: std::io::Error,
+    },
 }
 
 impl std::fmt::Display for OpenError {
@@ -603,12 +614,6 @@ impl std::fmt::Display for OpenError {
                  rebuild it",
                 journal.display()
             ),
-            OpenError::NotAnIndex { tables } if tables.is_empty() => write!(
-                formatter,
-                "the file could not be verified as a sag2 index (a hot journal \
-                 hides its schema); refusing to write, use a new path or --force \
-                 to override"
-            ),
             OpenError::NotAnIndex { tables } => write!(
                 formatter,
                 "the file is a SQLite database this build does not own \
@@ -643,11 +648,25 @@ impl std::fmt::Display for OpenError {
             }
             OpenError::Statistics(error) => write!(formatter, "{error}"),
             OpenError::Sqlite(error) => write!(formatter, "{error}"),
+            OpenError::VerifyCopy { path, source } => write!(
+                formatter,
+                "cannot verify the index: the copy {} could not be made or opened \
+                 ({source}); the copy needs the index and journal bytes of free space \
+                 and write permission on the index's directory",
+                path.display()
+            ),
         }
     }
 }
 
-impl std::error::Error for OpenError {}
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            OpenError::VerifyCopy { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 impl From<rusqlite::Error> for OpenError {
     fn from(error: rusqlite::Error) -> Self {
@@ -847,7 +866,7 @@ enum Ownership {
 /// file is taken on a private copy (see [`recovered_ownership`]).
 fn ownership(path: &Path, existing: &ExistingIndex) -> Result<Ownership, OpenError> {
     if existing.hot_journal.is_some() {
-        return Ok(recovered_ownership(path));
+        return recovered_ownership(path);
     }
     ownership_of(
         path,
@@ -928,51 +947,110 @@ fn ownership_of(
 /// The ownership verdict for a file whose journal is hot.
 ///
 /// SQLite only plays a hot journal back on a write-capable open, and the
-/// caller's file must not be written.  A private copy of `<path>` and its
-/// journal is opened write-capable instead: playback recovers exactly the state
-/// the rebuild would start from, and the original keeps its bytes whether the
+/// caller's file must not be written.  A copy of `<path>` and `<path>-journal`
+/// is opened write-capable instead: playback recovers exactly the state the
+/// rebuild would start from, and the original keeps its bytes whether the
 /// answer is yes or no — a foreign database is refused byte-identical even with
 /// a hot journal beside it.
 ///
-/// A copy that cannot be made or recovered fails closed
-/// (`Ownership::Foreign(vec![])`: "could not be verified") rather than risking
-/// the write.
-fn recovered_ownership(path: &Path) -> Ownership {
-    let directory = std::env::temp_dir().join(format!(
-        "sag2-index-verify-{}-{}",
-        std::process::id(),
-        RECOVERY_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let copy = directory.join("index.sqlite");
-    // Every failure here is "could not verify": the file is refused, not
-    // written.  A path-specific I/O error would add nothing a caller could act
-    // on (a clean rebuild into the same index stays the remedy).
-    let verdict = (|| -> Option<Ownership> {
-        std::fs::create_dir(&directory).ok()?;
-        std::fs::copy(path, &copy).ok()?;
-        std::fs::copy(journal_path(path), journal_path(&copy)).ok()?;
-        {
-            let db = Connection::open(&copy).ok()?;
-            // A write-capable open plays the journal back before the first
-            // statement; `BEGIN IMMEDIATE` asks for the write lock explicitly
-            // instead of relying on which read touches the pager first.
-            db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").ok()?;
+/// The copy lives **beside the index**, in a sibling directory of `path` that
+/// holds the copied index and its journal ([`create_verify_directory`]).  It is
+/// on the index's own filesystem and needs what a rebuild there needs as well:
+/// the index and journal bytes of free space, and write permission on the
+/// parent directory.  The system temp directory is not used: it is usually
+/// another filesystem — on Linux often a tmpfs sized in megabytes — and an
+/// index is hundreds of megabytes at the declared load, so a copy there runs
+/// out of room for a reason that has nothing to do with the index.  The
+/// directory is removed on every exit path.
+///
+/// Every failure of making or opening the copy is [`OpenError::VerifyCopy`],
+/// naming the location that failed and the OS error.  A verdict error that
+/// [`ownership_of`] produces on the recovered copy is that error itself.
+fn recovered_ownership(path: &Path) -> Result<Ownership, OpenError> {
+    let directory = create_verify_directory(path)?;
+    let copy = directory.path().join("index.sqlite");
+    std::fs::copy(path, &copy).map_err(|error| verify_copy(&copy, error))?;
+    let journal = journal_path(&copy);
+    std::fs::copy(journal_path(path), &journal).map_err(|error| verify_copy(&journal, error))?;
+    {
+        let db = Connection::open(&copy)
+            .map_err(|error| verify_copy(&copy, std::io::Error::other(error)))?;
+        // A write-capable open plays the journal back before the first
+        // statement; `BEGIN IMMEDIATE` asks for the write lock explicitly
+        // instead of relying on which read touches the pager first.
+        db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+            .map_err(|error| verify_copy(&copy, std::io::Error::other(error)))?;
+    }
+    let facts = read_index_facts(&copy)
+        .map_err(|error| verify_copy(&copy, std::io::Error::other(error)))?;
+    ownership_of(
+        &copy,
+        &facts.tables,
+        facts.signature.as_deref(),
+        facts.rust_metadata.as_ref(),
+    )
+}
+
+/// The directory a hot-journal verification copy lives in: removed with its
+/// contents when dropped, on every exit path.
+///
+/// The directory `.<file name>.sag2-index-verify-<pid>-<n>` beside the index
+/// is removed when the verification ends or unwinds; a process killed hard
+/// during it (`SIGKILL`, power loss) leaves it — it holds only a copy, and it
+/// is safe to delete.
+struct VerifyDirectory(PathBuf);
+
+impl VerifyDirectory {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for VerifyDirectory {
+    fn drop(&mut self) {
+        // A failed removal must not mask the verdict or the error on its way out.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create the [`VerifyDirectory`] beside `path`, named
+/// `.<file name>.sag2-index-verify-<pid>-<n>` in the index's parent directory.
+///
+/// The name is a hidden directory named after the index and this process, so
+/// it collides with neither an index nor its `<path>-journal` nor the copy of
+/// another open.  A leftover of a crashed process that had the same id is
+/// stepped over, never reused or removed.  What a process killed hard during
+/// its verification leaves behind is such a leftover ([`VerifyDirectory`]): it
+/// holds only a copy, and it is safe to delete.
+fn create_verify_directory(path: &Path) -> Result<VerifyDirectory, OpenError> {
+    loop {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(path.file_name().unwrap_or_default());
+        name.push(format!(
+            ".sag2-index-verify-{}-{}",
+            std::process::id(),
+            RECOVERY_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let directory = path.with_file_name(name);
+        match std::fs::create_dir(&directory) {
+            Ok(()) => return Ok(VerifyDirectory(directory)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(OpenError::VerifyCopy {
+                    path: directory,
+                    source,
+                });
+            }
         }
-        let facts = read_index_facts(&copy).ok()?;
-        ownership_of(
-            &copy,
-            &facts.tables,
-            facts.signature.as_deref(),
-            facts.rust_metadata.as_ref(),
-        )
-        .ok()
-    })();
-    let _ = std::fs::remove_dir_all(&directory);
-    match verdict {
-        Some(Ownership::Owned) => Ownership::Owned,
-        Some(Ownership::Foreign(tables)) => Ownership::Foreign(tables),
-        Some(Ownership::Drift(tables)) => Ownership::Drift(tables),
-        None => Ownership::Foreign(Vec::new()),
+    }
+}
+
+/// [`OpenError::VerifyCopy`] for `path`, the location a failed step of the
+/// verification copy worked on.
+fn verify_copy(path: &Path, source: std::io::Error) -> OpenError {
+    OpenError::VerifyCopy {
+        path: path.to_path_buf(),
+        source,
     }
 }
 
@@ -1404,7 +1482,7 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
             ..ExistingIndex::default()
         });
     }
-    read_index_facts(path)
+    Ok(read_index_facts(path)?)
 }
 
 /// The facts of a file whose journal is not hot.
@@ -1412,8 +1490,9 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
 /// Split from [`inspect`] so the ownership check can read a *recovered copy*
 /// directly: on a copy SQLite has already played the journal back, and asking
 /// [`is_hot_journal`] again would re-classify a torn header the same way and
-/// hide the table list the check needs.
-fn read_index_facts(path: &Path) -> Result<ExistingIndex, OpenError> {
+/// hide the table list the check needs.  The error is SQLite's own, so the
+/// ownership check can name the copy it came from.
+fn read_index_facts(path: &Path) -> Result<ExistingIndex, rusqlite::Error> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tables: BTreeSet<String> = db
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
@@ -1597,21 +1676,29 @@ impl CorpusIndex {
         // rebuild policy does; `Strict` never writes and reports the drift.
         // `force` is checked inside the `Foreign` arm on purpose: it accepts
         // someone else's file, but it does not switch off the drift verdict.
-        match ownership(path, &existing)? {
-            Ownership::Foreign(tables)
-                if !options.force && matches!(decision, Decision::Build | Decision::Rebuild(_)) =>
-            {
-                return Err(OpenError::NotAnIndex { tables });
+        //
+        // A rejected decision returns its own error below whatever the verdict
+        // would be, so the verdict is not taken: it would copy a hot-journal
+        // index beside itself, which `RebuildPolicy::Strict` — the policy that
+        // never writes — must neither do nor fail for.
+        if !matches!(decision, Decision::Reject(_)) {
+            match ownership(path, &existing)? {
+                Ownership::Foreign(tables)
+                    if !options.force
+                        && matches!(decision, Decision::Build | Decision::Rebuild(_)) =>
+                {
+                    return Err(OpenError::NotAnIndex { tables });
+                }
+                Ownership::Drift(tables) if matches!(decision, Decision::Reuse) => {
+                    decision = match options.rebuild {
+                        RebuildPolicy::Strict => return Err(OpenError::SchemaDrift { tables }),
+                        RebuildPolicy::OnCorpusChange | RebuildPolicy::Always => {
+                            Decision::Rebuild(RebuildReason::SchemaDrift)
+                        }
+                    };
+                }
+                Ownership::Owned | Ownership::Foreign(_) | Ownership::Drift(_) => {}
             }
-            Ownership::Drift(tables) if matches!(decision, Decision::Reuse) => {
-                decision = match options.rebuild {
-                    RebuildPolicy::Strict => return Err(OpenError::SchemaDrift { tables }),
-                    RebuildPolicy::OnCorpusChange | RebuildPolicy::Always => {
-                        Decision::Rebuild(RebuildReason::SchemaDrift)
-                    }
-                };
-            }
-            Ownership::Owned | Ownership::Foreign(_) | Ownership::Drift(_) => {}
         }
         // P-8: a build returns the statistics it just wrote, so the read-only
         // open below does not re-parse the `index_statistics` JSON row.

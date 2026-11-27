@@ -24,11 +24,20 @@ negatively indexes malformed spans, so there the port refuses
 (`source_spans`/`malformed_row`) and the reference's silently invented body is
 recorded as `reference_lossy` and asserted to differ from the row's own content.
 
-A freshness check then rewrites one source file **between two queries in one
-`dump` process** (through a FIFO): the first query serves the original body, the
-second must re-read, see the changed digest and report `source_changed`.  That
-pins the cache scope to one public query — hoisting the materialiser into the
-pool would serve a stale body and fail this check.
+A `source_files.path` that leaves the tree — absolute, or with a `..`
+component — is a **pinned divergence** (audit finding 014).  The reference
+joins it with `Path.__truediv__` (`sag2.py:543`) and reads the file it names;
+the port confines the value to the source root and refuses it with
+`source_path` before any filesystem access.  The run asserts both sides: the
+reference serves the row, the port refuses every query that would surface it.
+
+That a document is cached for one public query, not for the handle, is not
+probed across two queries of one `dump` process: handing the second query a
+changed body needs a FIFO as the source, and a source that is not a regular
+file is refused by design since that confinement change.  The property is
+pinned in-process by `a_source_changed_between_two_queries_is_refused_by_the_second`
+(`crates/sag2-index/tests/source_dir.rs`): two `CorpusIndex::retrieve` calls on
+one handle, the source rewritten between them.
 
 The fixture tree carries a combining mark (`e` + U+0301), CRLF newlines and a
 two-paragraph document whose chunk has three non-adjacent spans (the last gap is
@@ -57,14 +66,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import shutil
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
-import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -937,146 +944,66 @@ def read_coverage(surface: dict) -> dict:
     }
 
 
-def freshness_queries(surface: dict) -> tuple[str, str, int] | None:
-    """Two queries whose read surfaces both surface a chunk of one document."""
-    by_document: dict[int, list[str]] = {}
-    for qid, record in surface.items():
-        if record["error"]:
-            continue
-        for document_id in sorted({chunk["document_id"] for chunk in record["chunks"]}):
-            by_document.setdefault(document_id, []).append(qid)
-    for document_id in sorted(by_document):
-        qids = by_document[document_id]
-        if len(qids) >= 2:
-            return qids[0], qids[1], document_id
-    return None
+def escaping_documents(db_path: Path) -> dict[int, str]:
+    """`document_id -> path` for every `source_files` row that leaves the tree.
 
-
-def freshness_probe(
-    bench: Path, db_path: Path, tree: Path, surface: dict, texts: dict[str, str]
-) -> list[dict]:
-    """Rewrite a source between two queries in **one** `dump` process.
-
-    The reader caches a document per public query, not per handle, so the first
-    query serves the original body and the second must re-read, see the changed
-    digest and refuse (`source_changed`).  A FIFO is the deterministic way to
-    hand the two opens different bytes; it needs a POSIX host (the checker's
-    golden is already Linux-only).
+    A stored path leaves the tree when it is absolute or has a `..` component:
+    joined with `Path.__truediv__` (`sag2.py:543`) it names a file outside
+    `source_dir`.  The reference reads that file; the port refuses the row.
     """
-    if not hasattr(os, "mkfifo"):
-        raise HarnessFailure("the freshness probe needs `os.mkfifo` (POSIX)")
-    pair = freshness_queries(surface)
-    if pair is None:
-        raise HarnessFailure(
-            "no two queries surface a chunk of the same document; freshness is unmeasured"
-        )
-    first, second, document_id = pair
     db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        row = db.execute(
-            "SELECT path FROM source_files WHERE document_id = ?", (document_id,)
-        ).fetchone()
+        rows = db.execute("SELECT document_id, path FROM source_files").fetchall()
     finally:
         db.close()
-    if row is None:
-        raise HarnessFailure(f"document {document_id} has no source_files row")
-    relative = row[0]
-    if Path(relative).is_absolute() or ".." in Path(relative).parts:
-        raise HarnessFailure(
-            f"the freshness document's path {relative!r} escapes the tree"
-        )
-    target = Path(tempfile.mkdtemp(prefix="sag2-source-freshness-"))
-    try:
-        copied_db, copied_tree = copy_fixture(db_path, tree, target / "fixture")
-        path = copied_tree / relative
-        original = path.read_bytes()
-        changed = original + b" "
-        path.unlink()
-        os.mkfifo(path)
-        queries = target / "freshness.tsv"
-        queries.write_text(
-            f"{first}\t{texts[first]}\n{second}\t{texts[second]}\n", encoding="utf-8"
-        )
-        writer_errors: list[BaseException] = []
+    return {
+        document_id: path
+        for document_id, path in rows
+        if Path(path).is_absolute() or ".." in Path(path).parts
+    }
 
-        def writer() -> None:
-            try:
-                for payload in (original, changed):
-                    with open(path, "wb") as handle:
-                        handle.write(payload)
-            except BaseException as error:  # noqa: BLE001 - reported below
-                writer_errors.append(error)
 
-        thread = threading.Thread(target=writer, daemon=True)
-        thread.start()
-        try:
-            read = port_read_surface(
-                bench,
-                copied_db,
-                queries,
-                copied_tree,
-                {first: texts[first], second: texts[second]},
-            )
-        finally:
-            thread.join(timeout=30)
-        if writer_errors:
-            raise HarnessFailure(f"the freshness writer failed: {writer_errors[0]}")
+def served_documents(record: dict) -> set[int]:
+    """The documents whose chunk a read record surfaces."""
+    return {chunk["document_id"] for chunk in record["chunks"]}
 
-        divergences: list[dict] = []
-        # The body digest the baseline surface recorded for this query/chunk;
-        # the first read must reproduce it from the FIFO's original bytes.
-        baseline = {
-            (qid, chunk["id"]): chunk["content_sha256"]
-            for qid, record in surface.items()
-            for chunk in record["chunks"]
-        }
-        served = [
-            chunk
-            for chunk in read.get(first, {}).get("chunks", [])
-            if chunk["document_id"] == document_id
-        ]
-        if not served:
+
+def confined_queries(reference: dict, escaping: dict[int, str]) -> list[str]:
+    """The queries whose reference read surfaces a chunk of a row that leaves the tree."""
+    return [
+        qid
+        for qid, record in reference.items()
+        if served_documents(record) & escaping.keys()
+    ]
+
+
+def refusal_divergences(confined: list[str], port: dict, prefix: str) -> list[dict]:
+    """The port's side of the pinned divergence (audit finding 014), as divergences.
+
+    The reference reads the file a row that leaves the tree names; the port
+    confines `source_files.path` to the source tree and refuses the row with
+    `source_path` before any filesystem access.  Every query in `confined`
+    ([`confined_queries`]) must therefore come back from the port as the
+    refusal: the typed error, no hop-0 row, no chunk.  A `dump` that panicked
+    never gets here — [`port_dump`] turns its non-zero exit into a harness
+    failure.
+    """
+    divergences = []
+    for qid in confined:
+        actual = port[qid]
+        if actual["error"] != "source_path" or actual["hop0"] or actual["chunks"]:
             divergences.append(
                 {
-                    "item": "freshness.first-query",
-                    "expected": "a chunk of the document",
-                    "actual": "none",
+                    "item": f"{prefix}.{qid}.confined",
+                    "expected": "source_path, no hop-0 row, no chunk",
+                    "actual": (
+                        f"{actual['error'] or 'no error'}, "
+                        f"{len(actual['hop0'])} hop-0 row(s), "
+                        f"{len(actual['chunks'])} chunk(s)"
+                    ),
                 }
             )
-        elif any(
-            baseline.get((first, chunk["id"])) != chunk["content_sha256"]
-            for chunk in served
-        ):
-            divergences.append(
-                {
-                    "item": "freshness.first-query-body",
-                    "expected": "the baseline body digest",
-                    "actual": "another digest",
-                }
-            )
-        second_record = read.get(second, {})
-        if second_record.get("error") != "source_changed":
-            divergences.append(
-                {
-                    "item": "freshness.second-query",
-                    "expected": "source_changed",
-                    "actual": second_record.get("error") or "no error",
-                }
-            )
-        if any(
-            chunk["document_id"] == document_id
-            for chunk in second_record.get("chunks", [])
-        ):
-            divergences.append(
-                {
-                    "item": "freshness.second-query-served",
-                    "expected": "no chunk from the changed document",
-                    "actual": "a chunk",
-                }
-            )
-        return divergences
-    finally:
-        shutil.rmtree(target, ignore_errors=True)
+    return divergences
 
 
 # --------------------------------------------------------------------------
@@ -1220,9 +1147,9 @@ def differential(
     queries = fixture / "queries.tsv"
     queries.write_bytes(queries_tsv())
 
-    # The absolute-path row is a differential-only document: it proves the
-    # corpus path may override `source_dir`, and it cannot live in the golden
-    # because its path is a temporary directory.
+    # The absolute-path row is a differential-only document: it pins the
+    # `Path.__truediv__` divergence, and it cannot live in the golden because
+    # its path is a temporary directory.
     absolute_root = fixture / "absolute"
     absolute_root.mkdir()
     absolute_file = absolute_root / "absolute.md"
@@ -1246,6 +1173,8 @@ def differential(
 
     texts = {qid: text for qid, text in QUERIES}
     texts["q8"] = "absolute"
+    # Every query but the one on the row that leaves the tree.
+    relative_texts = {qid: text for qid, text in QUERIES}
     dependency_queries = fixture / "queries-absolute.tsv"
     dependency_queries.write_text(
         "".join(f"{qid}\t{text}\n" for qid, text in texts.items()), encoding="utf-8"
@@ -1262,10 +1191,21 @@ def differential(
     reference_read = reference_read_surface(
         sag2, reference_module, query_reference, reference_db, tree, texts
     )
+    # The rows that leave the tree are the pinned divergence (module docstring):
+    # the reference reads the file each names, the port refuses it.
+    escaping = escaping_documents(reference_db)
+    confined = confined_queries(reference_read, escaping)
 
-    # 2. The port reads the reference's DB (`--source-dir`).
+    # 2. The port reads the reference's DB (`--source-dir`).  Every query on a
+    #    row inside the tree must agree with the reference's; every confined
+    #    one must be the refusal.
     port_from_reference = port_read_surface(bench, reference_db, dependency_queries, tree, texts)
-    divergences += compare_surface(reference_read, port_from_reference, "read.reference-db")
+    divergences += compare_surface(
+        {qid: reference_read[qid] for qid in relative_texts},
+        {qid: port_from_reference[qid] for qid in relative_texts},
+        "read.reference-db",
+    )
+    divergences += refusal_divergences(confined, port_from_reference, "read.reference-db")
 
     # 3. The port builds the same corpus; its rows must match the reference's.
     port_db = port_build(bench, dependency_corpus, fixture / "port-out", tree)
@@ -1274,7 +1214,9 @@ def differential(
         {"build": reference_build_rows}, {"build": port_build_rows}, "build"
     )
 
-    # 4. The reference reads the port's DB; its rows must match too.
+    # 4. The reference reads the port's DB; its rows must match too.  The row
+    #    that leaves the tree is compared like any other: the reference serves
+    #    it from either build.
     reference_from_port = reference_read_surface(
         sag2, reference_module, query_reference, port_db, tree, texts
     )
@@ -1333,8 +1275,12 @@ def differential(
             reference_error = reference_class(identity)
             entries["reference"] = reference_error
             entries["reference_detail"] = identity["detail"]
-        # The port side reads the same copied DB and tree.
-        port_surface = port_read_surface(bench, copied_db, dependency_queries, copied_tree, texts)
+        # The port side reads the same copied DB and tree, without the query on
+        # the row that leaves the tree: its refusal is the pin of step 2, not
+        # this probe's doing.
+        port_surface = port_read_surface(
+            bench, copied_db, dependency_queries, copied_tree, relative_texts
+        )
         port_errors = sorted(
             {record["error"] for record in port_surface.values() if record["error"]}
         )
@@ -1395,17 +1341,6 @@ def differential(
             )
         probes.append(entries)
 
-    # 5b. Freshness: one `dump` process, two queries, the file rewritten between
-    # them.  The fixture's absolute-path row is excluded because it deliberately
-    # names a file outside the tree.
-    relative_texts = {qid: text for qid, text in QUERIES}
-    relative_read = {
-        qid: record for qid, record in reference_read.items() if qid in relative_texts
-    }
-    divergences += freshness_probe(
-        bench, reference_db, tree, relative_read, relative_texts
-    )
-
     # 6. Non-vacuity: the read surfaces and the build surface must hold content.
     coverage = read_coverage(reference_read)
     if not coverage["with_hits"] or not coverage["chunks"]:
@@ -1419,6 +1354,15 @@ def differential(
     if len(reference_build_rows["chunks"]) <= len(DOCUMENTS):
         raise HarnessFailure("the fixture does not produce several chunks per document")
 
+    # Both sides of the pinned divergence must be present: the reference serves
+    # every row that leaves the tree, or the port's refusal was asserted for
+    # nothing.
+    served = set().union(*(served_documents(record) for record in reference_read.values()))
+    if not escaping or not escaping.keys() <= served:
+        raise HarnessFailure(
+            f"the reference does not serve every row that leaves the tree: {escaping}"
+        )
+
     write_json(
         out / "summary.json",
         {
@@ -1426,6 +1370,7 @@ def differential(
             "read": {"reference": reference_read, "port": port_from_reference},
             "probes": probes,
             "coverage": coverage,
+            "confined": escaping,
             "divergences": divergences,
         },
     )
@@ -1438,6 +1383,12 @@ def differential(
     print(
         f"read: {coverage['queries']} queries, {coverage['with_hits']} with hits, "
         f"{coverage['chunks']} materialised chunks"
+    )
+    refused = sum(port_from_reference[qid]["error"] == "source_path" for qid in confined)
+    print(
+        f"confined: {len(escaping)} row(s) leave the tree; {len(confined)} query/ies "
+        f"reach them: the reference served {len(confined)}, the port refused "
+        f"{refused} with source_path"
     )
     for entry in probes:
         print(

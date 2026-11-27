@@ -659,16 +659,24 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
   ranked rows are grouped by `document_id` and every document is read exactly
   once, like the reference's per-`retrieve` pass.  Nothing is kept across
   queries: a file changed between two queries is re-read and refused by the
-  second (the freshness probe below).
+  second (`a_source_changed_between_two_queries_is_refused_by_the_second` in
+  `crates/sag2-index/tests/source_dir.rs`).
 * The tree is resolved once at open (`signature::resolve`, like
   `sag2.py:203`), so a relative or symlinked `--source-dir` reads — and names in
   its errors — the same absolute tree the reference uses, independent of a later
   working-directory change.
-* `source_files.path` is joined with `Path::join`, which has Python
-  `Path.__truediv__` semantics: an absolute path replaces the source directory.
-  There is deliberately **no sandbox** — the reference does not have one, so a
-  malicious index can name any readable file; the digest check is what stops a
-  changed file, not a path check.  Document the threat, do not half-fix it.
+* `source_files.path` is confined to the source tree — a deliberate divergence
+  from the reference (audit finding 014).  The reference joins the value with
+  Python `Path.__truediv__` semantics (`sag2.py:543`): an absolute path
+  replaces the source directory and `..` walks out of it, so an index can name
+  any readable file, a special file included.  The port refuses such a value
+  with `QueryError::SourcePath` (`source_path`) before any filesystem access,
+  and refuses a value that names anything but a regular file the same way: an
+  index from someone else must not make `search` read arbitrary files.  A
+  symlinked file stays readable, exactly as the builder reads it at build time:
+  the check is on the stored value's components, and a symlink is followed
+  exactly as at build time, so a link can lead out of the tree only when the
+  tree already contains such a link.
 * Failure semantics match the reference and never degrade silently (the
   reference raises where noted):
 
@@ -676,6 +684,9 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
 |---|---|---|
 | `source_files` row missing | `QueryError::SourceMissing` (`source_missing`) | `TypeError` on `None["path"]` |
 | file deleted/unreadable | `QueryError::SourceIo` (`source_io`) | `FileNotFoundError` |
+| `source_files.path` absolute or with `..` | `QueryError::SourcePath` (`source_path`) | **no error**: reads the file the value names |
+| `source_files.path` empty or naming a directory | `QueryError::SourcePath` (`source_path`) | `IsADirectoryError` |
+| `source_files.path` naming a FIFO or device | `QueryError::SourcePath` (`source_path`) | **no error**: reads it with no length bound |
 | sha256 mismatch | `QueryError::SourceChanged` (`source_changed`), message `Source changed since indexing; rebuild the index: <path>` | same `ValueError` |
 | not valid UTF-8 | `QueryError::SourceNotUtf8` (`source_not_utf8`) | `UnicodeDecodeError` |
 | `spans` outside the source | `QueryError::SourceSpans` (`source_spans`) | **no error**: `source[start:end]` clamps and returns a truncated body (`reference_lossy`) |
@@ -697,8 +708,10 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
 3. the port builds the same corpus and its `chunks`, `source_files`, counts,
    statistics and normalised signature are compared with the reference's, and
    the reference reader then reads the port's database;
-4. an absolute-path row (differential only) proves the `Path.__truediv__`
-   override;
+4. an absolute-path row (differential only) is a **pinned divergence**: the
+   reference serves the file it names (`Path.__truediv__`), the port refuses
+   it with `source_path` because `source_files.path` is confined to the source
+   root (audit finding 014); the run asserts both;
 5. nine mutation probes run on copies of the index and source tree: byte change,
    deletion, truncation, non-UTF-8 (with a matching digest), out-of-range spans,
    `start > end` spans, negative spans, a tampered digest and a missing
@@ -706,9 +719,15 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
    probes are the documented exceptions above — the port refuses, the
    reference's silently invented body must differ from the row's own content
    (`reference_lossy`);
-6. a freshness probe runs **one** `dump` process over two queries and rewrites
-   the shared source file between them through a FIFO: the first query serves
-   the original digest, the second must re-read and report `source_changed`.
+
+The cross-query freshness probe — one `dump` process, two queries, the source
+rewritten between them through a FIFO — was removed with the confinement
+change (audit finding 014): a source that is not a regular file is
+`QueryError::SourcePath` by design, so the reader refuses the FIFO and the
+probe can no longer hand it a second body.  The property it pinned — the
+document cache lives for one public query, not for the handle — is held by
+`a_source_changed_between_two_queries_is_refused_by_the_second`
+(`crates/sag2-index/tests/source_dir.rs`), in-process and without a FIFO.
 
 Exit `0` = every row agrees and every probe was caught; `1` = a named
 divergence; `3` = the harness cannot proceed.  `--export-golden <dir>` writes
@@ -717,15 +736,14 @@ write unless the port already reproduces every row.
 
 This run is **local-only**: it imports the Python reference
 (`../SAG-Benchmark/sag2/scripts`, with `jieba`/`regex`/the compiled
-`sag_rank` extension), which no CI job has.  The freshness probe also needs
-`os.mkfifo`, so it runs on a POSIX host.
+`sag_rank` extension), which no CI job has.
 
 `golden-source/` is the frozen result (its own manifest, selector pins,
 `SOURCE_SIZE_LIMIT` and `format`, independent of `golden/`, which stays at its
 own budget).  `python3 tools/differential/ci_check.py --source-golden` replays
 it without a reference: it rebuilds with `--source-dir`, compares the build and
-read rows through the same comparators, re-runs all nine probes and the
-freshness probe against the port build, and refuses a golden that a contiguous
+read rows through the same comparators, re-runs all nine probes against the
+port build, and refuses a golden that a contiguous
 `start_char..end_char` slicer would pass — `multispan.md`'s chunk has three
 spans whose last gap is `"\n\n# Multi span\n\n"`, not `"\n\n"`, so its
 committed body is the span join only (`ci_check.join_discriminating_rows`).
