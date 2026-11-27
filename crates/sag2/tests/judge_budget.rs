@@ -18,6 +18,13 @@ use sag2::{
 /// 64000-token round below relies on that and checks it.
 const UNIT: &str = "token ";
 
+/// Doublings the search for the first refused count may make before it fails.
+/// The real encoder refuses near 32000 repeats (one token per unit, which the
+/// second test checks), so the search doubles 15 times to reach 32768; 20
+/// leaves five spare for another tokens-per-repeat rate, and stops a missing
+/// refusal at 2^20 repeats (about a million tokens) instead of hanging.
+const MAX_DOUBLINGS: u32 = 20;
+
 /// Answers every question with a valid score and keeps each payload it was
 /// given.
 #[derive(Default)]
@@ -129,7 +136,13 @@ fn a_candidate_above_32000_tokens_is_refused_without_a_request() {
     // lies between a count that fits and one that does not.
     let mut fits = 0;
     let mut refused = 1;
+    let mut doublings = 0;
     while score_one(&judge, refused).0.is_ok() {
+        doublings += 1;
+        assert!(
+            doublings <= MAX_DOUBLINGS,
+            "a candidate of {refused} units is scored: the context-budget refusal is missing"
+        );
         fits = refused;
         refused *= 2;
     }
