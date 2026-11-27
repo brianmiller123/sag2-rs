@@ -1,16 +1,20 @@
-//! The async wrappers must agree with the synchronous API and must apply
-//! backpressure at the index's query-worker count.
+//! The async wrappers must agree with the synchronous API, must apply
+//! backpressure at the index's query-worker count and must hold a call's
+//! permit until its blocking task ends, whether the caller dropped the future
+//! or the task failed.
 
 #![cfg(all(feature = "async", feature = "tiktoken"))]
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use futures_core::future::Future;
 use sag2::{
-    AsyncIndex, BatchedJudge, CorpusIndex, Document, IndexOptions, Judge, OracleJudge, Profile,
-    RebuildPolicy, SearchOptions,
+    AsyncError, AsyncIndex, BatchedJudge, Candidate, CorpusIndex, Document, IndexOptions, Judge,
+    JudgeError, OracleJudge, Profile, RebuildPolicy, RoundUsage, SearchContext, SearchOptions,
 };
 
 fn corpus() -> [Document<'static>; 5] {
@@ -72,6 +76,19 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("build a current-thread runtime")
+}
+
+/// Bound for the waits that poll a state the product gives no signal for;
+/// generous, because a loaded runner only slows the blocking pool.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// Yields until `condition` holds; fails the test after `limit`.
+async fn wait_for(limit: Duration, what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::task::yield_now().await;
+    }
 }
 
 /// The futures are moved into tokio tasks in real use; assert the bound at
@@ -167,4 +184,139 @@ fn async_expansion_matches_the_synchronous_call() {
         )))
         .expect("async expansion");
     assert_eq!(terms, sync_terms);
+}
+
+/// Reports entering `score`, then blocks until the test releases it and fails
+/// the round.
+struct BlockingJudge {
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Judge for BlockingJudge {
+    fn score(
+        &self,
+        _query: &str,
+        _candidates: &[Candidate],
+        _evidence: &[Candidate],
+        _context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        let _ = self.entered.send(());
+        let _ = self.release.lock().expect("release receiver").recv();
+        Err(JudgeError::Contract {
+            detail: "released by the test".to_owned(),
+        })
+    }
+}
+
+/// Releases a [`BlockingJudge`] when dropped, so that a failed assertion does
+/// not leave its blocking task running: the runtime waits for it to end.
+struct ReleaseOnDrop(mpsc::Sender<()>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
+/// A judge that panics inside `score`.
+struct PanickingJudge;
+
+impl Judge for PanickingJudge {
+    fn score(
+        &self,
+        _query: &str,
+        _candidates: &[Candidate],
+        _evidence: &[Candidate],
+        _context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        panic!("the judge under test panicked")
+    }
+}
+
+#[test]
+fn an_aborted_search_holds_its_permit_until_the_judge_returns() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let async_index = Arc::new(AsyncIndex::new(open_index(directory.path())));
+    let workers = async_index.index().query_workers();
+    let (entered, entries) = mpsc::channel();
+    let (release, releases) = mpsc::channel();
+    let judge: Arc<dyn Judge> = Arc::new(BlockingJudge {
+        entered,
+        release: Mutex::new(releases),
+    });
+
+    runtime().block_on(async {
+        // Dropped however the block ends, before the runtime is.
+        let _release_on_unwind = ReleaseOnDrop(release.clone());
+        let index = Arc::clone(&async_index);
+        let search = tokio::spawn(async move {
+            index
+                .search(judge, "anchor birthplace depicts", SearchOptions::default())
+                .await
+        });
+
+        wait_for(WAIT, "the judge to enter `score`", || {
+            entries.try_recv() == Ok(())
+        })
+        .await;
+        assert_eq!(
+            async_index.available_permits(),
+            workers - 1,
+            "a running search holds one permit"
+        );
+
+        search.abort();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        // Awaiting the aborted task guarantees that its future is dropped.
+        let aborted = search
+            .await
+            .expect_err("an aborted search does not complete");
+        assert!(aborted.is_cancelled(), "{aborted:?}");
+        assert_eq!(
+            async_index.available_permits(),
+            workers - 1,
+            "an aborted search keeps its permit while its judge is still running"
+        );
+
+        release
+            .send(())
+            .expect("the judge still waits for its release");
+        wait_for(WAIT, "the released judge's blocking task to end", || {
+            async_index.available_permits() == workers
+        })
+        .await;
+        assert_eq!(
+            async_index.available_permits(),
+            workers,
+            "a search whose judge returned gives its permit back"
+        );
+    });
+}
+
+#[test]
+fn a_panicking_judge_is_cancelled_and_releases_the_permit() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let async_index = Arc::new(AsyncIndex::new(open_index(directory.path())));
+    let workers = async_index.index().query_workers();
+
+    runtime().block_on(async {
+        let index = Arc::clone(&async_index);
+        let error = index
+            .search(
+                Arc::new(PanickingJudge),
+                "anchor birthplace depicts",
+                SearchOptions::default(),
+            )
+            .await
+            .expect_err("a panicking judge fails the search");
+        assert!(matches!(error, AsyncError::Cancelled), "{error:?}");
+        assert_eq!(
+            async_index.available_permits(),
+            workers,
+            "a cancelled search gives its permit back"
+        );
+    });
 }
