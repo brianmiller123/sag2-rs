@@ -462,8 +462,44 @@ against `sag2.CorpusIndex(db, rows, fingerprint)`.  Documented gaps:
   error semantics, and Gate D's `C6-source` fixture covers the built file.
 * **Directory corpus input.** `build --input <dir>` is a separate loader
   (title = file stem, `path` = relative path) that still produces the
-  materialised schema; `evaluate` always writes JSONL, so that loader's own
-  path and fingerprint handling is not compared, while the chunking it feeds is
+  materialised schema.  Its walk is compared with the reference's only tree
+  walk, `build_enterprise_index.py` (`:34-42`: `sorted(source.rglob("*.txt"))`,
+  each file's bytes and relative path recorded), by
+  `python3 tools/differential/directory_corpus.py` (`--reference`,
+  `--sag2-cli`, `--sag2-bench`, `--out`; exit `0` agreement, `1` a named
+  divergence, `3` the harness cannot proceed).  The fixture carries nested
+  directories, a name with a space, a file symlink, a non-ASCII directory and
+  the `Guide` / `Guide-mirror` pair.  The order is the reference's rule:
+  `pathlib` compares path components in code-point order
+  (`PurePath.__lt__`), on Linux, which is also how `PathBuf` orders them, so
+  every `Guide/…` row precedes `Guide-mirror/…` and a whole-string sort would
+  reverse that pair.  Two port builds are compared because the two binaries
+  prove different things.  `sag2-cli build --input <dir>` writes a
+  materialised index, which carries no `source_files` row, so what it proves
+  is the ordered `relpath` + digest list: the corpus fingerprint in its
+  `metadata.signature` must equal the documented formula (`sha256` over
+  `relpath\0sha256(bytes)\n`) computed over the reference's `documents.jsonl`
+  rows.  `sag2-bench build --input <dir> --source-dir <dir>` writes the
+  contentless layout, and its `source_files` triples
+  `(document_id, path, sha256)` are compared with the reference's element by
+  element.  Limits: the reference has no general directory loader, so the
+  comparison is against that one tree walk (`.txt` files,
+  `<source_id>__<slug>` names); title derivation is a dataset convention and
+  is not compared (the reference's `<slug>` with hyphens as spaces, the
+  port's file stem); the two fingerprints differ by definition (a content
+  digest versus a size-and-mtime inventory); directory symlinks are not
+  compared — with `documents/shortcut -> Guide/nested` added, the reference's
+  walk (`pathlib` on 3.10) does not descend and lists the same seven files,
+  `sag2-cli` follows the link and loads eight rows
+  (`shortcut/a04__detail.txt`, the one file under the link's target), and
+  `sag2-bench` does not descend but takes the link for a file and stops with
+  "Is a directory" (exit 3); the probe records this and asserts nothing.  The
+  reference ran under Python 3.10 with the harness's stubs (`tiktoken`,
+  `pyuca`) and the harness's backport of `hashlib.file_digest` (3.11+;
+  `sag2.py:1048` calls it), although the reference declares
+  `requires-python = ">=3.11"`.  The same tree and order are pinned
+  in-process by one unit test per loader (`corpus::tests` in both
+  `corpus.rs`), and the chunking the loader feeds is compared by the seeds
   (same row shape).
 * **Loader errors and cache reuse.** Malformed JSON, non-string fields, and
   rebuilding/reusing an existing index are outside the comparison; every case
