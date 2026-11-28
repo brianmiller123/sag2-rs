@@ -1417,8 +1417,7 @@ fn gate_d_index(
                 format!("{:?}", outcome.action),
             );
         }
-        let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|error| format!("cannot reopen {}: {error}", path.display()))?;
+        let db = open_index(&path)?;
         sag2_index::register_rank(&db)
             .map_err(|error| format!("cannot register the rank extension: {error}"))?;
         compare_index(
@@ -1504,6 +1503,26 @@ fn gate_d_index(
         },
         "passed": gate.diffs == 0,
     }))
+}
+
+/// Open the index `path` read-only for the comparison.
+///
+/// The open is routed through `sag2_index::inspect`, the port's choke point,
+/// so an index in WAL mode, or with a `-wal` beside it, is refused before
+/// SQLite opens it (CVE-2026-119375) and the refusal's message is this
+/// function's error.  Any other condition is left to the open below, which
+/// reports it as it always did.
+fn open_index(path: &Path) -> Result<Connection, String> {
+    if let Err(error) = sag2_index::inspect(path) {
+        if matches!(
+            error,
+            sag2_index::OpenError::WalBeside { .. } | sag2_index::OpenError::WalMode { .. }
+        ) {
+            return Err(error.to_string());
+        }
+    }
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("cannot reopen {}: {error}", path.display()))
 }
 
 fn read_chunk_goldens(options: &Options) -> Result<Vec<ChunkGolden>, String> {
@@ -5323,10 +5342,72 @@ fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        check, display_text, metadata_key_failure, serialise_spans, Case, Failure, HitGolden,
-        MAX_FAILURES,
+        check, display_text, metadata_key_failure, open_index, serialise_spans, Case, Failure,
+        HitGolden, MAX_FAILURES,
     };
-    use sag2_index::{Hit, QueryError};
+    use sag2_index::{CorpusIndex, DocumentIdx, Hit, IndexOptions, QueryError};
+
+    #[test]
+    fn a_wal_mode_index_is_refused_before_sqlite_opens_it() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let corpus = [sag2_index::Document {
+            title: "Anchor",
+            text: "Alice Paul birthplace.",
+            path: None,
+            idx: DocumentIdx::Absent,
+        }];
+        let (index, _) = CorpusIndex::open(
+            &path,
+            &corpus,
+            "wal-refusal-fixture",
+            IndexOptions {
+                index_workers: 1,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the index");
+        drop(index);
+        // Converted the way a tool that prefers WAL would leave it.
+        {
+            let db = rusqlite::Connection::open(&path).expect("open read-write");
+            let journal: String = db
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .expect("switch the index to WAL");
+            assert_eq!(journal, "wal");
+        }
+        let bytes = std::fs::read(&path).expect("read the index");
+        assert_eq!(&bytes[18..20], &[2, 2], "the fixture is in WAL mode");
+        let wal = {
+            let mut name = path.as_os_str().to_os_string();
+            name.push("-wal");
+            path.with_file_name(name)
+        };
+        assert!(
+            !wal.exists(),
+            "the last connection checkpointed the fixture's WAL away"
+        );
+
+        match open_index(&path) {
+            Ok(_) => panic!("a WAL-mode index was opened"),
+            Err(message) => {
+                assert!(
+                    message.contains(&path.display().to_string()),
+                    "the message names the file: {message}"
+                );
+                assert!(
+                    message.contains("CVE-2026-119375"),
+                    "the message names the advisory: {message}"
+                );
+                assert!(
+                    message.contains("rebuild the index"),
+                    "the message names the remedy: {message}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read(&path).expect("read the index"), bytes);
+        assert!(!wal.exists(), "nothing was written beside the index");
+    }
 
     fn bits(value: f64) -> String {
         value

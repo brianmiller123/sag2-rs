@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sag2_core::quote_term;
 
-use crate::open::{IndexIdentity, OpenError};
+use crate::open::{refuse_wal, IndexIdentity, OpenError};
 use crate::py312;
 use crate::retrieve::{
     decode_idfs, pruned_sql, quoted_phrases, rank_rows, run_query, top_idf_indices, Hit,
@@ -823,6 +823,16 @@ struct Reader {
 
 impl Reader {
     fn open(path: &Path) -> Result<Self, OpenError> {
+        // The entry point that built this pool checked the file when it
+        // opened; a builder entry point leaves the pool cold until the first
+        // query, and a `-wal` or a WAL-mode file can be put in its place
+        // meanwhile.  The same refusal as `open::inspect`, before SQLite
+        // opens the pair (CVE-2026-119375).
+        refuse_wal(
+            path,
+            |path, wal| OpenError::WalBeside { path, wal },
+            |path| OpenError::WalMode { path },
+        )?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         // `_initialize_queries` (`sag2.py:424-425`) for every connection.
         db.execute_batch("PRAGMA mmap_size=2147483648")?;
