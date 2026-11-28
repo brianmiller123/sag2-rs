@@ -14,6 +14,7 @@
 #![deny(missing_docs)]
 
 mod build;
+mod cache;
 mod expand;
 mod open;
 mod pool;
