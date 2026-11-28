@@ -215,3 +215,141 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    use sha2::{Digest, Sha256};
+
+    use super::{Corpus, Row};
+
+    /// The bytes `a06__latest.txt` reads: it is a symlink to
+    /// `Guide/nested/a04__detail.txt`, not a file of its own.
+    const DETAIL: &str = "Detail, read under its own name and under a06.\n";
+
+    /// `(relative path, bytes, is the symlink)` of every row in build order.
+    ///
+    /// The order is the reference's rule for a tree walk
+    /// (`build_enterprise_index.py:34`, `sorted(paths)`): `pathlib` compares
+    /// paths component by component, in code-point order (`PurePath.__lt__`,
+    /// `_cparts` before 3.12 and `_parts_normcase` from 3.12 on), which is
+    /// also how `PathBuf` orders them.  So `Guide` precedes `Guide-mirror`
+    /// and every `Guide/…` row comes first; sorting whole path strings
+    /// instead would put `Guide-mirror/…` first, `-` being under `/`.
+    /// `sag2-bench`'s `corpus.rs` tests the same tree with the same
+    /// expectations.
+    const ROWS: [(&str, &str, bool); 7] = [
+        (
+            "Guide/a02__readme.txt",
+            "Read this before the nested directories are walked.\n",
+            false,
+        ),
+        (
+            "Guide/a03__deep notes.txt",
+            "A name with a space compares as one component.\n",
+            false,
+        ),
+        ("Guide/nested/a04__detail.txt", DETAIL, false),
+        (
+            "Guide-mirror/a07__mirror.txt",
+            "The mirror sorts after the guide: `Guide` precedes `Guide-mirror`.\n",
+            false,
+        ),
+        (
+            "a01__intro.txt",
+            "The directory corpus begins here.\n",
+            false,
+        ),
+        ("a06__latest.txt", DETAIL, true),
+        ("文档/a05__说明.txt", "目录语料按路径分量排序。\n", false),
+    ];
+
+    /// `sha256` of `bytes`, lowercase hex, straight from `sha2`.
+    fn digest(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// The documented formula over `rows` in order: the `sha256` of
+    /// `relpath\0sha256(bytes)\n` for every row.
+    fn fingerprint(rows: [(&str, &str, bool); 7]) -> String {
+        let mut input = Vec::new();
+        for (path, bytes, _) in rows {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+            input.extend_from_slice(digest(bytes.as_bytes()).as_bytes());
+            input.push(b'\n');
+        }
+        digest(&input)
+    }
+
+    /// Write [`ROWS`] below `documents`: six files and the symlink to one.
+    fn write_tree(documents: &Path) {
+        for (path, bytes, is_link) in ROWS {
+            let file = documents.join(path);
+            fs::create_dir_all(file.parent().expect("a file has a directory"))
+                .expect("create the directories");
+            if is_link {
+                symlink("Guide/nested/a04__detail.txt", &file).expect("the file symlink");
+            } else {
+                fs::write(&file, bytes).expect("write the file");
+            }
+        }
+    }
+
+    fn path_of(row: &Row) -> &str {
+        row.path
+            .as_ref()
+            .and_then(|path| path.as_deref())
+            .expect("a directory row carries a present path")
+    }
+
+    #[test]
+    fn a_directory_loads_in_the_reference_order_with_a_content_fingerprint() {
+        let first = tempfile::tempdir().expect("temp dir");
+        let documents = first.path().join("documents");
+        write_tree(&documents);
+        let corpus = Corpus::load(&documents).expect("the tree loads");
+
+        // Seven rows, their relative paths in the reference's order.
+        let paths: Vec<&str> = corpus.rows.iter().map(path_of).collect();
+        assert_eq!(paths, ROWS.map(|(path, _, _)| path));
+        // The title is the file stem and the text the file's bytes: the
+        // symlink row reads its target under its own path.
+        for (row, (path, bytes, _)) in corpus.rows.iter().zip(ROWS) {
+            let stem = Path::new(path).file_stem().expect("a stem");
+            assert_eq!(row.title, stem.to_string_lossy(), "{path}");
+            assert_eq!(row.text, bytes, "{path}");
+        }
+        // The fingerprint is the documented digest over exactly those rows.
+        assert_eq!(corpus.fingerprint, fingerprint(ROWS));
+
+        // It follows the tree, not its location: a changed nested file ...
+        fs::write(
+            documents.join("Guide/nested/a04__detail.txt"),
+            "The detail was edited.\n",
+        )
+        .expect("rewrite the nested file");
+        let edited = Corpus::load(&documents).expect("the edited tree loads");
+        assert_ne!(edited.fingerprint, corpus.fingerprint);
+        // ... and a file added under `Guide/nested/` each move it, ...
+        fs::write(
+            documents.join("Guide/nested/a08__added.txt"),
+            "Added after the first load.\n",
+        )
+        .expect("add a nested file");
+        let added = Corpus::load(&documents).expect("the enlarged tree loads");
+        assert_ne!(added.fingerprint, edited.fingerprint);
+        // ... and the same tree in another directory keeps it.
+        let second = tempfile::tempdir().expect("a second temp dir");
+        let elsewhere = second.path().join("documents");
+        write_tree(&elsewhere);
+        let same_tree = Corpus::load(&elsewhere).expect("the second tree loads");
+        assert_eq!(same_tree.fingerprint, corpus.fingerprint);
+    }
+}
