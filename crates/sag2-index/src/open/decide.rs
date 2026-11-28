@@ -58,7 +58,7 @@ pub enum RebuildReason {
     SchemaDrift,
 }
 
-/// The observable outcome of [`open`].
+/// The observable outcome of [`open`](crate::open).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenOutcome {
     /// What happened to the file.
@@ -119,9 +119,10 @@ pub fn decide(
 
 /// [`decide`] with the dictionary fingerprint the caller resolved.
 ///
-/// `dictionary` is the [`DictionaryAnalysis::fingerprint`] of the directory the
-/// profile was resolved with, or `None` for a dictionary-free profile.  An index
-/// recorded with another dictionary is refused under every [`RebuildPolicy`],
+/// `dictionary` is the
+/// [`DictionaryAnalysis::fingerprint`](crate::DictionaryAnalysis::fingerprint) of the
+/// directory the profile was resolved with, or `None` for a dictionary-free profile.
+/// An index recorded with another dictionary is refused under every [`RebuildPolicy`],
 /// exactly like a profile mismatch: rebuilding would replace the token stream
 /// the index was built for.
 pub fn decide_with_dictionary(

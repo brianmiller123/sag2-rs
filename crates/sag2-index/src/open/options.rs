@@ -45,7 +45,7 @@ pub fn default_index_workers() -> usize {
         .clamp(1, 16)
 }
 
-/// Options for [`open`].
+/// Options for [`open`](crate::open).
 #[derive(Debug, Clone)]
 pub struct IndexOptions {
     /// Chunk target in characters ([`sag2_core::DEFAULT_CHUNK_CHARS`]).
@@ -75,19 +75,19 @@ pub struct IndexOptions {
     /// `dict.wordsidx`, `dict.words`).  It is loaded once per open and its
     /// fingerprint is recorded as `rust_index_metadata.analysis_dict`.  A
     /// Japanese profile without it fails closed
-    /// ([`AnalysisError::DictionaryMissing`]); every other profile has no
-    /// dictionary to read and refuses one
-    /// ([`AnalysisError::DictionaryUnused`]).
+    /// ([`AnalysisError::DictionaryMissing`](crate::AnalysisError::DictionaryMissing));
+    /// every other profile has no dictionary to read and refuses one
+    /// ([`AnalysisError::DictionaryUnused`](crate::AnalysisError::DictionaryUnused)).
     ///
     /// Requires the `lindera` feature; without it such a profile is
-    /// [`AnalysisError::DictionaryUnsupported`].
+    /// [`AnalysisError::DictionaryUnsupported`](crate::AnalysisError::DictionaryUnsupported).
     pub dictionary_dir: Option<PathBuf>,
     /// How hard the open may try to make the index match the corpus.
     pub rebuild: RebuildPolicy,
     /// Build inside a database this build does not own (`--force`).
     ///
-    /// [`CorpusIndex::open`] refuses to create the sag2 tables in an existing
-    /// SQLite file whose tables are not part of the sag2 schema: a mistyped
+    /// [`CorpusIndex::open`](crate::CorpusIndex::open) refuses to create the sag2 tables
+    /// in an existing SQLite file whose tables are not part of the sag2 schema: a mistyped
     /// `--output` would otherwise add a whole index inside the user's database
     /// and replace a same-shaped `metadata` row.  Set this to accept that
     /// deliberately.

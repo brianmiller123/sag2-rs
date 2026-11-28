@@ -467,7 +467,8 @@ impl CorpusIndex {
 /// and `profile`.
 ///
 /// This entry point resolves no dictionary, so a Japanese `profile` fails with
-/// [`OpenError::Analysis`] wrapping [`AnalysisError::DictionaryMissing`].  Use
+/// [`OpenError::Analysis`] wrapping
+/// [`AnalysisError::DictionaryMissing`](crate::AnalysisError::DictionaryMissing).  Use
 /// [`open`] with `IndexOptions::dictionary_dir` when the index needs a
 /// dictionary.
 pub fn open_readonly(

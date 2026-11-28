@@ -46,8 +46,8 @@ pub struct ExistingIndex {
     /// sag2 index only if every table is a sag2 table or SQLite's own
     /// bookkeeping (`sqlite_*`, which `ANALYZE` writes), its provenance proves
     /// sag2 origin, and the core tables have the columns this build reads (see
-    /// [`CorpusIndex::open`]).  Empty for a missing file and when a hot journal
-    /// short-circuits [`inspect`]: the file is mid-write and cannot be read
+    /// [`CorpusIndex::open`](crate::CorpusIndex::open)).  Empty for a missing file and when
+    /// a hot journal short-circuits [`inspect`]: the file is mid-write and cannot be read
     /// without writing, so ownership for such a file is proved on a recovered
     /// copy instead.
     pub tables: BTreeSet<String>,
@@ -504,8 +504,9 @@ pub(crate) fn wal_mode_message(path: &Path) -> String {
 /// Read the open-relevant facts about `path` without writing anything.
 ///
 /// This is the choke point every open of an index goes through first —
-/// [`open`], [`CorpusIndex::open`], [`open_readonly`], [`open_recorded`], the
-/// ownership check, and the gate tool's own read-only connection — so it is
+/// [`open`](crate::open), [`CorpusIndex::open`](crate::CorpusIndex::open),
+/// [`open_readonly`](crate::open_readonly), [`open_recorded`](crate::open_recorded),
+/// the ownership check, and the gate tool's own read-only connection — so it is
 /// where [`refuse_wal`] runs: a write-ahead-log file is refused here, before
 /// SQLite opens it and before a hot-journal verdict copies anything.
 pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
