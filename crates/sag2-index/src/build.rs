@@ -21,7 +21,9 @@ use sag2_core::{
 use sag2_json::{compact_json, Object, Value};
 use sha2::{Digest, Sha256};
 
-use crate::open::{IndexOptions, RuntimeVersions};
+use crate::open::{
+    refuse_wal, wal_beside_message, wal_mode_message, IndexOptions, RuntimeVersions,
+};
 use crate::signature::signature;
 use crate::statistics::Statistics;
 
@@ -106,8 +108,23 @@ pub enum BuildError {
     Analysis(AnalysisError),
     /// Chunking refused the configured target (`chunking.py:66`).
     Chunk(ChunkError),
+    /// The build target is, or sits beside, a write-ahead log: refused before
+    /// SQLite opens it, with the message of
+    /// [`OpenError::WalBeside`](crate::OpenError::WalBeside).
+    WalBeside {
+        /// The refused target.
+        path: PathBuf,
+        /// The `<path>-wal` beside it.
+        wal: PathBuf,
+    },
+    /// The build target's header declares WAL mode: refused before SQLite
+    /// opens it, with the message of
+    /// [`OpenError::WalMode`](crate::OpenError::WalMode).
+    WalMode {
+        /// The refused target.
+        path: PathBuf,
+    },
 }
-
 impl std::fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -128,6 +145,12 @@ impl std::fmt::Display for BuildError {
             ),
             BuildError::Analysis(error) => write!(formatter, "{error}"),
             BuildError::Chunk(error) => write!(formatter, "{error}"),
+            BuildError::WalBeside { path, wal } => {
+                write!(formatter, "{}", wal_beside_message(path, wal))
+            }
+            BuildError::WalMode { path } => {
+                write!(formatter, "{}", wal_mode_message(path))
+            }
         }
     }
 }
@@ -165,6 +188,13 @@ pub fn build(
     versions: &RuntimeVersions,
     dictionary: Option<&DictionaryAnalysis>,
 ) -> Result<Statistics, BuildError> {
+    // Before the parent directory is made and before SQLite opens the target
+    // (CVE-2026-119375); see `open::refuse_wal`.
+    refuse_wal(
+        path,
+        |path, wal| BuildError::WalBeside { path, wal },
+        |path| BuildError::WalMode { path },
+    )?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|error| BuildError::Io {
@@ -1799,5 +1829,101 @@ mod tests {
         assert!(is_latin_name('A' as u32));
         assert!(is_latin_name('é' as u32));
         assert!(!is_latin_name('Ω' as u32));
+    }
+
+    /// A WAL header announcing `page_size`, then zeros to one page: a `-wal`
+    /// whose page size is not the index's.
+    fn write_wal_header(wal: &Path, page_size: u32) {
+        let mut bytes = Vec::new();
+        for word in [0x377f_0682_u32, 3007000, page_size] {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        bytes.resize(32 + page_size as usize, 0);
+        fs::write(wal, bytes).expect("write the -wal");
+    }
+
+    #[test]
+    fn build_refuses_a_write_ahead_log_target_and_leaves_it_unchanged() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let corpus = [Document {
+            title: "Anchor",
+            text: "Alice Paul birthplace.",
+            path: None,
+            idx: DocumentIdx::Absent,
+        }];
+        let clean = directory.path().join("clean.sqlite");
+        super::build(
+            &clean,
+            &corpus,
+            "fixture",
+            &materialised(2200),
+            &RUNTIME_VERSIONS,
+            None,
+        )
+        .expect("the first build");
+
+        // A target whose header declares WAL mode.
+        let mode = directory.path().join("mode.sqlite");
+        fs::copy(&clean, &mode).expect("copy the index");
+        {
+            let db = Connection::open(&mode).expect("open read-write");
+            let journal: String = db
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .expect("switch the copy to WAL");
+            assert_eq!(journal, "wal");
+        }
+        let header = fs::read(&mode).expect("read the copy")[..20].to_vec();
+        assert_eq!(&header[18..20], &[2, 2], "the copy is in WAL mode");
+        let wal_of = |path: &Path| {
+            let mut name = path.as_os_str().to_os_string();
+            name.push("-wal");
+            PathBuf::from(name)
+        };
+        assert!(
+            !wal_of(&mode).exists(),
+            "the last connection checkpointed the copy's WAL away"
+        );
+        let before = fs::read(&mode).expect("read the copy");
+        match super::build(
+            &mode,
+            &corpus,
+            "fixture",
+            &materialised(2200),
+            &RUNTIME_VERSIONS,
+            None,
+        ) {
+            Err(BuildError::WalMode { path }) => assert_eq!(path, mode),
+            other => panic!("a WAL-mode target is refused, got {:?}", other.map(|_| ())),
+        }
+        assert_eq!(fs::read(&mode).expect("read the copy"), before);
+
+        // A rollback-journal target with a `-wal` beside it.
+        let beside = directory.path().join("beside.sqlite");
+        fs::copy(&clean, &beside).expect("copy the index");
+        write_wal_header(&wal_of(&beside), 1024);
+        let before = fs::read(&beside).expect("read the copy");
+        let wal_before = fs::read(wal_of(&beside)).expect("read the -wal");
+        match super::build(
+            &beside,
+            &corpus,
+            "fixture",
+            &materialised(2200),
+            &RUNTIME_VERSIONS,
+            None,
+        ) {
+            Err(BuildError::WalBeside { path, wal }) => {
+                assert_eq!(path, beside);
+                assert_eq!(wal, wal_of(&beside));
+            }
+            other => panic!(
+                "a `-wal` beside the target is refused, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+        assert_eq!(fs::read(&beside).expect("read the copy"), before);
+        assert_eq!(
+            fs::read(wal_of(&beside)).expect("read the -wal"),
+            wal_before
+        );
     }
 }

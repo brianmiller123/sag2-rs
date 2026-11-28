@@ -441,6 +441,35 @@ pub enum OpenError {
         /// The journal file that holds the interrupted transaction.
         journal: PathBuf,
     },
+    /// A sibling `<path>-wal` sits beside a rollback-journal database: a pair
+    /// SQLite 3.50.2 must not open (CVE-2026-119375).
+    ///
+    /// SQLite reads the file as a WAL-mode database as soon as the `-wal`
+    /// exists, whatever the database header says, and a WAL whose page size
+    /// differs from the database's makes it hand out the unread tail of a
+    /// page buffer as page content.  This build writes rollback-journal
+    /// indexes and never a `-wal` file, so an index with one beside it came
+    /// from someone else; it is refused before SQLite sees either file, and
+    /// `wal` names the file to delete.
+    WalBeside {
+        /// The refused database.
+        path: PathBuf,
+        /// The `<path>-wal` beside it.
+        wal: PathBuf,
+    },
+    /// The database header declares WAL mode: byte 18 or byte 19 is 2.
+    ///
+    /// A read-only open of such a file creates a `-wal` and a `-shm` beside
+    /// it and then reads through the `-wal` under the rule described at
+    /// [`OpenError::WalBeside`], so the file is refused before SQLite sees
+    /// it.  This is reported before `WalBeside` when both hold: then the
+    /// `-wal` beside the file may hold committed transactions, and deleting
+    /// it would lose them.  The builder cannot rebuild over this file
+    /// either; the index is built again elsewhere.
+    WalMode {
+        /// The refused database.
+        path: PathBuf,
+    },
     /// The file is a SQLite database this build does not own.
     ///
     /// Building there would create the sag2 tables inside someone else's file
@@ -614,6 +643,12 @@ impl std::fmt::Display for OpenError {
                  rebuild it",
                 journal.display()
             ),
+            OpenError::WalBeside { path, wal } => {
+                write!(formatter, "{}", wal_beside_message(path, wal))
+            }
+            OpenError::WalMode { path } => {
+                write!(formatter, "{}", wal_mode_message(path))
+            }
             OpenError::NotAnIndex { tables } => write!(
                 formatter,
                 "the file is a SQLite database this build does not own \
@@ -970,8 +1005,9 @@ fn recovered_ownership(path: &Path) -> Result<Ownership, OpenError> {
     let directory = create_verify_directory(path)?;
     let copy = directory.path().join("index.sqlite");
     std::fs::copy(path, &copy).map_err(|error| verify_copy(&copy, error))?;
-    let journal = journal_path(&copy);
-    std::fs::copy(journal_path(path), &journal).map_err(|error| verify_copy(&journal, error))?;
+    let journal = sibling(&copy, "-journal");
+    std::fs::copy(sibling(path, "-journal"), &journal)
+        .map_err(|error| verify_copy(&journal, error))?;
     {
         let db = Connection::open(&copy)
             .map_err(|error| verify_copy(&copy, std::io::Error::other(error)))?;
@@ -1428,11 +1464,12 @@ fn check_versions(
     check_dictionary(Some(metadata), dictionary)
 }
 
-/// `<path>-journal`: the rollback journal SQLite derives from the database
-/// filename, in the same directory.
-fn journal_path(path: &Path) -> PathBuf {
+/// `<path><suffix>`: a file SQLite derives from the database filename, in the
+/// same directory — the rollback journal (`-journal`) and the write-ahead
+/// log (`-wal`).
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
-    name.push("-journal");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -1462,7 +1499,97 @@ fn is_hot_journal(journal: &Path) -> bool {
     }
 }
 
+/// Refuse a write-ahead-log index before SQLite opens it (CVE-2026-119375).
+///
+/// SQLite [`SQLITE_VERSION`] — the version this build bundles and certifies —
+/// reads a database through a sibling `<path>-wal` as soon as that file
+/// exists, whatever the database header says, and a WAL whose page size
+/// differs from the database's makes it return the unread tail of a page
+/// buffer as page content.  The builder never writes such a pair
+/// ([`build`](crate::build) sets `journal_mode=TRUNCATE`), and neither does
+/// the reference, so an index that is, or sits beside, a write-ahead log came
+/// from someone else.  Two conditions are refused, in this order:
+///
+/// 1. the database header declares WAL mode — byte 18 or byte 19 is 2 — first,
+///    because when both hold the `-wal` beside the file may hold committed
+///    transactions and the remedy is not to delete it;
+/// 2. a `<path>-wal` exists, whatever the header says.
+///
+/// `mode` and `beside` build the caller's error for the two cases, so the
+/// builder reports the same refusal as its own error without a conversion
+/// that could fail.  Everything else is `Ok`: a path that is not a regular
+/// file (left to the existing error path, and never opened — a FIFO would
+/// block), a file shorter than the 100-byte header or without the SQLite
+/// magic (SQLite reports both as it always did), and a header the call could
+/// not read (SQLite cannot open the file either).  At most 100 bytes are read
+/// and the sibling is looked up with one [`symlink_metadata`](std::fs::symlink_metadata)
+/// call; nothing is written.
+pub(crate) fn refuse_wal<E>(
+    path: &Path,
+    beside: fn(PathBuf, PathBuf) -> E,
+    mode: fn(PathBuf) -> E,
+) -> Result<(), E> {
+    // Before any open, as `retrieve::read_source` does: a FIFO with no writer
+    // blocks in `open`.
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(());
+    }
+    let mut header = [0_u8; 100];
+    let complete = File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok();
+    if !complete || header[..16] != *b"SQLite format 3\0" {
+        return Ok(());
+    }
+    if header[18] == 2 || header[19] == 2 {
+        return Err(mode(path.to_owned()));
+    }
+    let wal = sibling(path, "-wal");
+    match std::fs::symlink_metadata(&wal) {
+        // Whatever its type: SQLite opens any `-wal` that is there, and a
+        // directory or a dangling link of that name fails the open anyway.
+        Ok(_) => Err(beside(path.to_owned(), wal)),
+        // Absent, or not to be found out (an unsearchable directory, a name
+        // too long for the file to exist): SQLite cannot open the pair either.
+        Err(_) => Ok(()),
+    }
+}
+
+/// The message of [`OpenError::WalBeside`] and of
+/// [`BuildError::WalBeside`](crate::BuildError::WalBeside).
+pub(crate) fn wal_beside_message(path: &Path, wal: &Path) -> String {
+    format!(
+        "the index {} has a write-ahead log beside it ({}); refusing to open \
+         it: SQLite {SQLITE_VERSION} can return uninitialized memory when a \
+         `-wal` file's page size differs from the database's \
+         (CVE-2026-119375). This build writes rollback-journal indexes and \
+         never a `-wal` file; delete the `-wal` file and open the index again",
+        path.display(),
+        wal.display()
+    )
+}
+
+/// The message of [`OpenError::WalMode`] and of
+/// [`BuildError::WalMode`](crate::BuildError::WalMode).
+pub(crate) fn wal_mode_message(path: &Path) -> String {
+    format!(
+        "the index {} is in WAL mode; refusing to open it: SQLite \
+         {SQLITE_VERSION} can return uninitialized memory when a `-wal` \
+         file's page size differs from the database's (CVE-2026-119375). This \
+         build writes rollback-journal indexes and never a WAL-mode one; \
+         rebuild the index at another path, or delete this file and build \
+         again",
+        path.display()
+    )
+}
+
 /// Read the open-relevant facts about `path` without writing anything.
+///
+/// This is the choke point every open of an index goes through first —
+/// [`open`], [`CorpusIndex::open`], [`open_readonly`], [`open_recorded`], the
+/// ownership check, and the gate tool's own read-only connection — so it is
+/// where [`refuse_wal`] runs: a write-ahead-log file is refused here, before
+/// SQLite opens it and before a hot-journal verdict copies anything.
 pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
     if path.is_dir() {
         return Err(OpenError::Directory(path.to_owned()));
@@ -1470,11 +1597,16 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
     if !path.exists() {
         return Ok(ExistingIndex::default());
     }
+    refuse_wal(
+        path,
+        |path, wal| OpenError::WalBeside { path, wal },
+        |path| OpenError::WalMode { path },
+    )?;
     // A hot journal means SQLite left a transaction half-applied.  Reading it
     // needs a write-capable open (which rolls the journal back); a read-only
     // pager is refused with `SQLITE_READONLY`.  This function must not write,
     // so it reports the journal and lets the decision table rebuild or refuse.
-    let journal = journal_path(path);
+    let journal = sibling(path, "-journal");
     if is_hot_journal(&journal) {
         return Ok(ExistingIndex {
             file_exists: true,
