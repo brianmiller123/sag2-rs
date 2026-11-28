@@ -5532,13 +5532,11 @@ mod tests {
         Path::new(GOLDEN).join(name)
     }
 
-    /// `Options` over the committed golden.  Nothing writes through it: the
-    /// two functions that copy an index into `cache` never receive it.
-    fn committed_options() -> Options {
-        Options {
-            golden: PathBuf::from(GOLDEN),
-            ..Options::default()
-        }
+    /// `Options` over the committed golden, its `cache` and `report` under
+    /// the caller's temporary `root`.  Nothing writes through it: the two
+    /// functions that copy an index into `cache` never receive it.
+    fn committed_options(root: &Path) -> Options {
+        options_on(PathBuf::from(GOLDEN), root)
     }
 
     /// The committed `manifest.json`, as the gate reads it.
@@ -5591,12 +5589,13 @@ mod tests {
         (golden, parsed)
     }
 
-    /// `Options` reading `golden`; the index cache stays under `root`, never
-    /// in the shared default directory.
+    /// `Options` reading `golden`; the index cache and the report stay under
+    /// `root`, never in the shared default locations.
     fn options_on(golden: PathBuf, root: &Path) -> Options {
         Options {
             golden,
             cache: root.join("cache"),
+            report: root.join("report.json"),
             ..Options::default()
         }
     }
@@ -5683,17 +5682,18 @@ mod tests {
     /// `ulp_flips` is exactly `wanted`.
     fn assert_flips(ulp_flips: &[serde_json::Value], wanted: &[Recorded], case: &str) {
         fn field(flip: &serde_json::Value, name: &str) -> String {
-            flip[name].as_str().unwrap_or_else(|| panic!("a {name}")).to_owned()
+            flip[name]
+                .as_str()
+                .unwrap_or_else(|| panic!("a {name}"))
+                .to_owned()
         }
         let shown: Vec<Recorded> = ulp_flips
             .iter()
-            .map(|flip| {
-                Recorded {
-                    case_id: field(flip, "case_id"),
-                    path: field(flip, "path"),
-                    expected: field(flip, "expected"),
-                    actual: field(flip, "actual"),
-                }
+            .map(|flip| Recorded {
+                case_id: field(flip, "case_id"),
+                path: field(flip, "path"),
+                expected: field(flip, "expected"),
+                actual: field(flip, "actual"),
             })
             .collect();
         assert_entries(&shown, wanted, case);
@@ -5801,7 +5801,11 @@ mod tests {
                 }
                 Change::Kind => {
                     let committed = field.as_str().expect("a kind").to_owned();
-                    let other = if committed == "word" { "name_phrase" } else { "word" };
+                    let other = if committed == "word" {
+                        "name_phrase"
+                    } else {
+                        "word"
+                    };
                     *field = serde_json::json!(other);
                     (path.to_owned(), other.to_owned(), committed)
                 }
@@ -5835,7 +5839,12 @@ mod tests {
                 }
             }
         };
-        recorded(record["case_id"].as_str().expect("a case id"), path, expected, actual)
+        recorded(
+            record["case_id"].as_str().expect("a case id"),
+            path,
+            expected,
+            actual,
+        )
     }
 
     /// What a seeded divergence must produce.
@@ -5863,8 +5872,8 @@ mod tests {
         }
     }
 
-/// One seeded divergence of a golden record (`Seed` is `sag2_index`'s).
-type Divergence = fn(&mut serde_json::Value) -> Seeded;
+    /// One seeded divergence of a golden record (`Seed` is `sag2_index`'s).
+    type Divergence = fn(&mut serde_json::Value) -> Seeded;
 
     /// The unperturbed record records nothing; every seeded divergence
     /// records exactly what its seed says.
@@ -5885,14 +5894,17 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
         }
     }
 
-    /// The fixture `compare_index` needs at its smallest, built as the gate
-    /// builds it: `C5`, the smallest `index_expected.jsonl` fixture with the
-    /// materialised schema (16 `chunks` rows carrying `content` and
-    /// `full_doc`) and with D4 probes (12); `C6-source` has fewer rows but is
-    /// contentless.  The record's JSON line comes along, to deserialize a
-    /// fresh copy for every seeded divergence.
-    fn built_c5() -> (tempfile::TempDir, PathBuf, String) {
-        let options = committed_options();
+    /// The fixture `compare_index` needs at its smallest in each layout,
+    /// built as the gate builds it: `C5`, the smallest `index_expected.jsonl`
+    /// fixture with the materialised schema (16 `chunks` rows carrying
+    /// `content` and `full_doc`) and with D4 probes (12); `C6-source`, the
+    /// only contentless one (8 rows, 3 `source_files` rows).  Returns the
+    /// directory, the index, the resolved source tree of a contentless
+    /// fixture and the record's JSON line, to deserialize a fresh copy for
+    /// every seeded divergence.
+    fn built(fixture: &str) -> (tempfile::TempDir, PathBuf, Option<PathBuf>, String) {
+        let directory = tempfile::tempdir().expect("index build directory");
+        let options = committed_options(directory.path());
         let (line, golden): (String, IndexGolden) =
             fs::read_to_string(golden_path("index_expected.jsonl"))
                 .expect("index_expected.jsonl")
@@ -5902,8 +5914,8 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
                         .ok()
                         .map(|golden| (line.to_owned(), golden))
                 })
-                .find(|(_, golden)| golden.fixture == "C5")
-                .expect("C5 in index_expected.jsonl");
+                .find(|(_, golden)| golden.fixture == fixture)
+                .unwrap_or_else(|| panic!("{fixture} in index_expected.jsonl"));
         let chunks = read_chunk_goldens(&options).expect("chunks.jsonl");
         let documents: Vec<sag2_index::Document> = chunks
             .iter()
@@ -5918,7 +5930,10 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
                 },
             })
             .collect();
-        let directory = tempfile::tempdir().expect("index build directory");
+        let source_dir = golden.source_dir.as_deref().map(|relative| {
+            fs::canonicalize(golden_path(relative))
+                .unwrap_or_else(|error| panic!("resolve {relative}: {error}"))
+        });
         let path = directory.path().join(&golden.index);
         sag2_index::CorpusIndex::open(
             &path,
@@ -5927,7 +5942,7 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
             sag2_index::IndexOptions {
                 chunk_chars: golden.chunk_chars,
                 index_workers: 1,
-                source_dir: None,
+                source_dir: source_dir.clone(),
                 profile: Profile::Sag2ZhV1,
                 dictionary_dir: None,
                 rebuild: sag2_index::RebuildPolicy::Always,
@@ -5935,15 +5950,20 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
             },
         )
         .map_err(|error| format!("{error}"))
-        .expect("build C5");
-        (directory, path, line)
+        .unwrap_or_else(|error| panic!("build {fixture}: {error}"));
+        (directory, path, source_dir, line)
     }
 
-    /// What `compare_index` records for `golden` against the built index:
-    /// the failures and the number of differences it counted.  Every call
-    /// opens the index afresh, as the gate does for each fixture: the
-    /// comparison creates a temporary table on its connection.
-    fn index_differences(index: &Path, golden: &IndexGolden) -> (Vec<Failure>, usize) {
+    /// What `compare_index` records for `golden` against the built index,
+    /// read as the gate reads it with `source_dir`: the failures and the
+    /// number of differences it counted.  Every call opens the index afresh,
+    /// as the gate does for each fixture: the comparison creates a temporary
+    /// table on its connection.
+    fn index_differences(
+        index: &Path,
+        source_dir: Option<&Path>,
+        golden: &IndexGolden,
+    ) -> (Vec<Failure>, usize) {
         let db = Connection::open_with_flags(index, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open the built index");
         sag2_index::register_rank(&db)
@@ -5956,7 +5976,7 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
             compare_index(
                 &db,
                 golden,
-                None,
+                source_dir,
                 &expected_rust_metadata(),
                 &golden.rust_index_metadata_keys,
                 &mut subchecks,
@@ -5970,190 +5990,199 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
 
     #[test]
     fn compare_index_records_each_seeded_difference() {
-        let (_directory, index, line) = built_c5();
+        let (_directory, index, _, line) = built("C5");
         type Seed = fn(&mut IndexGolden) -> Vec<Recorded>;
         let cases: Vec<(&str, Seed)> = vec![
-            (
-                "a changed DDL token",
-                |golden| {
-                    let schema = golden
-                        .schema
-                        .iter_mut()
-                        .find(|entry| entry.name == "chunks")
-                        .expect("the chunks schema entry");
-                    let sql = schema.sql.as_mut().expect("a CREATE statement");
-                    *sql = sql.replacen("CREATE TABLE chunks", "CREATE TABLE chunkz", 1);
-                    vec![recorded(
+            ("a changed DDL token", |golden| {
+                let schema = golden
+                    .schema
+                    .iter_mut()
+                    .find(|entry| entry.name == "chunks")
+                    .expect("the chunks schema entry");
+                let sql = schema.sql.as_mut().expect("a CREATE statement");
+                *sql = sql.replacen("CREATE TABLE chunks", "CREATE TABLE chunkz", 1);
+                vec![recorded(
+                    "C5",
+                    "sqlite_master/chunks",
+                    "CREATE TABLE chunkz",
+                    "CREATE TABLE chunks",
+                )]
+            }),
+            ("a changed chunk id", |golden| {
+                let id = golden.chunks[3].id;
+                golden.chunks[3].id = id + 1000;
+                vec![recorded(
+                    "C5",
+                    "chunks[3].id",
+                    (id + 1000).to_string(),
+                    id.to_string(),
+                )]
+            }),
+            ("a changed chunk span", |golden| {
+                let row = &mut golden.chunks[3];
+                let committed = row.spans.clone();
+                let mut spans: Vec<(u64, u64)> = serde_json::from_str(&committed).expect("spans");
+                spans[0].1 += 1;
+                row.spans = serialise_spans(&spans);
+                vec![recorded("C5", "chunks[3].spans", &row.spans, &committed)]
+            }),
+            ("a changed chunk content byte", |golden| {
+                let content = golden.chunks[3]
+                    .content
+                    .as_mut()
+                    .expect("materialised content");
+                let committed = content.clone();
+                *content = first_char_replaced(&committed);
+                let shown = |text: &str| text.chars().take(2).collect::<String>();
+                vec![recorded(
+                    "C5",
+                    "chunks[3].content",
+                    shown(content),
+                    shown(&committed),
+                )]
+            }),
+            ("a changed chunk character count", |golden| {
+                let row = &mut golden.chunks[3];
+                row.characters += 1;
+                vec![recorded(
+                    "C5",
+                    "chunks[3].characters",
+                    row.characters.to_string(),
+                    (row.characters - 1).to_string(),
+                )]
+            }),
+            ("a missing chunks row", |golden| {
+                let last = golden.chunks.pop().expect("chunks rows");
+                vec![
+                    recorded(
                         "C5",
-                        "sqlite_master/chunks",
-                        "CREATE TABLE chunkz",
-                        "CREATE TABLE chunks",
-                    )]
-                },
-            ),
-            (
-                "a changed chunk id",
-                |golden| {
-                    let id = golden.chunks[3].id;
-                    golden.chunks[3].id = id + 1000;
-                    vec![recorded(
+                        format!("chunks[{}]", golden.chunks.len()),
+                        "<missing>",
+                        format!("id {}", last.id),
+                    ),
+                    recorded(
                         "C5",
-                        "chunks[3].id",
-                        (id + 1000).to_string(),
-                        id.to_string(),
-                    )]
-                },
-            ),
-            (
-                "a changed chunk span",
-                |golden| {
-                    let row = &mut golden.chunks[3];
-                    let committed = row.spans.clone();
-                    let mut spans: Vec<(u64, u64)> =
-                        serde_json::from_str(&committed).expect("spans");
-                    spans[0].1 += 1;
-                    row.spans = serialise_spans(&spans);
-                    vec![recorded("C5", "chunks[3].spans", &row.spans, &committed)]
-                },
-            ),
-            (
-                "a changed chunk content byte",
-                |golden| {
-                    let content = golden.chunks[3]
-                        .content
-                        .as_mut()
-                        .expect("materialised content");
-                    let committed = content.clone();
-                    *content = first_char_replaced(&committed);
-                    let shown = |text: &str| text.chars().take(2).collect::<String>();
-                    vec![recorded(
-                        "C5",
-                        "chunks[3].content",
-                        shown(content),
-                        shown(&committed),
-                    )]
-                },
-            ),
-            (
-                "a changed chunk character count",
-                |golden| {
-                    let row = &mut golden.chunks[3];
-                    row.characters += 1;
-                    vec![recorded(
-                        "C5",
-                        "chunks[3].characters",
-                        row.characters.to_string(),
-                        (row.characters - 1).to_string(),
-                    )]
-                },
-            ),
-            (
-                "a missing chunks row",
-                |golden| {
-                    let last = golden.chunks.pop().expect("chunks rows");
-                    vec![
-                        recorded(
-                            "C5",
-                            format!("chunks[{}]", golden.chunks.len()),
-                            "<missing>",
-                            format!("id {}", last.id),
-                        ),
-                        recorded(
-                            "C5",
-                            "chunks/length",
-                            golden.chunks.len().to_string(),
-                            (golden.chunks.len() + 1).to_string(),
-                        ),
-                    ]
-                },
-            ),
-            (
-                "a changed chunk_fts row",
-                |golden| {
-                    let title = golden.fts_rows[3][1].as_str().expect("a title").to_owned();
-                    let changed = format!("X{title}");
-                    golden.fts_rows[3][1] = serde_json::json!(changed);
-                    vec![recorded("C5", "chunk_fts[3]", &changed, &title)]
-                },
-            ),
-            (
-                "an unexpected extra chunk_fts row",
-                |golden| {
-                    golden
-                        .fts_rows
-                        .push(golden.fts_rows.last().expect("fts rows").clone());
-                    vec![recorded(
-                        "C5",
-                        "chunk_fts/length",
-                        golden.fts_rows.len().to_string(),
-                        (golden.fts_rows.len() - 1).to_string(),
-                    )]
-                },
-            ),
-            (
-                "a changed D4 score byte",
-                |golden| {
-                    let probe = &mut golden.probes[0];
-                    let committed = probe.rows[0].1.clone();
-                    let low = u8::from_str_radix(&committed[14..], 16).expect("a hex byte");
-                    let flipped = low ^ 1;
-                    let changed = format!("{}{flipped:02x}", &committed[..14]);
-                    probe.rows[0].1 = changed.clone();
-                    vec![recorded(
-                        "C5",
-                        format!("probe[0]/{}", probe.query),
-                        &changed,
-                        &committed,
-                    )]
-                },
-            ),
-            (
-                "a changed statistics count",
-                |golden| {
-                    let mut statistics: serde_json::Value =
-                        serde_json::from_str(&golden.statistics).expect("statistics");
-                    let committed = statistics["total"].to_string();
-                    statistics["total"] =
-                        serde_json::json!(statistics["total"].as_i64().expect("a count") + 1);
-                    let changed = statistics["total"].to_string();
-                    golden.statistics = statistics.to_string();
-                    vec![recorded(
-                        "C5",
-                        "index_statistics.data.total",
-                        &changed,
-                        &committed,
-                    )]
-                },
-            ),
-            (
-                "a removed provenance key",
-                |golden| {
-                    golden.rust_index_metadata_keys.pop();
-                    // The declared keys and the index's agree, so both
-                    // columns show them; the golden's set is what differs.
-                    let mut keys: Vec<&str> = expected_rust_metadata().keys().copied().collect();
-                    keys.sort_unstable();
-                    let keys = format!("{keys:?}");
-                    vec![recorded(
-                        "C5",
-                        "rust_index_metadata/keys",
-                        &keys,
-                        &keys,
-                    )]
-                },
-            ),
+                        "chunks/length",
+                        golden.chunks.len().to_string(),
+                        (golden.chunks.len() + 1).to_string(),
+                    ),
+                ]
+            }),
+            ("a changed chunk_fts row", |golden| {
+                let title = golden.fts_rows[3][1].as_str().expect("a title").to_owned();
+                let changed = format!("X{title}");
+                golden.fts_rows[3][1] = serde_json::json!(changed);
+                vec![recorded("C5", "chunk_fts[3]", &changed, &title)]
+            }),
+            ("an unexpected extra chunk_fts row", |golden| {
+                golden
+                    .fts_rows
+                    .push(golden.fts_rows.last().expect("fts rows").clone());
+                vec![recorded(
+                    "C5",
+                    "chunk_fts/length",
+                    golden.fts_rows.len().to_string(),
+                    (golden.fts_rows.len() - 1).to_string(),
+                )]
+            }),
+            ("a changed D4 score byte", |golden| {
+                let probe = &mut golden.probes[0];
+                let committed = probe.rows[0].1.clone();
+                let low = u8::from_str_radix(&committed[14..], 16).expect("a hex byte");
+                let flipped = low ^ 1;
+                let changed = format!("{}{flipped:02x}", &committed[..14]);
+                probe.rows[0].1 = changed.clone();
+                vec![recorded(
+                    "C5",
+                    format!("probe[0]/{}", probe.query),
+                    &changed,
+                    &committed,
+                )]
+            }),
+            ("a changed statistics count", |golden| {
+                let mut statistics: serde_json::Value =
+                    serde_json::from_str(&golden.statistics).expect("statistics");
+                let committed = statistics["total"].to_string();
+                statistics["total"] =
+                    serde_json::json!(statistics["total"].as_i64().expect("a count") + 1);
+                let changed = statistics["total"].to_string();
+                golden.statistics = statistics.to_string();
+                vec![recorded(
+                    "C5",
+                    "index_statistics.data.total",
+                    &changed,
+                    &committed,
+                )]
+            }),
+            ("a removed provenance key", |golden| {
+                golden.rust_index_metadata_keys.pop();
+                // The declared keys and the index's agree, so both
+                // columns show them; the golden's set is what differs.
+                let mut keys: Vec<&str> = expected_rust_metadata().keys().copied().collect();
+                keys.sort_unstable();
+                let keys = format!("{keys:?}");
+                vec![recorded("C5", "rust_index_metadata/keys", &keys, &keys)]
+            }),
         ];
 
-        let (failures, diffs) = index_differences(&index, &serde_json::from_str(&line).expect("C5"));
+        let (failures, diffs) =
+            index_differences(&index, None, &serde_json::from_str(&line).expect("C5"));
         assert_failures(&failures, &[], "the unperturbed record");
         assert_eq!(diffs, 0);
         for (name, seed) in cases {
             let mut golden: IndexGolden = serde_json::from_str(&line).expect("C5");
             let wanted = seed(&mut golden);
-            let (failures, diffs) = index_differences(&index, &golden);
+            let (failures, diffs) = index_differences(&index, None, &golden);
             assert_failures(&failures, &wanted, name);
             assert_eq!(diffs, wanted.len(), "{name}: differences counted");
         }
+    }
+
+    #[test]
+    fn compare_index_records_a_seeded_source_files_difference() {
+        // `C6-source` is the only contentless fixture: `compare_index` reads
+        // `source_files` back for a `source_dir` build alone.
+        let (_directory, index, source_dir, line) = built("C6-source");
+        let source_dir = source_dir.as_deref().expect("a contentless fixture");
+        let committed: IndexGolden = serde_json::from_str(&line).expect("C6-source");
+        let (failures, diffs) = index_differences(&index, Some(source_dir), &committed);
+        assert_failures(&failures, &[], "the unperturbed record");
+        assert_eq!(diffs, 0);
+
+        // The first row's digest with its first hex digit moved.
+        let mut golden: IndexGolden = serde_json::from_str(&line).expect("C6-source");
+        let row = golden.source_files.first_mut().expect("a source_files row");
+        let digest = row.sha256.clone();
+        row.sha256 = format!(
+            "{}{}",
+            if digest.starts_with('0') { '1' } else { '0' },
+            &digest[1..]
+        );
+        let changed = row.sha256.clone();
+        let (document_id, path) = (row.document_id, row.path.clone());
+        let rows = golden.source_files.len();
+        let shown = |sha256: &str| {
+            format!(
+                "SourceFileGolden {{ document_id: {document_id}, path: {:?}, sha256: {:?} }}",
+                path, sha256
+            )
+        };
+        let (failures, diffs) = index_differences(&index, Some(source_dir), &golden);
+        let wanted = vec![recorded(
+            "C6-source",
+            format!("source_files[0]/{path}"),
+            format!(
+                "{rows} rows, first difference at 0: Some({})",
+                shown(&changed)
+            ),
+            format!("{rows} rows: Some({})", shown(&digest)),
+        )];
+        assert_failures(&failures, &wanted, "a changed source_files digest");
+        assert_eq!(
+            diffs,
+            wanted.len(),
+            "a changed source_files digest: differences counted"
+        );
     }
 
     /// The sort-key golden at the smallest size `gate_b_sortkeys` compares in
@@ -6210,7 +6239,9 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
         let base = 12 + index * 10;
         let side = |offset: usize| {
             u32::from_le_bytes(
-                data[base + offset..base + offset + 4].try_into().expect("a pair side"),
+                data[base + offset..base + offset + 4]
+                    .try_into()
+                    .expect("a pair side"),
             )
         };
         if data[base] == 0 {
@@ -6271,8 +6302,7 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
             |manifest| {
                 manifest["sortkeys"]["codepoints"]["codepoints"] =
                     serde_json::json!(records(&files.codepoints));
-                manifest["sortkeys"]["pairs"]["pairs"] =
-                    serde_json::json!(records(&files.pairs));
+                manifest["sortkeys"]["pairs"]["pairs"] = serde_json::json!(records(&files.pairs));
             },
         );
         let mut failures = Vec::new();
@@ -6297,28 +6327,25 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
 
         type Seed = fn(&mut SortkeysFiles) -> Vec<Recorded>;
         let cases: Vec<(&str, Seed)> = vec![
-            (
-                "a changed sort-key weight of a term",
-                |files| {
-                    let at = files
-                        .vocab
-                        .iter()
-                        .position(|line| key_of(line).len() >= 2)
-                        .expect("a term with two weights");
-                    let mut line = vocab_line(&files.vocab[at]);
-                    let mut changed = key_of(&files.vocab[at]);
-                    let golden = key_of(&files.vocab[at]);
-                    changed[1] += 1;
-                    line["key"] = serde_json::json!(changed);
-                    files.vocab[at] = line.to_string();
-                    vec![recorded(
-                        format!("sortkey/vocab/{}", line["term"].as_str().expect("a term")),
-                        "key",
-                        format!("{changed:?}"),
-                        format!("{golden:?}"),
-                    )]
-                },
-            ),
+            ("a changed sort-key weight of a term", |files| {
+                let at = files
+                    .vocab
+                    .iter()
+                    .position(|line| key_of(line).len() >= 2)
+                    .expect("a term with two weights");
+                let mut line = vocab_line(&files.vocab[at]);
+                let mut changed = key_of(&files.vocab[at]);
+                let golden = key_of(&files.vocab[at]);
+                changed[1] += 1;
+                line["key"] = serde_json::json!(changed);
+                files.vocab[at] = line.to_string();
+                vec![recorded(
+                    format!("sortkey/vocab/{}", line["term"].as_str().expect("a term")),
+                    "key",
+                    format!("{changed:?}"),
+                    format!("{golden:?}"),
+                )]
+            }),
             (
                 "two terms that trade places in the expected order",
                 |files| {
@@ -6343,48 +6370,47 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
                     files.vocab[first] = first_line.to_string();
                     files.vocab[second] = second_line.to_string();
                     vec![
-                        recorded("sortkey/vocab/order", "position 0", &second_term, &first_term),
+                        recorded(
+                            "sortkey/vocab/order",
+                            "position 0",
+                            &second_term,
+                            &first_term,
+                        ),
                         recorded("sortkey/vocab/order", "position 1", first_term, second_term),
                     ]
                 },
             ),
-            (
-                "a changed sort-key weight of a code point",
-                |files| {
-                    // The first code point whose key has two weights (U+0041 `A`).
-                    let cp = (0..SORTKEY_PREFIX)
-                        .find(|cp| {
-                            let at = codepoint_at(&files.codepoints, *cp);
-                            weights_at(&files.codepoints, at).len() >= 2
-                        })
-                        .expect("a code point with two weights");
-                    let at = codepoint_at(&files.codepoints, cp);
-                    let golden = weights_at(&files.codepoints, at);
-                    files.codepoints[at + 3] ^= 1;
-                    let changed = weights_at(&files.codepoints, at);
-                    vec![recorded(
-                        "sortkey/codepoints",
-                        format!("U+{cp:04X}"),
-                        format!("{changed:?}"),
-                        format!("{golden:?}"),
-                    )]
-                },
-            ),
-            (
-                "a changed comparison sign",
-                |files| {
-                    let (left, right) = pair_terms(&files.pairs, &files.vocab, 0);
-                    let golden = files.pairs[12 + 9] as i8;
-                    let changed = if golden == 0 { 1 } else { -golden };
-                    files.pairs[12 + 9] = changed as u8;
-                    vec![recorded(
-                        "sortkey/pairs",
-                        "pair 0",
-                        format!("{changed} ({left:?} vs {right:?})"),
-                        golden.to_string(),
-                    )]
-                },
-            ),
+            ("a changed sort-key weight of a code point", |files| {
+                // The first code point whose key has two weights (U+0041 `A`).
+                let cp = (0..SORTKEY_PREFIX)
+                    .find(|cp| {
+                        let at = codepoint_at(&files.codepoints, *cp);
+                        weights_at(&files.codepoints, at).len() >= 2
+                    })
+                    .expect("a code point with two weights");
+                let at = codepoint_at(&files.codepoints, cp);
+                let golden = weights_at(&files.codepoints, at);
+                files.codepoints[at + 3] ^= 1;
+                let changed = weights_at(&files.codepoints, at);
+                vec![recorded(
+                    "sortkey/codepoints",
+                    format!("U+{cp:04X}"),
+                    format!("{changed:?}"),
+                    format!("{golden:?}"),
+                )]
+            }),
+            ("a changed comparison sign", |files| {
+                let (left, right) = pair_terms(&files.pairs, &files.vocab, 0);
+                let golden = files.pairs[12 + 9] as i8;
+                let changed = if golden == 0 { 1 } else { -golden };
+                files.pairs[12 + 9] = changed as u8;
+                vec![recorded(
+                    "sortkey/pairs",
+                    "pair 0",
+                    format!("{changed} ({left:?} vs {right:?})"),
+                    golden.to_string(),
+                )]
+            }),
         ];
         for (name, seed) in cases {
             let mut files = committed.clone();
@@ -6399,12 +6425,11 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
     /// so `expansion`, `retrieve` and `repair` all stay covered behind two
     /// small indexes.
     fn expansion_records() -> Vec<serde_json::Value> {
-        let records: Vec<serde_json::Value> =
-            fs::read_to_string(golden_path("expansion.jsonl"))
-                .expect("expansion.jsonl")
-                .lines()
-                .map(|line| serde_json::from_str(line).expect("an expansion record"))
-                .collect();
+        let records: Vec<serde_json::Value> = fs::read_to_string(golden_path("expansion.jsonl"))
+            .expect("expansion.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("an expansion record"))
+            .collect();
         let smallest_fixture = |stage: &str| {
             let mut per_fixture: BTreeMap<&str, usize> = BTreeMap::new();
             for record in &records {
@@ -6521,18 +6546,16 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
         assert_seeded(
             &first("retrieve"),
             compared,
-            &[(
-                "a changed retrieved count",
-                |record| altered(record, "queries[0].retrieved_count", Change::Count(1)).into(),
-            )],
+            &[("a changed retrieved count", |record| {
+                altered(record, "queries[0].retrieved_count", Change::Count(1)).into()
+            })],
         );
         assert_seeded(
             &first("repair"),
             compared,
-            &[(
-                "a changed repaired text",
-                |record| altered(record, "repaired", Change::FirstChar).into(),
-            )],
+            &[("a changed repaired text", |record| {
+                altered(record, "repaired", Change::FirstChar).into()
+            })],
         );
     }
 
@@ -6635,7 +6658,12 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
                 altered(record, "term_scores[0].term_frequency", Change::Count(1)).into()
             }),
             ("a changed document frequency", |record| {
-                altered(record, "term_scores[0].document_frequency", Change::Count(1)).into()
+                altered(
+                    record,
+                    "term_scores[0].document_frequency",
+                    Change::Count(1),
+                )
+                .into()
             }),
             ("a changed seed document", |record| {
                 altered(record, "term_scores[0].seed_document_id", Change::Count(1)).into()
@@ -6644,16 +6672,31 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
                 altered(record, "term_scores[0].score_bits", Change::SignFlip).into()
             }),
             ("a changed unweighted score outside eq_f64", |record| {
-                altered(record, "term_scores[0].unweighted_score_bits", Change::SignFlip).into()
+                altered(
+                    record,
+                    "term_scores[0].unweighted_score_bits",
+                    Change::SignFlip,
+                )
+                .into()
             }),
             ("a changed seed weight outside eq_f64", |record| {
                 altered(record, "term_scores[0].seed_weight_bits", Change::SignFlip).into()
             }),
             ("a changed seed jev score outside eq_f64", |record| {
-                altered(record, "term_scores[0].seed_jev_score_bits", Change::SignFlip).into()
+                altered(
+                    record,
+                    "term_scores[0].seed_jev_score_bits",
+                    Change::SignFlip,
+                )
+                .into()
             }),
             ("a changed query context score outside eq_f64", |record| {
-                altered(record, "term_scores[0].query_context_score_bits", Change::SignFlip).into()
+                altered(
+                    record,
+                    "term_scores[0].query_context_score_bits",
+                    Change::SignFlip,
+                )
+                .into()
             }),
             ("a score one ulp away", |record| {
                 ulp_flip(record, "term_scores[0].score_bits")
@@ -6711,13 +6754,23 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
                 altered(record, "queries[0].selected", Change::Extra).into()
             }),
             ("a changed selected document", |record| {
-                altered(record, "queries[0].selected[0].document_id", Change::Count(1)).into()
+                altered(
+                    record,
+                    "queries[0].selected[0].document_id",
+                    Change::Count(1),
+                )
+                .into()
             }),
             ("a changed selected rank", |record| {
                 altered(record, "queries[0].selected[0].bm25_rank", Change::Count(1)).into()
             }),
             ("a changed bm25 score outside eq_f64", |record| {
-                altered(record, "queries[0].selected[0].bm25_score_bits", Change::SignFlip).into()
+                altered(
+                    record,
+                    "queries[0].selected[0].bm25_score_bits",
+                    Change::SignFlip,
+                )
+                .into()
             }),
             ("a bm25 score one ulp away", |record| {
                 ulp_flip(record, "queries[0].selected[0].bm25_score_bits")
@@ -6768,8 +6821,12 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
             ("a changed score outside eq_f64", |record| {
                 altered(record, "hits[0].score_bits", Change::SignFlip).into()
             }),
-            ("a score one ulp away", |record| ulp_flip(record, "hits[0].score_bits")),
-            ("a missing hit", |record| altered(record, "hits", Change::Missing).into()),
+            ("a score one ulp away", |record| {
+                ulp_flip(record, "hits[0].score_bits")
+            }),
+            ("a missing hit", |record| {
+                altered(record, "hits", Change::Missing).into()
+            }),
             ("an unexpected extra hit", |record| {
                 altered(record, "hits", Change::Extra).into()
             }),
@@ -6819,90 +6876,78 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
         // Every seed changes the key lines or the probe lines.
         type Seed = fn(&mut Vec<String>, &mut Vec<String>) -> Vec<Recorded>;
         let cases: Vec<(&str, Seed)> = vec![
-            (
-                "a changed probe token",
-                |_, probes| {
-                    let mut probe: serde_json::Value =
-                        serde_json::from_str(&probes[0]).expect("a probe");
-                    let golden: Vec<String> =
-                        serde_json::from_value(probe["tokens"].clone()).expect("tokens");
-                    let mut changed = golden.clone();
-                    let replaced = first_char_replaced(&changed[0]);
-                    changed[0] = replaced;
-                    let path = format!("tokenize({:?})", probe["key"].as_str().expect("a key"));
-                    probe["tokens"] = serde_json::json!(changed);
-                    probes[0] = probe.to_string();
-                    vec![recorded(
-                        "freq/probes",
-                        path,
-                        format!("{changed:?}"),
-                        format!("{golden:?}"),
-                    )]
-                },
-            ),
-            (
-                "a key the compiled table does not hold",
-                |keys, _| {
-                    // The first key sits on an anchor position, where the
-                    // public lookup must find it.
-                    let golden = keys[0].clone();
-                    let replaced = first_char_replaced(&golden);
-                    keys[0] = replaced;
-                    let changed = keys[0].clone();
-                    vec![
-                        recorded(
-                            "freq/keys",
-                            "missing",
-                            format!("{changed:?} is in the golden"),
-                            "absent from the compiled table",
-                        ),
-                        recorded(
-                            "freq/keys",
-                            "extra",
-                            "absent from the golden",
-                            format!("{golden:?} is in the compiled table"),
-                        ),
-                        recorded(
-                            "freq/anchors",
-                            "anchor[0]",
-                            format!("{changed:?} is findable"),
-                            "the lookup reports it absent",
-                        ),
-                    ]
-                },
-            ),
-            (
-                "a key the golden does not hold",
-                |keys, _| {
-                    let last = keys.pop().expect("a key");
-                    vec![
-                        recorded(
-                            "freq/keys",
-                            "count",
-                            keys.len().to_string(),
-                            (keys.len() + 1).to_string(),
-                        ),
-                        recorded(
-                            "freq/keys",
-                            "extra",
-                            "absent from the golden",
-                            format!("{last:?} is in the compiled table"),
-                        ),
-                    ]
-                },
-            ),
-            (
-                "two keys that trade places in the byte order",
-                |keys, _| {
-                    keys.swap(0, 1);
-                    vec![recorded(
+            ("a changed probe token", |_, probes| {
+                let mut probe: serde_json::Value =
+                    serde_json::from_str(&probes[0]).expect("a probe");
+                let golden: Vec<String> =
+                    serde_json::from_value(probe["tokens"].clone()).expect("tokens");
+                let mut changed = golden.clone();
+                let replaced = first_char_replaced(&changed[0]);
+                changed[0] = replaced;
+                let path = format!("tokenize({:?})", probe["key"].as_str().expect("a key"));
+                probe["tokens"] = serde_json::json!(changed);
+                probes[0] = probe.to_string();
+                vec![recorded(
+                    "freq/probes",
+                    path,
+                    format!("{changed:?}"),
+                    format!("{golden:?}"),
+                )]
+            }),
+            ("a key the compiled table does not hold", |keys, _| {
+                // The first key sits on an anchor position, where the
+                // public lookup must find it.
+                let golden = keys[0].clone();
+                let replaced = first_char_replaced(&golden);
+                keys[0] = replaced;
+                let changed = keys[0].clone();
+                vec![
+                    recorded(
                         "freq/keys",
-                        "order[0]",
-                        format!("{:?}", keys[0]),
-                        format!("{:?}", keys[1]),
-                    )]
-                },
-            ),
+                        "missing",
+                        format!("{changed:?} is in the golden"),
+                        "absent from the compiled table",
+                    ),
+                    recorded(
+                        "freq/keys",
+                        "extra",
+                        "absent from the golden",
+                        format!("{golden:?} is in the compiled table"),
+                    ),
+                    recorded(
+                        "freq/anchors",
+                        "anchor[0]",
+                        format!("{changed:?} is findable"),
+                        "the lookup reports it absent",
+                    ),
+                ]
+            }),
+            ("a key the golden does not hold", |keys, _| {
+                let last = keys.pop().expect("a key");
+                vec![
+                    recorded(
+                        "freq/keys",
+                        "count",
+                        keys.len().to_string(),
+                        (keys.len() + 1).to_string(),
+                    ),
+                    recorded(
+                        "freq/keys",
+                        "extra",
+                        "absent from the golden",
+                        format!("{last:?} is in the compiled table"),
+                    ),
+                ]
+            }),
+            ("two keys that trade places in the byte order", |keys, _| {
+                keys.swap(0, 1);
+                vec![recorded(
+                    "freq/keys",
+                    "order[0]",
+                    format!("{:?}", keys[0]),
+                    format!("{:?}", keys[1]),
+                )]
+            }),
         ];
         let (failures, section) = freq_compared(&keys, &probes);
         assert_failures(&failures, &[], "the unperturbed records");
@@ -6919,13 +6964,12 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
     /// The first `codepoints` records of the committed Unicode table `name`,
     /// with the manifest's spec for them.
     fn table(name: &str, codepoints: usize) -> (UnicodeTableSpec, Vec<u8>) {
-        let mut spec: UnicodeTableSpec = serde_json::from_value(
-            committed_manifest_value()["unicode_tables"][name].clone(),
-        )
-        .expect("a table spec");
+        let mut spec: UnicodeTableSpec =
+            serde_json::from_value(committed_manifest_value()["unicode_tables"][name].clone())
+                .expect("a table spec");
         let path = golden_path(&spec.path);
-        let data = gunzip(&path, &fs::read(&path).expect("the committed table"))
-            .expect("decompress");
+        let data =
+            gunzip(&path, &fs::read(&path).expect("the committed table")).expect("decompress");
         let end = 8 + codepoints * spec.record_bytes;
         spec.codepoints = codepoints;
         (spec, data[..end].to_vec())
@@ -6950,16 +6994,16 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
                 data[base + 5] ^= 1;
                 recorded("unicode/lower", "U+0041", mapped(data, base + 5), "[97]")
             }),
-            (
-                "lower",
-                FIRST_SURROGATE,
-                0xD800,
-                |data, base| {
-                    // A lone surrogate's record must be the identity.
-                    data[base + 5] ^= 1;
-                    recorded("unicode/lower", "U+D800", mapped(data, base + 5), "<surrogate>")
-                },
-            ),
+            ("lower", FIRST_SURROGATE, 0xD800, |data, base| {
+                // A lone surrogate's record must be the identity.
+                data[base + 5] ^= 1;
+                recorded(
+                    "unicode/lower",
+                    "U+D800",
+                    mapped(data, base + 5),
+                    "<surrogate>",
+                )
+            }),
             ("casefold", LATIN, 0x41, |data, base| {
                 data[base + 5] ^= 1;
                 recorded("unicode/casefold", "U+0041", mapped(data, base + 5), "[97]")
@@ -7027,7 +7071,14 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
     fn byte_changed(text: &str, at: usize) -> (String, String, String) {
         assert!(text.is_char_boundary(at + 1), "an ASCII byte at {at}");
         let mut changed = text.to_owned();
-        changed.replace_range(at..at + 1, if text[at..].starts_with('X') { "Y" } else { "X" });
+        changed.replace_range(
+            at..at + 1,
+            if text[at..].starts_with('X') {
+                "Y"
+            } else {
+                "X"
+            },
+        );
         let shown = |text: &str| {
             let quoted = format!("{:?}", &text[..at + 1]);
             quoted.trim_end_matches('"').to_owned()
@@ -7039,12 +7090,13 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
     /// `search_sag2` records for it on an index of its corpus built as Gate C
     /// builds it.
     fn searched() -> (String, Vec<Vec<u8>>) {
-        let options = committed_options();
+        let directory = tempfile::tempdir().expect("index directory");
+        let options = committed_options(directory.path());
         let spec = committed_manifest().search.expect("the search section");
         let path = options.golden.join(&spec.golden);
         let compressed = fs::read(&path).expect("the search golden");
-        let text = String::from_utf8(gunzip(&path, &compressed).expect("decompress"))
-            .expect("UTF-8");
+        let text =
+            String::from_utf8(gunzip(&path, &compressed).expect("decompress")).expect("UTF-8");
         let (line, case) = text
             .lines()
             .map(|line| {
@@ -7070,7 +7122,6 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
                 },
             })
             .collect();
-        let directory = tempfile::tempdir().expect("index directory");
         let path = directory.path().join("index.sqlite");
         let (index, _) = sag2_index::CorpusIndex::open(
             &path,
@@ -7109,74 +7160,61 @@ type Divergence = fn(&mut serde_json::Value) -> Seeded;
         type Seed = fn(&mut SearchCase, &mut Vec<Vec<u8>>) -> (Seeded, Counts);
         let (line, recorded_payloads) = searched();
         let cases: Vec<(&str, Seed)> = vec![
-            (
-                "a changed byte of the payload",
-                |case, _| {
-                    let payloads = case.payloads.len();
-                    let (key, at) = first_string_value(&case.payloads[0]);
-                    let path = format!("payloads[0] (byte {at}, /{key})");
-                    let (changed, shown_changed, shown_committed) =
-                        byte_changed(&case.payloads[0], at);
-                    case.payloads[0] = changed;
-                    (
-                        recorded(&case.case_id, path, shown_changed, shown_committed).into(),
-                        (payloads, payloads - 1, payloads, 1),
+            ("a changed byte of the payload", |case, _| {
+                let payloads = case.payloads.len();
+                let (key, at) = first_string_value(&case.payloads[0]);
+                let path = format!("payloads[0] (byte {at}, /{key})");
+                let (changed, shown_changed, shown_committed) = byte_changed(&case.payloads[0], at);
+                case.payloads[0] = changed;
+                (
+                    recorded(&case.case_id, path, shown_changed, shown_committed).into(),
+                    (payloads, payloads - 1, payloads, 1),
+                )
+            }),
+            ("a changed payload digest", |case, _| {
+                let payloads = case.payloads.len();
+                let golden = case.payloads_sha256[0].clone();
+                let changed = format!(
+                    "{}{}",
+                    &golden[..63],
+                    if golden.ends_with('0') { "1" } else { "0" }
+                );
+                case.payloads_sha256[0] = changed.clone();
+                (
+                    recorded(&case.case_id, "payloads_sha256[0]", changed, golden).into(),
+                    (payloads, payloads, payloads - 1, 1),
+                )
+            }),
+            ("a missing payload", |case, _| {
+                let payloads = case.payloads.len();
+                case.payloads_sha256.pop();
+                case.payloads.pop();
+                (
+                    recorded(
+                        &case.case_id,
+                        "payloads.len",
+                        (payloads - 1).to_string(),
+                        payloads.to_string(),
                     )
-                },
-            ),
-            (
-                "a changed payload digest",
-                |case, _| {
-                    let payloads = case.payloads.len();
-                    let golden = case.payloads_sha256[0].clone();
-                    let changed = format!(
-                        "{}{}",
-                        &golden[..63],
-                        if golden.ends_with('0') { "1" } else { "0" }
-                    );
-                    case.payloads_sha256[0] = changed.clone();
-                    (
-                        recorded(&case.case_id, "payloads_sha256[0]", changed, golden).into(),
-                        (payloads, payloads, payloads - 1, 1),
+                    .into(),
+                    (payloads - 1, 0, 0, 1),
+                )
+            }),
+            ("an unexpected extra payload", |case, _| {
+                let payloads = case.payloads.len();
+                case.payloads.push(case.payloads[0].clone());
+                case.payloads_sha256.push(case.payloads_sha256[0].clone());
+                (
+                    recorded(
+                        &case.case_id,
+                        "payloads.len",
+                        (payloads + 1).to_string(),
+                        payloads.to_string(),
                     )
-                },
-            ),
-            (
-                "a missing payload",
-                |case, _| {
-                    let payloads = case.payloads.len();
-                    case.payloads_sha256.pop();
-                    case.payloads.pop();
-                    (
-                        recorded(
-                            &case.case_id,
-                            "payloads.len",
-                            (payloads - 1).to_string(),
-                            payloads.to_string(),
-                        )
-                        .into(),
-                        (payloads - 1, 0, 0, 1),
-                    )
-                },
-            ),
-            (
-                "an unexpected extra payload",
-                |case, _| {
-                    let payloads = case.payloads.len();
-                    case.payloads.push(case.payloads[0].clone());
-                    case.payloads_sha256.push(case.payloads_sha256[0].clone());
-                    (
-                        recorded(
-                            &case.case_id,
-                            "payloads.len",
-                            (payloads + 1).to_string(),
-                            payloads.to_string(),
-                        )
-                        .into(),
-                        (payloads, payloads, payloads, 1),
-                    )
-                },
-            ),
+                    .into(),
+                    (payloads, payloads, payloads, 1),
+                )
+            }),
             (
                 "a changed byte of a recorded payload",
                 |case, recorded_payloads| {

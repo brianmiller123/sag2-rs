@@ -316,7 +316,10 @@ fn jsonl(lines: &[String]) -> String {
 fn is_sole_case(lines: &[String], at: usize) -> bool {
     fn case_id(line: &str) -> &str {
         let at = line.find("\"case_id\":").expect("a case id") + "\"case_id\":".len();
-        let id = line[at..].trim_start().strip_prefix('"').expect("a quoted id");
+        let id = line[at..]
+            .trim_start()
+            .strip_prefix('"')
+            .expect("a quoted id");
         &id[..id.find('"').expect("the end of the id")]
     }
     !lines
@@ -456,7 +459,10 @@ fn only_failure(report: &Value) -> &Value {
     let failures = report["failures"].as_array().expect("failures");
     assert_eq!(failures.len(), 1, "{failures:#?}");
     assert!(
-        report["ulp_flips"].as_array().expect("ulp_flips").is_empty(),
+        report["ulp_flips"]
+            .as_array()
+            .expect("ulp_flips")
+            .is_empty(),
         "{report}"
     );
     &failures[0]
@@ -490,17 +496,122 @@ fn gate_a_exits_two_naming_the_altered_id() {
     assert_exit_two(&output);
     let gate = &report["gates"]["A"];
     assert_eq!(
-        (gate["cases"].as_u64(), gate["passed"].as_u64(), gate["failed"].as_u64()),
+        (
+            gate["cases"].as_u64(),
+            gate["passed"].as_u64(),
+            gate["failed"].as_u64()
+        ),
         (Some(1), Some(0), Some(1)),
         "{report}"
     );
     let failure = only_failure(&report);
     assert_eq!(failure["case_id"], json!(case_id), "{failure}");
     assert_eq!(failure["path"], json!("hits[0].id"), "{failure}");
-    assert_eq!(failure["expected"], json!((id + 1).to_string()), "{failure}");
+    assert_eq!(
+        failure["expected"],
+        json!((id + 1).to_string()),
+        "{failure}"
+    );
     assert_eq!(failure["actual"], json!(id.to_string()), "{failure}");
     eprintln!(
         "gate_a_exits_two_naming_the_altered_id: {:.2} s",
+        started.elapsed().as_secs_f32()
+    );
+}
+
+/// `bits`, the golden's little-endian `struct.pack('<d')` hex, with the last
+/// bit of its mantissa flipped: one unit in the last place.  In that text
+/// the first byte is the mantissa's least significant one, so its last bit
+/// is the low bit of the second digit.
+fn last_bit_flipped(bits: &str) -> String {
+    assert_eq!(bits.len(), 16, "little-endian `struct.pack('<d')` hex");
+    let low = u32::from_str_radix(&bits[1..2], 16).expect("a hex digit") ^ 1;
+    format!("{}{low:x}{}", &bits[..1], &bits[2..])
+}
+
+/// `bits`, the golden's little-endian hex, as the integer bit pattern a
+/// report's `actual` column shows.
+fn bit_pattern(bits: &str) -> String {
+    let mut bytes = [0_u8; 8];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&bits[index * 2..index * 2 + 2], 16).expect("a hex byte");
+    }
+    format!("{:016x}", f64::from_le_bytes(bytes).to_bits())
+}
+
+#[test]
+fn gate_a_classifies_a_last_bit_score_difference_as_an_ulp_flip() {
+    let started = Instant::now();
+    let temp = tempfile::tempdir().expect("temp dir");
+    // One case's first score, one unit in the last place off wherever the
+    // golden records it: both projections, which must agree.
+    let mut lines = committed_lines("retrieve.jsonl");
+    let at = (0..lines.len())
+        .find(|&at| {
+            let case: Value = serde_json::from_str(&lines[at]).expect("a case");
+            is_sole_case(&lines, at)
+                && case["hits"][0]["score_bits"]
+                    .as_str()
+                    .is_some_and(|bits| bits.len() == 16)
+        })
+        .expect("a case of its own with a scored hit");
+    let mut case: Value = serde_json::from_str(&lines[at]).expect("a case");
+    let committed = case["hits"][0]["score_bits"]
+        .as_str()
+        .expect("score bits")
+        .to_owned();
+    let flipped = last_bit_flipped(&committed);
+    // The seed differs in one bit: one unit in the last place.
+    assert_eq!(
+        u64::from_str_radix(&bit_pattern(&committed), 16).expect("the bits")
+            ^ u64::from_str_radix(&bit_pattern(&flipped), 16).expect("the bits"),
+        1
+    );
+    case["hits"][0]["score_bits"] = json!(flipped);
+    case["scores_bits"][0] = json!(flipped);
+    let case_id = case["case_id"].as_str().expect("a case id").to_owned();
+    lines[at] = case.to_string();
+    let (golden, manifest) =
+        perturbed_golden(temp.path(), "retrieve.jsonl", jsonl(&lines).as_bytes());
+
+    let (output, report) = run_gate(temp.path(), "A", &golden, manifest, &["--filter", &case_id]);
+
+    // An ulp flip is a bit difference first (`eq_f64` only classifies it):
+    // the case fails, the gate exits 2, and the flip is counted apart.
+    assert_exit_two(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "gate A: 1 cases, 0 passed, 1 failed, 1 ulp_flips"),
+        "stdout: {stdout}"
+    );
+    let gate = &report["gates"]["A"];
+    assert_eq!(
+        (
+            gate["cases"].as_u64(),
+            gate["passed"].as_u64(),
+            gate["failed"].as_u64(),
+            gate["ulp_flips"].as_u64()
+        ),
+        (Some(1), Some(0), Some(1), Some(1)),
+        "{report}"
+    );
+    let failures = report["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 1, "{report}");
+    assert_eq!(failures[0]["path"], json!("hits[0].score"), "{failures:#?}");
+    let flips = report["ulp_flips"].as_array().expect("ulp_flips");
+    assert_eq!(flips.len(), 1, "{report}");
+    assert_eq!(flips[0]["case_id"], json!(case_id), "{flips:#?}");
+    assert_eq!(flips[0]["position"], json!(0), "{flips:#?}");
+    assert_eq!(flips[0]["expected"], json!(flipped), "{flips:#?}");
+    assert_eq!(
+        flips[0]["actual"],
+        json!(bit_pattern(&committed)),
+        "{flips:#?}"
+    );
+    eprintln!(
+        "gate_a_classifies_a_last_bit_score_difference_as_an_ulp_flip: {:.2} s",
         started.elapsed().as_secs_f32()
     );
 }
@@ -543,8 +654,16 @@ fn gate_b_exits_two_naming_the_altered_sort_key_weight() {
     let failure = only_failure(&report);
     assert_eq!(failure["case_id"], json!(case_id), "{failure}");
     assert_eq!(failure["path"], json!("key"), "{failure}");
-    assert_eq!(failure["expected"], json!(format!("{changed:?}")), "{failure}");
-    assert_eq!(failure["actual"], json!(format!("{golden_key:?}")), "{failure}");
+    assert_eq!(
+        failure["expected"],
+        json!(format!("{changed:?}")),
+        "{failure}"
+    );
+    assert_eq!(
+        failure["actual"],
+        json!(format!("{golden_key:?}")),
+        "{failure}"
+    );
     eprintln!(
         "gate_b_exits_two_naming_the_altered_sort_key_weight: {:.2} s",
         started.elapsed().as_secs_f32()
@@ -570,8 +689,11 @@ fn gate_c_exits_two_naming_the_altered_field() {
     case["ranked_ids"][0] = json!(id + 1);
     let case_id = case["case_id"].as_str().expect("a case id").to_owned();
     lines[at] = case.to_string();
-    let (golden, manifest) =
-        perturbed_golden(temp.path(), "search.jsonl.gz", &gzip(jsonl(&lines).as_bytes()));
+    let (golden, manifest) = perturbed_golden(
+        temp.path(),
+        "search.jsonl.gz",
+        &gzip(jsonl(&lines).as_bytes()),
+    );
 
     let (output, report) = run_gate(
         temp.path(),
@@ -584,7 +706,11 @@ fn gate_c_exits_two_naming_the_altered_field() {
     assert_exit_two(&output);
     let gate = &report["gates"]["C"];
     assert_eq!(
-        (gate["cases"].as_u64(), gate["passed"].as_u64(), gate["failed"].as_u64()),
+        (
+            gate["cases"].as_u64(),
+            gate["passed"].as_u64(),
+            gate["failed"].as_u64()
+        ),
         (Some(1), Some(0), Some(1)),
         "{report}"
     );
@@ -600,7 +726,11 @@ fn gate_c_exits_two_naming_the_altered_field() {
     let failure = only_failure(&report);
     assert_eq!(failure["case_id"], json!(case_id), "{failure}");
     assert_eq!(failure["path"], json!("result.ranked_ids[0]"), "{failure}");
-    assert_eq!(failure["expected"], json!((id + 1).to_string()), "{failure}");
+    assert_eq!(
+        failure["expected"],
+        json!((id + 1).to_string()),
+        "{failure}"
+    );
     assert_eq!(failure["actual"], json!(id.to_string()), "{failure}");
     eprintln!(
         "gate_c_exits_two_naming_the_altered_field: {:.2} s",
@@ -619,7 +749,10 @@ fn gate_d_exits_two_naming_the_altered_token() {
     let lines = committed_lines("tokenizer.jsonl");
     let mut segment: Value = serde_json::from_str(&lines[0]).expect("a segment");
     let tokens: Vec<String> = serde_json::from_value(segment["tokens"].clone()).expect("tokens");
-    let case_id = segment["segment_id"].as_str().expect("a segment id").to_owned();
+    let case_id = segment["segment_id"]
+        .as_str()
+        .expect("a segment id")
+        .to_owned();
     let mut changed = tokens.clone();
     changed[0] = first_char_replaced(&tokens[0]);
     segment["tokens"] = json!(changed);
@@ -630,7 +763,13 @@ fn gate_d_exits_two_naming_the_altered_token() {
     );
     manifest["tokenizer"]["segments"] = json!(1);
 
-    let (output, report) = run_gate(temp.path(), "D", &golden, manifest, &["--fixtures", "tokenizer"]);
+    let (output, report) = run_gate(
+        temp.path(),
+        "D",
+        &golden,
+        manifest,
+        &["--fixtures", "tokenizer"],
+    );
 
     assert_exit_two(&output);
     let section = &report["gates"]["D"]["sections"]["tokenizer"];
@@ -640,8 +779,16 @@ fn gate_d_exits_two_naming_the_altered_token() {
     let failure = only_failure(&report);
     assert_eq!(failure["case_id"], json!(case_id), "{failure}");
     assert_eq!(failure["path"], json!("tokens[0]"), "{failure}");
-    assert_eq!(failure["expected"], json!(format!("{:?}", changed[0])), "{failure}");
-    assert_eq!(failure["actual"], json!(format!("{:?}", tokens[0])), "{failure}");
+    assert_eq!(
+        failure["expected"],
+        json!(format!("{:?}", changed[0])),
+        "{failure}"
+    );
+    assert_eq!(
+        failure["actual"],
+        json!(format!("{:?}", tokens[0])),
+        "{failure}"
+    );
     eprintln!(
         "gate_d_exits_two_naming_the_altered_token: {:.2} s",
         started.elapsed().as_secs_f32()
@@ -680,7 +827,11 @@ fn gate_a_beyond_the_failure_cap_counts_every_case_failed() {
     );
     let gate = &report["gates"]["A"];
     assert_eq!(
-        (gate["cases"].as_u64(), gate["passed"].as_u64(), gate["failed"].as_u64()),
+        (
+            gate["cases"].as_u64(),
+            gate["passed"].as_u64(),
+            gate["failed"].as_u64()
+        ),
         (Some(cases as u64), Some(0), Some(cases as u64)),
         "{report}"
     );
