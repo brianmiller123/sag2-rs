@@ -1593,7 +1593,10 @@ mod tests {
         fs::write(directory.path().join("dsid_2__Manual.md"), second).expect("write source");
         fs::write(directory.path().join("dsid_3__Guide.md"), first).expect("write source");
         // The third row repeats the first — the same stripped title over the
-        // same file bytes — under another path and `idx`.
+        // same file bytes — under another path and `idx`.  Its caller text is
+        // the stripped title, not the file's text: a contentless build keys
+        // duplicates on the file it reads, so the row is a duplicate all the
+        // same, and a key taken from the caller's text would index it.
         let corpus = [
             Document {
                 title: "Guide",
@@ -1609,7 +1612,7 @@ mod tests {
             },
             Document {
                 title: "  Guide ",
-                text: "ignored",
+                text: "Guide",
                 path: Some("dsid_3__Guide.md"),
                 idx: DocumentIdx::Text("dsid_3"),
             },
