@@ -244,7 +244,7 @@ pub(super) fn check_analysis(stored: Option<&str>, profile: Profile) -> Result<(
 /// because those same nine keys are identical across pipeline revisions and
 /// cannot tell one stream from another.  An absent row belongs to an index from
 /// before the pipeline was versioned, which is stale by definition.
-pub(super) fn check_analysis_version(
+fn check_analysis_version(
     metadata: Option<&BTreeMap<String, String>>,
     profile: Profile,
 ) -> Result<(), OpenError> {

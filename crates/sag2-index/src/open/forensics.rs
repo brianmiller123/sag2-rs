@@ -224,7 +224,7 @@ pub(super) fn ownership(path: &Path, existing: &ExistingIndex) -> Result<Ownersh
 ///
 /// A file with no tables at all is an empty SQLite database: there is nothing
 /// to replace, so a build may use it.
-pub(super) fn ownership_of(
+fn ownership_of(
     path: &Path,
     tables: &BTreeSet<String>,
     signature: Option<&str>,
@@ -292,7 +292,7 @@ pub(super) fn ownership_of(
 /// Every failure of making or opening the copy is [`OpenError::VerifyCopy`],
 /// naming the location that failed and the OS error.  A verdict error that
 /// [`ownership_of`] produces on the recovered copy is that error itself.
-pub(super) fn recovered_ownership(path: &Path) -> Result<Ownership, OpenError> {
+fn recovered_ownership(path: &Path) -> Result<Ownership, OpenError> {
     let directory = create_verify_directory(path)?;
     let copy = directory.path().join("index.sqlite");
     std::fs::copy(path, &copy).map_err(|error| verify_copy(&copy, error))?;
@@ -384,7 +384,7 @@ fn verify_copy(path: &Path, source: std::io::Error) -> OpenError {
 /// `<path><suffix>`: a file SQLite derives from the database filename, in the
 /// same directory — the rollback journal (`-journal`) and the write-ahead
 /// log (`-wal`).
-pub(super) fn sibling(path: &Path, suffix: &str) -> PathBuf {
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
@@ -543,7 +543,7 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
 /// [`is_hot_journal`] again would re-classify a torn header the same way and
 /// hide the table list the check needs.  The error is SQLite's own, so the
 /// ownership check can name the copy it came from.
-pub(super) fn read_index_facts(path: &Path) -> Result<ExistingIndex, rusqlite::Error> {
+fn read_index_facts(path: &Path) -> Result<ExistingIndex, rusqlite::Error> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tables: BTreeSet<String> = db
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
