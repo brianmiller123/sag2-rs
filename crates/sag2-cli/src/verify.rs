@@ -5342,7 +5342,7 @@ fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sag2_index::{Hit, QueryError};
+    use sag2_index::{CorpusIndex, DocumentIdx, Hit, IndexOptions, QueryError};
 
     #[test]
     fn a_wal_mode_index_is_refused_before_sqlite_opens_it() {
