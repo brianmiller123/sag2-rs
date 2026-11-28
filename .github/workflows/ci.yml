@@ -129,6 +129,13 @@ jobs:
           cargo build --locked -p sag2-core --features lindera
           cargo build --locked -p sag2 --features lindera
           cargo build --locked -p sag2-cli --features lindera
+      # The Japanese tests need no downloaded ipadic: they compile the tiny
+      # dictionary committed under `crates/sag2-core/tests/data/ipadic-mini/`
+      # with lindera's builder, a dev-dependency of the two crates.
+      - name: lindera segmentation runs against a dictionary built at test time
+        run: |
+          cargo test --locked -p sag2-core --features lindera --test lindera_dictionary
+          cargo test --locked -p sag2-index --features lindera --test expansion_words
 
   gates:
     name: gates A-D
