@@ -471,7 +471,8 @@ against `sag2.CorpusIndex(db, rows, fingerprint)`.  Documented gaps:
   directories, a name with a space, a file symlink, a non-ASCII directory and
   the `Guide` / `Guide-mirror` pair.  The order is the reference's rule:
   `pathlib` compares path components in code-point order
-  (`PurePath.__lt__`), on Linux, which is also how `PathBuf` orders them, so
+  (`PurePath.__lt__`) — which for UTF-8 names, on Linux, is also how
+  `PathBuf` orders them — so
   every `Guide/…` row precedes `Guide-mirror/…` and a whole-string sort would
   reverse that pair.  Two port builds are compared because the two binaries
   prove different things.  `sag2-cli build --input <dir>` writes a
@@ -493,14 +494,16 @@ against `sag2.CorpusIndex(db, rows, fingerprint)`.  Documented gaps:
   `sag2-cli` follows the link and loads eight rows
   (`shortcut/a04__detail.txt`, the one file under the link's target), and
   `sag2-bench` does not descend but takes the link for a file and stops with
-  "Is a directory" (exit 3); the probe records this and asserts nothing.  The
+  "Is a directory" (exit 3); the probe asserts each of the three against its
+  documented walk.  The
   reference ran under Python 3.10 with the harness's stubs (`tiktoken`,
   `pyuca`) and the harness's backport of `hashlib.file_digest` (3.11+;
   `sag2.py:1048` calls it), although the reference declares
   `requires-python = ">=3.11"`.  The same tree and order are pinned
   in-process by one unit test per loader (`corpus::tests` in both
-  `corpus.rs`), and the chunking the loader feeds is compared by the seeds
-  (same row shape).
+  `corpus.rs`), and so is the directory symlink (`shortcut -> Guide/nested`:
+  followed by `sag2-cli`, "Is a directory" for `sag2-bench`); the chunking
+  the loader feeds is compared by the seeds (same row shape).
 * **Loader errors and cache reuse.** Malformed JSON, non-string fields, and
   rebuilding/reusing an existing index are outside the comparison; every case
   builds into a fresh directory.

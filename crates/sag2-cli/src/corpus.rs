@@ -277,7 +277,7 @@ mod tests {
 
     /// The documented formula over `rows` in order: the `sha256` of
     /// `relpath\0sha256(bytes)\n` for every row.
-    fn fingerprint(rows: [(&str, &str, bool); 7]) -> String {
+    fn fingerprint<const N: usize>(rows: [(&str, &str, bool); N]) -> String {
         let mut input = Vec::new();
         for (path, bytes, _) in rows {
             input.extend_from_slice(path.as_bytes());
@@ -351,5 +351,39 @@ mod tests {
         write_tree(&elsewhere);
         let same_tree = Corpus::load(&elsewhere).expect("the second tree loads");
         assert_eq!(same_tree.fingerprint, corpus.fingerprint);
+    }
+
+    /// `collect_files` follows a symlink to a directory (`Path::is_dir` is
+    /// `fs::metadata` semantics): the files under its target are listed under
+    /// the link's own path, and the fingerprint covers them.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_symlink_is_followed_and_its_files_listed_under_it() {
+        let temporary = tempfile::tempdir().expect("temp dir");
+        let documents = temporary.path().join("documents");
+        write_tree(&documents);
+        symlink("Guide/nested", documents.join("shortcut")).expect("the directory symlink");
+        let corpus = Corpus::load(&documents).expect("the tree with the link loads");
+
+        // Eight rows: `shortcut` sorts between `a06__latest.txt` and `文档`,
+        // and its one file reads the target's bytes.
+        let expected = [
+            ROWS[0],
+            ROWS[1],
+            ROWS[2],
+            ROWS[3],
+            ROWS[4],
+            ROWS[5],
+            ("shortcut/a04__detail.txt", DETAIL, true),
+            ROWS[6],
+        ];
+        let paths: Vec<&str> = corpus.rows.iter().map(path_of).collect();
+        assert_eq!(paths, expected.map(|(path, _, _)| path));
+        for (row, (path, bytes, _)) in corpus.rows.iter().zip(expected) {
+            let stem = Path::new(path).file_stem().expect("a stem");
+            assert_eq!(row.title, stem.to_string_lossy(), "{path}");
+            assert_eq!(row.text, bytes, "{path}");
+        }
+        assert_eq!(corpus.fingerprint, fingerprint(expected));
     }
 }

@@ -1050,8 +1050,10 @@ class DependencyTest(unittest.TestCase):
 class FileDigestBackportTest(unittest.TestCase):
     """`reference.file_digest`, the harness's backport of `hashlib.file_digest`
     (3.11+): it hashes a binary file as `hashlib.sha256` does, for a name and
-    for a callable, at every size around a `2**18`-byte chunk boundary, and it
-    is installed only where the interpreter lacks the function."""
+    for a callable, at every size around a `2**18`-byte chunk boundary; a
+    `BytesIO` from its buffer; refuses what is not open for binary reading;
+    and it is installed only where the interpreter lacks the function.  On
+    3.11+ every case is also run through the stdlib's own function."""
 
     SIZES = (0, 1, 2**18 - 1, 2**18, 2**18 + 1, 3 * 2**18 + 7)
 
@@ -1076,22 +1078,79 @@ class FileDigestBackportTest(unittest.TestCase):
                             native = hashlib.file_digest(stream, digest)
                             self.assertEqual(result.digest(), native.digest())
 
+    def test_a_bytesio_is_hashed_from_its_buffer_whatever_its_position(self) -> None:
+        # The zero-copy branch: the whole buffer is hashed from wherever the
+        # position is, and the position stays there - nothing is read.
+        pattern = bytes(range(256))
+        for size in self.SIZES:
+            content = (pattern * (size // len(pattern) + 1))[:size]
+            expected = hashlib.sha256(content).digest()
+            for position in sorted({0, size // 2, size}):
+                with self.subTest(size=size, position=position):
+                    stream = io.BytesIO(content)
+                    stream.seek(position)
+                    result = reference.file_digest(stream, "sha256")
+                    self.assertEqual(result.digest(), expected)
+                    self.assertEqual(stream.tell(), position)
+                    if hasattr(hashlib, "file_digest"):
+                        native_stream = io.BytesIO(content)
+                        native_stream.seek(position)
+                        native = hashlib.file_digest(native_stream, "sha256")
+                        self.assertEqual(
+                            (result.digest(), stream.tell()),
+                            (native.digest(), native_stream.tell()),
+                        )
+
+    def test_what_is_not_open_for_binary_reading_raises_value_error(self) -> None:
+        # The `readable()` guard.  `ValueError` is the type the stdlib raises
+        # (`Lib/hashlib.py:224-226`, this host's `/usr/lib/python3.12/hashlib.py`
+        # of CPython 3.12.3) for a file open only for writing (not readable)
+        # and for a text-mode object (no `readinto`); nothing is read.
+        streams = {
+            "write-only file": lambda: tempfile.TemporaryFile(mode="wb"),
+            "text file": lambda: tempfile.TemporaryFile(mode="w+"),
+            "StringIO": lambda: io.StringIO("text"),
+        }
+        for label, open_stream in streams.items():
+            with self.subTest(stream=label), open_stream() as stream:
+                with self.assertRaises(ValueError) as raised:
+                    reference.file_digest(stream, "sha256")
+                self.assertIs(type(raised.exception), ValueError)
+                if hasattr(hashlib, "file_digest"):
+                    with self.assertRaises(ValueError) as native:
+                        hashlib.file_digest(stream, "sha256")
+                    self.assertIs(type(native.exception), type(raised.exception))
+
     def test_the_backport_is_installed_only_where_the_interpreter_lacks_it(self) -> None:
-        native = getattr(hashlib, "file_digest", None)
-        try:
-            if native is not None:
-                del hashlib.file_digest
-            self.assertTrue(reference.backport_file_digest())
-            self.assertIs(hashlib.file_digest, reference.file_digest)
-            sentinel = object()
-            hashlib.file_digest = sentinel
-            self.assertFalse(reference.backport_file_digest())
-            self.assertIs(hashlib.file_digest, sentinel)
-        finally:
-            if native is not None:
-                hashlib.file_digest = native
+        def set_to(value: object) -> None:
+            """Make `hashlib.file_digest` `value`, or absent when it is `None`."""
+            if value is None:
+                if hasattr(hashlib, "file_digest"):
+                    del hashlib.file_digest
             else:
-                del hashlib.file_digest
+                hashlib.file_digest = value
+
+        before = getattr(hashlib, "file_digest", None)
+        try:
+            # Once from each prior state, so the restore of both is exercised
+            # on any interpreter: 3.10 starts without the function, 3.11+
+            # with the stdlib's.
+            for state, prior in (("absent", None), ("present", object())):
+                with self.subTest(prior=state):
+                    # What was there before, then gone: the install must happen.
+                    set_to(prior)
+                    set_to(None)
+                    self.assertTrue(reference.backport_file_digest())
+                    self.assertIs(hashlib.file_digest, reference.file_digest)
+                    sentinel = object()
+                    hashlib.file_digest = sentinel
+                    self.assertFalse(reference.backport_file_digest())
+                    self.assertIs(hashlib.file_digest, sentinel)
+                    # Whatever was there before is back: not always "absent".
+                    set_to(prior)
+                    self.assertIs(getattr(hashlib, "file_digest", None), prior)
+        finally:
+            set_to(before)
 
 
 SOURCE_GOLDEN = HERE / "golden-source"

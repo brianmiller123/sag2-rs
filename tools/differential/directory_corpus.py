@@ -32,7 +32,7 @@ different by definition) and the title (`<slug>` with hyphens as spaces, a
 dataset convention; the port's is the file stem).
 
 One directory symlink is then added and the three walks are run once more;
-what each lists, or errors on, is recorded and not asserted.
+what each lists, or errors on, is asserted against what that side documents.
 
 Reference environment: `sag2.py` imports `tiktoken` and `pyuca` at module level
 and calls `hashlib.file_digest` (`:1048`, Python 3.11+), so the script runs in
@@ -60,7 +60,6 @@ import hashlib
 import itertools
 import json
 import os
-import platform
 import re
 import shutil
 import sqlite3
@@ -159,21 +158,6 @@ runpy.run_path(script, run_name="__main__")
 """
 
 
-def reference_environment() -> str:
-    """What the reference run is substituted with on this host, for the log.
-
-    The subprocess runs this same interpreter, so what `backport_file_digest`
-    reports here is what `import_reference` does there.
-    """
-    import reference  # noqa: PLC0415 - the harness's importer, no reference implementation
-
-    notes = [f"python {platform.python_version()}"]
-    if reference.backport_file_digest():
-        notes.append("hashlib.file_digest backported by the harness")
-    notes.append("tiktoken and pyuca stubbed by the harness")
-    return "; ".join(notes)
-
-
 def last_line(text: str) -> str:
     lines = [line for line in text.splitlines() if line.strip()]
     return lines[-1] if lines else "(no output)"
@@ -208,15 +192,23 @@ def reference_walk(scripts: Path, dataset: Path, out: Path) -> dict:
         check=False,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
+    # `import_reference` prints the environment line before the script runs;
+    # the first walk's is relayed, once.
+    import reference  # noqa: PLC0415 - the harness's importer, no reference implementation
+
+    environment = next(
+        (line for line in completed.stdout.splitlines() if line.startswith(reference.ENVIRONMENT_PREFIX)),
+        None,
+    )
     mapping = out / "documents.jsonl"
     if completed.returncode != 0:
-        return {"exit": completed.returncode, "rows": None, "fingerprint": None, "documents": None, "error": last_line(completed.stderr)}
+        return {"exit": completed.returncode, "environment": environment, "rows": None, "fingerprint": None, "documents": None, "error": last_line(completed.stderr)}
     if not mapping.is_file():
         raise HarnessFailure(f"the reference exited 0 without writing {mapping}")
     with mapping.open(encoding="utf-8") as stream:
         records = [json.loads(line) for line in stream if line.strip()]
     rows = [(record["document_id"], record["path"], record["sha256"]) for record in records]
-    return {"exit": 0, "rows": rows, "fingerprint": None, "documents": None, "error": None}
+    return {"exit": 0, "environment": environment, "rows": rows, "fingerprint": None, "documents": None, "error": None}
 
 
 # --------------------------------------------------------------------------
@@ -355,16 +347,66 @@ def describe(walk: dict) -> str:
     return f"exit 0, no source_files row (a materialised index){reported}, fingerprint {walk['fingerprint']}"
 
 
-def probe(scripts: Path, cli: Path, bench: Path, dataset: Path, documents: Path, out: Path) -> list[str]:
-    """Add `documents/shortcut -> Guide/nested`, run the three walks once more
-    and return what each did: recorded, not asserted."""
-    (documents / PROBE_LINK[0]).symlink_to(PROBE_LINK[1])
-    return [
-        f"probe: {PROBE_LINK[0]} -> {PROBE_LINK[1]} added below documents (a directory symlink); recorded, not asserted",
-        f"  {'reference:':<12}{describe(reference_walk(scripts, dataset, out / 'reference-probe'))}",
-        f"  {'sag2-cli:':<12}{describe(cli_walk(cli, documents, out / 'port-probe'))}",
-        f"  {'sag2-bench:':<12}{describe(bench_walk(bench, documents, out / 'bench-probe'))}",
+def linked_listing(reference: list[tuple]) -> list[tuple]:
+    """The listing `sag2-cli`'s loader documents for the tree with `PROBE_LINK`:
+    the reference's rows plus every file under the link's target, listed again
+    under the link, in path-component order."""
+    target = PROBE_LINK[1] + "/"
+    linked = [
+        (None, f"{PROBE_LINK[0]}/{path[len(target):]}", digest)
+        for _, path, digest in reference
+        if path.startswith(target)
     ]
+    return sorted([*reference, *linked], key=lambda row: row[1].split("/"))
+
+
+def probe(
+    scripts: Path, cli: Path, bench: Path, dataset: Path, documents: Path, out: Path, reference: list[tuple]
+) -> tuple[list[str], list[str]]:
+    """Add `documents/shortcut -> Guide/nested`, run the three walks once more
+    and return what each did, then every divergence from what each documents:
+
+    * the reference's `rglob` does not descend a directory symlink, so its
+      rows are the plain tree's: neither the link nor a file under it;
+    * `sag2-bench` takes the link for a file and cannot read it ("Is a
+      directory"), so the build exits 3 (`main.rs`, `Failure::Runtime`);
+    * `sag2-cli` follows the link, so its fingerprint is the documented
+      formula over [`linked_listing`].
+    """
+    (documents / PROBE_LINK[0]).symlink_to(PROBE_LINK[1])
+    walks = {
+        "reference": reference_walk(scripts, dataset, out / "reference-probe"),
+        "sag2-cli": cli_walk(cli, documents, out / "port-probe"),
+        "sag2-bench": bench_walk(bench, documents, out / "bench-probe"),
+    }
+    record = [
+        f"probe: {PROBE_LINK[0]} -> {PROBE_LINK[1]} added below documents (a directory symlink); "
+        "each walk is asserted against what its side documents",
+        *(f"  {side + ':':<12}{describe(walk)}" for side, walk in walks.items()),
+    ]
+    found = []
+    first, port, rows = walks["reference"], walks["sag2-cli"], walks["sag2-bench"]
+    if first["error"] is not None:
+        found.append(f"the directory symlink: the reference walk failed: {describe(first)}")
+    else:
+        under_link = [
+            path
+            for _, path, _ in first["rows"]
+            if path == PROBE_LINK[0] or path.startswith(PROBE_LINK[0] + "/")
+        ]
+        if under_link:
+            found.append(f"the directory symlink: the reference lists {', '.join(under_link)}")
+    if rows["exit"] != 3:
+        found.append(f"the directory symlink: sag2-bench exit {rows['exit']}, expected 3: {describe(rows)}")
+    if port["error"] is not None:
+        found.append(f"the directory symlink: sag2-cli failed: {describe(port)}")
+    else:
+        expected = fingerprint(linked_listing(reference))
+        if port["fingerprint"] != expected:
+            found.append(
+                f"metadata.signature[0] (sag2-cli) with the directory symlink: expected={expected} actual={port['fingerprint']}"
+            )
+    return record, found
 
 
 # --------------------------------------------------------------------------
@@ -377,8 +419,10 @@ def differential(scripts: Path, cli: Path, bench: Path, out: Path) -> int:
     with tempfile.TemporaryDirectory(prefix="sag2-directory-corpus-") as temporary:
         dataset = Path(temporary)
         documents = write_fixture(dataset)
-        print(f"reference environment: {reference_environment()}")
         reference = reference_walk(scripts, dataset, out / "reference")
+        # The environment line `import_reference` printed in the subprocess, relayed once.
+        if reference["environment"]:
+            print(reference["environment"])
         port = cli_walk(cli, documents, out / "port")
         rows = bench_walk(bench, documents, out / "bench")
         for side, walk in (("reference", reference), ("sag2-cli", port), ("sag2-bench", rows)):
@@ -392,14 +436,16 @@ def differential(scripts: Path, cli: Path, bench: Path, out: Path) -> int:
         print(f"sag2-cli: fingerprint {port['fingerprint']} (metadata.signature[0]; a materialised index carries no source_files)")
         print(f"sag2-bench: {len(rows['rows'])} source_files row(s)")
         print(f"documented formula over the reference's rows: {expected}")
-        for line in probe(scripts, cli, bench, dataset, documents, out):
+        record, probed = probe(scripts, cli, bench, dataset, documents, out, reference["rows"])
+        for line in record:
             print(line)
+        found.extend(probed)
         for divergence in found:
             print(f"DIVERGENCE {divergence}")
         if found:
             print(f"directory-corpus: FAIL - {len(found)} divergence(s)")
             return EXIT_DIVERGENCE
-        print(f"directory-corpus: OK - {len(reference['rows'])} triple(s) and the fingerprint agree")
+        print(f"directory-corpus: OK - {len(reference['rows'])} triple(s) and the fingerprint agree; the directory symlink behaves as each side documents")
         return EXIT_OK
 
 

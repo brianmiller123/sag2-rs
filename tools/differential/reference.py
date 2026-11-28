@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import platform
 import sqlite3
 import struct
 import sys
@@ -94,9 +95,18 @@ def backport_file_digest() -> bool:
     hashlib.file_digest = file_digest
     return True
 
+#: Starts the line `import_reference` prints about the environment it made.
+ENVIRONMENT_PREFIX = "reference environment: "
+
 
 def import_reference(scripts: Path):
-    """Import `sag2` from `scripts` with the unused third-party modules stubbed."""
+    """Import `sag2` from `scripts` with the unused third-party modules stubbed.
+
+    At a process's first import, prints the environment line - the
+    interpreter, the backport, the stubs - so every harness that gets them
+    records them once, and a run is never mistaken for a native 3.11 one.
+    """
+    first_import = "sag2" not in sys.modules
     prepare_import()
     backport_file_digest()
     if str(scripts) not in sys.path:
@@ -119,6 +129,12 @@ def import_reference(scripts: Path):
 
         pyuca.Collator = Collator
         sys.modules["pyuca"] = pyuca
+    if first_import:
+        notes = [f"python {platform.python_version()}"]
+        if hashlib.file_digest is file_digest:
+            notes.append("hashlib.file_digest backported by the harness")
+        notes.append("tiktoken and pyuca stubbed by the harness")
+        print(ENVIRONMENT_PREFIX + "; ".join(notes))
     import sag2
 
     # Ranking is not compared; the FTS5 extension would be compiled on first

@@ -830,5 +830,22 @@ mod tests {
             let same_tree = Corpus::load(&elsewhere).expect("the second tree loads");
             assert_eq!(same_tree.fingerprint, corpus.fingerprint);
         }
+
+        /// `collect_files` never descends a symlink: a link to a directory is
+        /// taken as a file, and reading it fails with the OS's "Is a
+        /// directory", naming the link.
+        #[test]
+        fn a_directory_symlink_is_not_followed_and_fails_as_a_file() {
+            let scratch = Scratch::new("directory-link");
+            let documents = scratch.documents();
+            write_tree(&documents);
+            symlink("Guide/nested", documents.join("shortcut")).expect("the directory symlink");
+
+            let error = Corpus::load(&documents)
+                .err()
+                .expect("a tree with a directory symlink does not load");
+            assert!(error.contains("Is a directory"), "{error}");
+            assert!(error.contains("shortcut"), "{error}");
+        }
     }
 }
