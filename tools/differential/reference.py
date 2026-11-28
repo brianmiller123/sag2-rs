@@ -4,7 +4,9 @@ The reference checkout is imported read-only.  `pyuca` and `tiktoken` are
 absent on this machine and unused by everything compared here (the build, the
 cached statistics and `match_query`), so they are stubbed in `sys.modules`;
 `load_rank_extension` is stubbed because ranking is not compared and the C
-extension is compiled on first use.  Bytecode is kept out of the checkout.
+extension is compiled on first use.  `hashlib.file_digest` (3.11+) is
+backported on an older interpreter, because `sag2.py:1048` calls it.  Bytecode
+is kept out of the checkout.
 """
 
 from __future__ import annotations
@@ -37,9 +39,66 @@ def prepare_import() -> None:
         sys.pycache_prefix = str(Path(tempfile.gettempdir()) / "sag2-differential-pyc")
 
 
+def file_digest(fileobj, digest, /, *, _bufsize=2**18):
+    """CPython's `hashlib.file_digest`, verbatim in algorithm (3.12.3).
+
+    Transcribed from ``Lib/hashlib.py`` of CPython 3.12.3 (this host's
+    ``/usr/lib/python3.12/hashlib.py``; the function was added in 3.11).
+    ``digest`` is an algorithm name or a callable that returns a hash object;
+    a ``BytesIO`` is hashed from its buffer; any other file object must be
+    open for binary reading and is read in ``2**18``-byte chunks into one
+    preallocated buffer.  Returns the digest object.
+    """
+    if isinstance(digest, str):
+        digestobj = hashlib.new(digest)
+    else:
+        digestobj = digest()
+
+    if hasattr(fileobj, "getbuffer"):
+        # io.BytesIO object, use zero-copy buffer
+        digestobj.update(fileobj.getbuffer())
+        return digestobj
+
+    # Only binary files implement readinto().
+    if not (
+        hasattr(fileobj, "readinto")
+        and hasattr(fileobj, "readable")
+        and fileobj.readable()
+    ):
+        raise ValueError(
+            f"'{fileobj!r}' is not a file-like object in binary reading mode."
+        )
+
+    # binary file, socket.SocketIO object
+    # Note: socket I/O uses different syscalls than file I/O.
+    buf = bytearray(_bufsize)  # Reusable buffer to reduce allocations.
+    view = memoryview(buf)
+    while True:
+        size = fileobj.readinto(buf)
+        if size == 0:
+            break  # EOF
+        digestobj.update(view[:size])
+
+    return digestobj
+
+
+def backport_file_digest() -> bool:
+    """Define ``hashlib.file_digest`` when the interpreter lacks it; say whether it did.
+
+    ``sag2.py:1048`` (``corpus_fingerprint``) calls it and the reference declares
+    ``requires-python = ">=3.11"``, while this harness pins 3.10.18 for its
+    Unicode tables.  An interpreter that has the function keeps its own.
+    """
+    if hasattr(hashlib, "file_digest"):
+        return False
+    hashlib.file_digest = file_digest
+    return True
+
+
 def import_reference(scripts: Path):
     """Import `sag2` from `scripts` with the unused third-party modules stubbed."""
     prepare_import()
+    backport_file_digest()
     if str(scripts) not in sys.path:
         sys.path.insert(0, str(scripts))
     if "tiktoken" not in sys.modules:

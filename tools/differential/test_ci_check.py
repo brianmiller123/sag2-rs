@@ -22,7 +22,11 @@ Coverage:
   content is a rejection; 0, 2, 101, a chunks table, a metadata row and a
   missing message are each named divergences;
 * the corpus coverage guards, the vacuity guard, the judge-hop exemptions and
-  the search-cap binding guard.
+  the search-cap binding guard;
+* `reference.file_digest`, the harness's backport of `hashlib.file_digest`
+  (3.11+): a name and a callable hash a binary file as `hashlib.sha256` does
+  at every size around a `2**18`-byte chunk, and the backport is installed
+  only where the interpreter lacks the function.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ import ci_check  # noqa: E402  - local module after the path insert
 import compare_judge  # noqa: E402
 import compare_query  # noqa: E402
 import contexts  # noqa: E402
+import reference  # noqa: E402
 
 GOLDEN = HERE / "golden"
 
@@ -1040,6 +1045,53 @@ class DependencyTest(unittest.TestCase):
     def test_the_checker_imports_no_reference_dependency(self) -> None:
         for module in ("jieba", "regex", "sag2_rank", "pyuca"):
             self.assertNotIn(module, sys.modules, f"ci_check must not import {module}")
+
+
+class FileDigestBackportTest(unittest.TestCase):
+    """`reference.file_digest`, the harness's backport of `hashlib.file_digest`
+    (3.11+): it hashes a binary file as `hashlib.sha256` does, for a name and
+    for a callable, at every size around a `2**18`-byte chunk boundary, and it
+    is installed only where the interpreter lacks the function."""
+
+    SIZES = (0, 1, 2**18 - 1, 2**18, 2**18 + 1, 3 * 2**18 + 7)
+
+    def test_a_binary_file_hashes_as_sha256_of_its_whole_content(self) -> None:
+        pattern = bytes(range(256))
+        # A real file, not a `BytesIO`: it has no `getbuffer`, so the chunked
+        # `readinto` loop is the code that runs.
+        with tempfile.TemporaryFile() as stream:
+            for size in self.SIZES:
+                content = (pattern * (size // len(pattern) + 1))[:size]
+                expected = hashlib.sha256(content).digest()
+                for digest in ("sha256", hashlib.sha256):
+                    with self.subTest(size=size, digest=digest):
+                        stream.seek(0)
+                        stream.truncate()
+                        stream.write(content)
+                        stream.seek(0)
+                        result = reference.file_digest(stream, digest)
+                        self.assertEqual((result.name, result.digest()), ("sha256", expected))
+                        if hasattr(hashlib, "file_digest"):
+                            stream.seek(0)
+                            native = hashlib.file_digest(stream, digest)
+                            self.assertEqual(result.digest(), native.digest())
+
+    def test_the_backport_is_installed_only_where_the_interpreter_lacks_it(self) -> None:
+        native = getattr(hashlib, "file_digest", None)
+        try:
+            if native is not None:
+                del hashlib.file_digest
+            self.assertTrue(reference.backport_file_digest())
+            self.assertIs(hashlib.file_digest, reference.file_digest)
+            sentinel = object()
+            hashlib.file_digest = sentinel
+            self.assertFalse(reference.backport_file_digest())
+            self.assertIs(hashlib.file_digest, sentinel)
+        finally:
+            if native is not None:
+                hashlib.file_digest = native
+            else:
+                del hashlib.file_digest
 
 
 SOURCE_GOLDEN = HERE / "golden-source"
