@@ -1278,6 +1278,7 @@ version = "0.2.0"
 dependencies = [
  "jieba-rs",
  "lindera",
+ "lindera-dictionary",
  "nlpo3",
  "sha2",
  "tempfile",
@@ -1287,6 +1288,7 @@ dependencies = [
 name = "sag2-index"
 version = "0.2.0"
 dependencies = [
+ "lindera-dictionary",
  "rusqlite",
  "sag2-core",
  "sag2-json",

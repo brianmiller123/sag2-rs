@@ -35,3 +35,7 @@ tempfile = "3"
 # The vendored Thai word list and the compact Unicode tables are pinned by
 # digest (`data/PROVENANCE.md`).
 sha2 = "0.10"
+# The tests compile the tiny Japanese dictionary (`tests/data/ipadic-mini/`)
+# with lindera's own builder; it is a dev-dependency of this crate and of
+# `sag2-index` only, never a normal one.
+lindera-dictionary = { version = "6.2", default-features = false }
