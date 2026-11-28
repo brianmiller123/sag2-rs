@@ -211,19 +211,26 @@ fn the_reference_profile_keeps_its_certified_candidate_sequence() {
 }
 
 #[cfg(feature = "lindera")]
+#[path = "../../sag2-core/tests/support/ipadic_mini.rs"]
+mod ipadic_mini;
+
+/// The Japanese test indexes with the tiny dictionary of `sag2-core`'s tests
+/// (`crates/sag2-core/tests/data/ipadic-mini/`, compiled by the module above),
+/// so the words pinned here are that lexicon's: `東京都` and `図書館` are one
+/// word each although `東京`, `都`, `図書` and `館` are words too, and the
+/// profile drops the full stop.
+#[cfg(feature = "lindera")]
 #[test]
-#[ignore = "needs a real ipadic directory in SAG2_DICT_DIR"]
 fn japanese_candidates_are_dictionary_words() {
-    let dictionary_dir: std::path::PathBuf = std::env::var_os("SAG2_DICT_DIR")
-        .map(std::path::PathBuf::from)
-        .expect("set SAG2_DICT_DIR to a compiled ipadic directory");
+    let dictionary = ipadic_mini::committed();
     let profile = Profile::Multilingual {
         language: Language::Ja,
     };
-    let corpus = [
-        document("東京", "東京都に住んでいます。図書館で本を読みます。"),
-        document("図書館", "図書館には本がたくさんあります。"),
+    let texts = [
+        "東京都に住んでいます。図書館で本を読みます。",
+        "図書館には本がたくさんあります。",
     ];
+    let corpus = [document("東京", texts[0]), document("図書館", texts[1])];
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("index.sqlite");
     let (index, _) = CorpusIndex::open(
@@ -235,23 +242,44 @@ fn japanese_candidates_are_dictionary_words() {
             index_workers: 1,
             source_dir: None,
             profile,
-            dictionary_dir: Some(dictionary_dir),
+            dictionary_dir: Some(dictionary.path().to_path_buf()),
             rebuild: RebuildPolicy::Always,
             force: false,
         },
     )
     .expect("build the dictionary index");
 
+    // The documents as the profile tokenises them for the index: whole words,
+    // sentence by sentence, the full stop dropped.
+    let analysis = sag2_core::DictionaryAnalysis::resolve(profile, Some(dictionary.path()))
+        .expect("resolve the dictionary")
+        .expect("the Japanese profile resolves one");
+    let words = |text: &str| {
+        sag2_core::tokenize_with_segmenter(profile, text, Some(&analysis)).expect("tokenise")
+    };
+    let sentences: [&[&str]; 3] = [
+        &["東京都", "に", "住ん", "で", "い", "ます"][..],
+        &["図書館", "で", "本", "を", "読み", "ます"][..],
+        &["図書館", "に", "は", "本", "が", "たくさん", "あり", "ます"][..],
+    ];
+    assert_eq!(words(texts[0]), [sentences[0], sentences[1]].concat());
+    assert_eq!(words(texts[1]), sentences[2]);
+
+    // Every word of the seed but the query word is a candidate, one per
+    // dictionary word and in the expansion's order; no window of two words.
     let found = terms(&index, "東京都", "東京都に住んでいます。");
-    assert!(
-        !found.iter().any(|(term, _)| term == "東京都"),
-        "the query word must be skipped: {found:?}"
+    let observed: Vec<(&str, ExpansionKind)> = found
+        .iter()
+        .map(|(term, kind)| (term.as_str(), *kind))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("い", ExpansionKind::Word),
+            ("で", ExpansionKind::Word),
+            ("住ん", ExpansionKind::Word),
+            ("に", ExpansionKind::Word),
+            ("ます", ExpansionKind::Word),
+        ]
     );
-    assert!(
-        found.iter().any(|(term, _)| term.chars().count() > 1),
-        "the dictionary must yield word candidates: {found:?}"
-    );
-    for (term, _) in &found {
-        assert!(!term.contains(' '), "window candidate {term:?}");
-    }
 }

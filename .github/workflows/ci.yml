@@ -129,6 +129,13 @@ jobs:
           cargo build --locked -p sag2-core --features lindera
           cargo build --locked -p sag2 --features lindera
           cargo build --locked -p sag2-cli --features lindera
+      # The Japanese tests need no downloaded ipadic: they compile the tiny
+      # dictionary committed under `crates/sag2-core/tests/data/ipadic-mini/`
+      # with lindera's builder, a dev-dependency of the two crates.
+      - name: lindera segmentation runs against a dictionary built at test time
+        run: |
+          cargo test --locked -p sag2-core --features lindera --test lindera_dictionary
+          cargo test --locked -p sag2-index --features lindera --test expansion_words
 
   gates:
     name: gates A-D
@@ -298,12 +305,11 @@ jobs:
             --work "$RUNNER_TEMP/differential-golden"
       # The contentless (`source_dir`) golden is independent: its own manifest,
       # selectors and byte budget.  It rebuilds with `--source-dir`, replays the
-      # reference read rows, re-runs the nine source-integrity probes and the
-      # cross-query freshness probe.  `source_dir.py`, the cross-implementation
-      # run, is local-only: it imports the Python reference with its dependencies
-      # (`jieba`, `regex`, the compiled `sag_rank`), which no job installs; the
-      # `gates` job checks out only the reference's sources.  This step only
-      # replays the committed reference rows.
+      # reference read rows and re-runs the nine source-integrity probes.
+      # `source_dir.py`, the cross-implementation run, is local-only: it imports
+      # the Python reference with its dependencies (`jieba`, `regex`, the compiled
+      # `sag_rank`), which no job installs; the `gates` job checks out only the
+      # reference's sources.  This step only replays the committed reference rows.
       - name: compare against the committed source_dir golden
         run: |
           python3 tools/differential/ci_check.py \
