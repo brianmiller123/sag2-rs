@@ -7,8 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 use bytes::Bytes;
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::redirect::{Attempt, Policy};
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, StatusCode};
 use sag2::{FatalReason, JudgeError, Object, Payload, Response, Transport, TransportKind, Value};
+use url::Url;
 
 use crate::cancel::Cancel;
 use crate::decode::decode_response;
