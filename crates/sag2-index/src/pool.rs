@@ -912,7 +912,10 @@ impl QueryPool {
     /// Open every reader now.
     ///
     /// Idempotent; the first caller does the work and its failure
-    /// ([`OpenError::RankExtension`], [`OpenError::Sqlite`]) is the caller's.
+    /// ([`OpenError::RankExtension`], [`OpenError::Sqlite`], the
+    /// write-ahead-log refusals [`OpenError::WalBeside`] and
+    /// [`OpenError::WalMode`], or [`OpenError::IndexReplaced`]) is the
+    /// caller's.
     /// This is the only producer of `RankExtension`, so the read-only open
     /// entry points call it before returning and a builder entry point never
     /// does.

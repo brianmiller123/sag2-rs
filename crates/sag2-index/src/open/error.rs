@@ -40,7 +40,7 @@ pub enum OpenError {
     },
     /// `chunks`/`chunk_fts` exist without a `metadata` row (design §3.4, divergence D1).
     ForeignDatabase,
-    /// `format_version` is not [`FORMAT_VERSION`]; never rebuilt.
+    /// `format_version` is not [`FORMAT_VERSION`](crate::FORMAT_VERSION); never rebuilt.
     UnsupportedIndexVersion {
         /// The version found in the file.
         found: i64,
@@ -101,8 +101,8 @@ pub enum OpenError {
     /// A sibling `<path>-journal` is a live SQLite rollback journal: the file
     /// holds an interrupted transaction, and only a write-capable open can
     /// roll it back.  Reading it is refused rather than attempted; a rebuild
-    /// policy replaces the artifact, and [`RebuildPolicy::Strict`] never
-    /// writes.
+    /// policy replaces the artifact, and
+    /// [`RebuildPolicy::Strict`](crate::RebuildPolicy::Strict) never writes.
     HotJournal {
         /// The journal file that holds the interrupted transaction.
         journal: PathBuf,
@@ -116,7 +116,7 @@ pub enum OpenError {
     /// page buffer as page content.  This build writes rollback-journal
     /// indexes and never a `-wal` file, so an index with one beside it came
     /// from someone else; it is refused before SQLite sees either file, and
-    /// `wal` names the file to delete.
+    /// `wal` names the entry to delete.
     WalBeside {
         /// The refused database.
         path: PathBuf,
@@ -140,7 +140,7 @@ pub enum OpenError {
     ///
     /// Building there would create the sag2 tables inside someone else's file
     /// and replace a same-shaped `metadata` row, so
-    /// [`CorpusIndex::open`] refuses unless
+    /// [`CorpusIndex::open`](crate::CorpusIndex::open) refuses unless
     /// [`IndexOptions::force`](crate::IndexOptions::force) says to write there
     /// deliberately.  Ownership is proved positively: the file must consist of
     /// sag2 tables and SQLite's own bookkeeping (`sqlite_*`, which `ANALYZE`
@@ -163,15 +163,19 @@ pub enum OpenError {
     /// Not a foreign database: the provenance proves the file is an index, and
     /// a rebuild recreates every table this build reads.
     ///
-    /// [`RebuildPolicy::Strict`] — the policy that never writes — and the
-    /// read-only [`open`] report this instead of rebuilding.  A builder with
-    /// [`RebuildPolicy::OnCorpusChange`] rebuilds instead and reports
-    /// [`RebuildReason::SchemaDrift`] in [`OpenOutcome::rebuilt`], but only when
+    /// [`RebuildPolicy::Strict`](crate::RebuildPolicy::Strict) — the policy that
+    /// never writes — and the read-only [`open`](crate::open) report this
+    /// instead of rebuilding.  A builder with
+    /// [`RebuildPolicy::OnCorpusChange`](crate::RebuildPolicy::OnCorpusChange)
+    /// rebuilds instead and reports
+    /// [`RebuildReason::SchemaDrift`](crate::RebuildReason::SchemaDrift) in
+    /// [`OpenOutcome::rebuilt`](crate::OpenOutcome::rebuilt), but only when
     /// the decision table chose `Reuse` (the signature still matches); a
     /// signature mismatch is reported as
     /// [`RebuildReason::SignatureChanged`](crate::RebuildReason::SignatureChanged)
-    /// and rebuilds anyway.  [`RebuildPolicy::Always`] rebuilds every file for
-    /// its own policy reason
+    /// and rebuilds anyway.
+    /// [`RebuildPolicy::Always`](crate::RebuildPolicy::Always) rebuilds every
+    /// file for its own policy reason
     /// ([`RebuildReason::CompiledIn`](crate::RebuildReason::CompiledIn)) and
     /// never reports `SchemaDrift`: the rebuild was not caused by the drift.
     SchemaDrift {
