@@ -2,8 +2,8 @@
 """Tests for `tools/recall/pud.py`.
 
 Run with `python3 tools/recall/test_pud.py`.  The generation and verification
-tests need no binary.  The end-to-end tests build a handful of documents with
-`target/debug/sag2-bench` and are skipped when it is not built.
+tests need no binary.  The end-to-end tests use the `sag2-bench` CI's
+`differential-golden` job builds, else `target/debug`, or skip without one.
 
 Coverage:
 
