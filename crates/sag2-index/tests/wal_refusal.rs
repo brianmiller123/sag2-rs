@@ -18,13 +18,14 @@
 //! database — the 32-byte header announcing another page size is the shape
 //! the refusal reads, and the open it guards never gets as far as its frames.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use sag2_index::{
     inspect, open_readonly, CorpusIndex, Document, DocumentIdx, IndexOptions, OpenError, Profile,
-    QueryOptions, RebuildPolicy,
+    QueryError, QueryOptions, RebuildPolicy,
 };
 use sha2::{Digest, Sha256};
 
@@ -36,18 +37,23 @@ const CORPUS: [(&str, &str); 3] = [
     ("Mill", "the river runs past the mill "),
 ];
 
+/// [`CORPUS`] as the documents the builder takes.
+fn documents() -> Vec<Document<'static>> {
+    CORPUS
+        .iter()
+        .map(|&(title, text)| Document {
+            title,
+            text,
+            path: None,
+            idx: DocumentIdx::Absent,
+        })
+        .collect()
+}
+
 fn build(path: &Path) {
     CorpusIndex::open(
         path,
-        &CORPUS
-            .iter()
-            .map(|&(title, text)| Document {
-                title,
-                text,
-                path: None,
-                idx: DocumentIdx::Absent,
-            })
-            .collect::<Vec<_>>(),
+        &documents(),
         FINGERPRINT,
         IndexOptions {
             index_workers: 1,
@@ -198,6 +204,57 @@ fn a_wal_mode_index_is_refused_and_the_file_is_untouched() {
     }
 
     assert_eq!(listing(&temp.path().join("mode")), before);
+}
+/// A `-wal` placed beside the index after a builder entry point returned it.
+/// That entry point leaves the reader pool cold, so the first query is the
+/// open: it refuses the pair, and neither the `-wal` nor the index moves.
+/// Without the refusal in the pool's own open the query would read the pair
+/// as a WAL database and write a `-shm` beside it.
+#[test]
+fn a_wal_placed_after_a_build_is_refused_by_the_first_query() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let directory = temp.path().join("late");
+    fs::create_dir(&directory).expect("create the directory");
+    let index = directory.join("index.sqlite");
+    let (built, _) = CorpusIndex::open(
+        &index,
+        &documents(),
+        FINGERPRINT,
+        IndexOptions {
+            index_workers: 1,
+            rebuild: RebuildPolicy::Always,
+            ..IndexOptions::default()
+        },
+    )
+    .expect("build the index");
+
+    // The precondition of the case: no `-wal` or `-shm` when the builder
+    // returned — the `-wal` arrives only now — and it is the one entry that
+    // joins the directory.
+    let names = listing(&directory);
+    assert!(
+        !sibling(&index, "-wal").exists() && !sibling(&index, "-shm").exists(),
+        "the builder leaves no -wal or -shm: {names:?}"
+    );
+    let wal = sibling(&index, "-wal");
+    write_wal_with_another_page_size(&index, &wal);
+    let before = listing(&directory);
+    assert_eq!(before.len(), names.len() + 1, "the -wal joined: {before:?}");
+
+    match built.retrieve("\"anchor\" OR \"birthplace\"", &BTreeSet::new(), 7, None) {
+        Err(QueryError::Pool(OpenError::WalBeside { path, wal: found })) => {
+            assert_eq!(path, index);
+            assert_eq!(found, wal);
+        }
+        other => panic!(
+            "the first query must refuse the pair, got {:?}; the directory after it: {:?}",
+            other.map(|_| ()),
+            listing(&directory)
+        ),
+    }
+
+    // Neither the `-wal` nor a `-shm` appeared or changed.
+    assert_eq!(listing(&directory), before);
 }
 
 /// The builder's invariant: a built index is a rollback-journal database, and

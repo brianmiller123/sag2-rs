@@ -1546,8 +1546,9 @@ pub(crate) fn refuse_wal<E>(
     }
     let wal = sibling(path, "-wal");
     match std::fs::symlink_metadata(&wal) {
-        // Whatever its type: SQLite opens any `-wal` that is there, and a
-        // directory or a dangling link of that name fails the open anyway.
+        // Whatever its type: SQLite opens any `-wal` that is there, so a
+        // sibling of any type is refused, fail-closed — not left to what
+        // SQLite makes of a directory or a dangling link of that name.
         Ok(_) => Err(beside(path.to_owned(), wal)),
         // Absent, or not to be found out (an unsearchable directory, a name
         // too long for the file to exist): SQLite cannot open the pair either.
@@ -1563,7 +1564,7 @@ pub(crate) fn wal_beside_message(path: &Path, wal: &Path) -> String {
          it: SQLite {SQLITE_VERSION} can return uninitialized memory when a \
          `-wal` file's page size differs from the database's \
          (CVE-2026-119375). This build writes rollback-journal indexes and \
-         never a `-wal` file; delete the `-wal` file and open the index again",
+         never a `-wal` file; delete the `-wal` entry and open the index again",
         path.display(),
         wal.display()
     )
