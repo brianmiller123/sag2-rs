@@ -1,0 +1,29 @@
+[package]
+name = "sag2-http"
+description = "HTTP transport for the SAG2 judge: the reference's retry matrix, backoff and cancel channel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+sag2 = { workspace = true }
+serde_json = "1"
+# HTTP/1.1 over rustls (ring, the Mozilla roots): no OpenSSL, and none of
+# what the default features add (HTTP/2, charset, the system proxy).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# The endpoint's parser; 2.5.9 is the first release without the stack overflow
+# in `Url::origin()` on nested `blob:` URLs.
+url = "2.5.9"
+# The runtime `request` blocks on (a current-thread reactor with I/O and
+# timers), the cancel channel (`sync`) and `select!`.
+tokio = { version = "1", features = ["rt", "time", "sync", "net", "macros"] }
+# The request body, handed to every attempt without a copy.
+bytes = "1"
+# `Retry-After` in its HTTP-date form.
+httpdate = "1"
+# The reference's warning before every retry (`sag2.py:810-813`).
+log = "0.4"

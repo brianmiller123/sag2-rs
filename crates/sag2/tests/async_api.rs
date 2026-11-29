@@ -284,15 +284,11 @@ fn an_aborted_search_holds_its_permit_until_the_judge_returns() {
         release
             .send(())
             .expect("the judge still waits for its release");
-        wait_for(WAIT, "the released judge's blocking task to end", || {
+        // This wait's timeout pins the permit's return; a leaked permit never satisfies it.
+        wait_for(WAIT, "the search to give its permit back", || {
             async_index.available_permits() == workers
         })
         .await;
-        assert_eq!(
-            async_index.available_permits(),
-            workers,
-            "a search whose judge returned gives its permit back"
-        );
     });
 }
 

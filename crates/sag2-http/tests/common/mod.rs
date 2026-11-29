@@ -1,0 +1,424 @@
+// Each test binary compiles this module and uses the part of it it needs.
+#![allow(dead_code)]
+
+//! A loopback HTTP/1.1 server scripted per connection, and the pieces every
+//! test of the transport needs.  No dependency: a `TcpListener` on
+//! `127.0.0.1:0`, one thread per connection, every complete request recorded.
+
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use sag2::{JudgeError, Object, Payload, Value};
+use sag2_http::Sleeper;
+
+/// The API key every test sends.
+pub const KEY: &str = "t9-secret-key";
+/// A timeout no test waits out; the timeout test's transport uses a short one.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+/// A judge response with two answers and a usage block.
+pub const JUDGE_RESPONSE: &str = r#"{"model":"jev-1","answers":{"candidate_7":{"type":"noul","noul":0.75},"candidate_9":{"type":"noul","noul":1}},"usage":{"input_tokens":12,"output_tokens":34}}"#;
+/// The status answered when the script has no step left.
+const UNSCHEDULED: u16 = 599;
+/// Bound for reading one request and writing one response.
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the accepting thread looks for a connection.
+const ACCEPT_TICK: Duration = Duration::from_millis(2);
+/// How often a held connection checks for the client's close.
+const HOLD_TICK: Duration = Duration::from_millis(20);
+/// The largest request head the server reads.
+const MAX_HEAD: usize = 64 * 1024;
+
+/// A payload with two questions, as `BatchedJudge` builds one.
+pub fn payload() -> Payload {
+    Payload {
+        model: "jev-1".to_owned(),
+        state: r#"{"query":"anchor birthplace depicts"}"#.to_owned(),
+        questions: vec![
+            ("candidate_7".to_owned(), Value::Object(Object::new())),
+            ("candidate_9".to_owned(), Value::Object(Object::new())),
+        ],
+    }
+}
+
+/// A sleeper that records every delay and returns at once.
+#[derive(Clone, Default)]
+pub struct Delays(Arc<Mutex<Vec<Duration>>>);
+
+impl Delays {
+    pub fn sleeper(&self) -> Sleeper {
+        let delays = Arc::clone(&self.0);
+        Arc::new(move |delay| record(&delays, delay))
+    }
+
+    /// The delays recorded so far, in order; the record is cleared.
+    pub fn take(&self) -> Vec<Duration> {
+        std::mem::take(&mut *self.0.lock().expect("delays"))
+    }
+}
+
+fn record(delays: &Mutex<Vec<Duration>>, delay: Duration) -> Result<(), JudgeError> {
+    delays.lock().expect("delays").push(delay);
+    Ok(())
+}
+
+/// The counts of a `failed_attempts` object, in order.
+pub fn counts(failures: &Object) -> Vec<(String, i64)> {
+    failures
+        .iter()
+        .map(|(key, value)| {
+            let Value::Int(count) = value else {
+                panic!("{key} is counted with an integer, got {value}")
+            };
+            (key.to_owned(), *count)
+        })
+        .collect()
+}
+
+/// The given numbers as seconds.
+pub fn secs(seconds: &[u64]) -> Vec<Duration> {
+    seconds
+        .iter()
+        .map(|seconds| Duration::from_secs(*seconds))
+        .collect()
+}
+
+/// One complete request as the server read it.
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Request {
+    /// The first value of header `name`, its letters' case ignored.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// What the server does with one connection.
+#[derive(Debug, Clone)]
+pub enum Step {
+    /// Answer with `status` and `body`, `Content-Type: application/json`
+    /// unless `headers` sets one.
+    Respond {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: String,
+    },
+    /// Answer with `status` and `body`, announcing `missing` body bytes more
+    /// than `body` has, then close: the client gets a cut-off body.
+    Truncate {
+        status: u16,
+        body: String,
+        missing: usize,
+    },
+    /// Close the connection without answering.
+    Close,
+    /// Hold the connection open without answering, until the client closes it
+    /// or the server is dropped.
+    Hold,
+}
+
+impl Step {
+    /// A response with `status` and `body`.
+    pub fn respond(status: u16, body: impl Into<String>) -> Self {
+        Self::Respond {
+            status,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    /// A response whose `Content-Length` announces `missing` bytes more than
+    /// its body.
+    pub fn truncate(status: u16, body: impl Into<String>, missing: usize) -> Self {
+        Self::Truncate {
+            status,
+            body: body.into(),
+            missing,
+        }
+    }
+
+    /// The same response with one more header.
+    pub fn with_header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        let Self::Respond { headers, .. } = &mut self else {
+            panic!("only a response carries headers")
+        };
+        headers.push((name, value.into()));
+        self
+    }
+}
+
+/// A loopback server: each connection is served the next step of its script.
+pub struct MockServer {
+    address: SocketAddr,
+    state: Arc<State>,
+    accepting: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct State {
+    script: Mutex<VecDeque<Step>>,
+    requests: Mutex<Vec<Request>>,
+    running: AtomicBool,
+    connections: AtomicUsize,
+}
+
+impl MockServer {
+    /// Binds `127.0.0.1:0` and starts serving.
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        listener
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
+        let address = listener.local_addr().expect("the bound address");
+        let state = Arc::new(State::default());
+        state.running.store(true, Ordering::Release);
+        let accepting = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || accept(listener, state))
+        };
+        Self {
+            address,
+            state,
+            accepting: Some(accepting),
+        }
+    }
+
+    /// `http://127.0.0.1:<port>`: an endpoint `HttpTransport::new` completes.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+
+    /// Appends a step: the next connection takes the first unused one.
+    pub fn push(&self, step: Step) {
+        self.state.script.lock().expect("script").push_back(step);
+    }
+
+    /// The complete requests received so far, in arrival order.
+    pub fn requests(&self) -> Vec<Request> {
+        self.state.requests.lock().expect("requests").clone()
+    }
+
+    /// Connections accepted and not finished yet.
+    pub fn open_connections(&self) -> usize {
+        self.state.connections.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.state.running.store(false, Ordering::Release);
+        if let Some(accepting) = self.accepting.take() {
+            accepting.join().expect("the accepting thread");
+        }
+        let settled = Instant::now() + IO_TIMEOUT;
+        while self.open_connections() > 0 && Instant::now() < settled {
+            std::thread::sleep(HOLD_TICK);
+        }
+    }
+}
+
+/// Counts a connection until its thread ends, however it ends.
+struct Connection<'a>(&'a State);
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn accept(listener: TcpListener, state: Arc<State>) {
+    while state.running.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                state.connections.fetch_add(1, Ordering::AcqRel);
+                let spawned = std::thread::Builder::new().spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let _connection = Connection(&state);
+                        serve(stream, &state);
+                    }
+                });
+                if spawned.is_err() {
+                    state.connections.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_TICK);
+            }
+            Err(error) if error.kind() == ErrorKind::ConnectionAborted => {}
+            Err(error) => panic!("the loopback listener failed: {error}"),
+        }
+    }
+}
+
+fn serve(mut stream: TcpStream, state: &State) {
+    // A request that never completed is not recorded and not answered.
+    let Some(request) = read_request(&mut stream) else {
+        return;
+    };
+    let step = state.script.lock().expect("script").pop_front();
+    state.requests.lock().expect("requests").push(request);
+    match step {
+        Some(Step::Respond {
+            status,
+            headers,
+            body,
+        }) => {
+            let _ = write_response(&mut stream, status, &headers, &body, 0);
+        }
+        Some(Step::Truncate {
+            status,
+            body,
+            missing,
+        }) => {
+            let _ = write_response(&mut stream, status, &[], &body, missing);
+        }
+        Some(Step::Close) => {}
+        Some(Step::Hold) => hold(&mut stream, state),
+        None => {
+            let _ = write_response(
+                &mut stream,
+                UNSCHEDULED,
+                &[],
+                "the script has no step left",
+                0,
+            );
+        }
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> Option<Request> {
+    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let head_end = loop {
+        if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at;
+        }
+        if bytes.len() > MAX_HEAD {
+            return None;
+        }
+        let read = stream.read(&mut buffer).ok()?;
+        if read == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
+    };
+    let head = std::str::from_utf8(&bytes[..head_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split(' ');
+    let method = request_line.next()?.to_owned();
+    let target = request_line.next()?.to_owned();
+    let headers = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':')?;
+            Some((name.to_owned(), value.trim().to_owned()))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let length: usize = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or_default();
+    let mut body = bytes[head_end + 4..].to_vec();
+    while body.len() < length {
+        let read = stream.read(&mut buffer).ok()?;
+        if read == 0 {
+            return None;
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    Some(Request {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+/// `HTTP/1.1 <status>`, the headers, `Connection: close` and a
+/// `Content-Length` `missing` bytes beyond the body; 204 and 304 carry no body.
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &[(&'static str, String)],
+    body: &str,
+    missing: usize,
+) -> io::Result<()> {
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    let bodyless = status == 204 || status == 304;
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    for (name, value) in headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    if !bodyless {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len() + missing));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    if !bodyless {
+        stream.write_all(body.as_bytes())?;
+    }
+    stream.flush()
+}
+
+fn hold(stream: &mut TcpStream, state: &State) {
+    let _ = stream.set_read_timeout(Some(HOLD_TICK));
+    let mut byte = [0u8; 1];
+    while state.running.load(Ordering::Acquire) {
+        match stream.read(&mut byte) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        499 => "Client Closed Request",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        UNSCHEDULED => "Unscheduled",
+        _ => "Status",
+    }
+}
