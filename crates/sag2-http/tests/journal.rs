@@ -795,6 +795,13 @@ fn a_200_that_is_no_object_leaves_its_record_without_a_response() {
         "{:?}",
         logged_lines()
     );
+    assert!(
+        !logged_lines()
+            .iter()
+            .any(|line| line.contains("jev request failed: HTTP 200")),
+        "the reference raises its ValueError and never reaches its RuntimeError: {:?}",
+        logged_lines()
+    );
     assert!(journal.records().is_empty());
 }
 
