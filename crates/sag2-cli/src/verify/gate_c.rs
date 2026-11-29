@@ -1177,7 +1177,7 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
 mod tests {
     use super::*;
     use crate::verify::support::{
-        assert_failures, committed_manifest, committed_options, recorded, Seeded,
+        assert_failures, committed_manifest, committed_options, opened, recorded, Seeded,
     };
 
     /// The first `"key":"value"` pair of a compact JSON object: the key and
@@ -1384,5 +1384,56 @@ mod tests {
             assert_failures(&failures, &wanted.failures, name);
             assert_eq!(counts, counts_wanted, "{name}: counts");
         }
+    }
+
+    /// The large-round case (audit finding 009): the reference's own search
+    /// sends two requests in one judge round, and the port sends the same two.
+    /// Pinned on the committed golden's case and on what `OracleJudge`
+    /// receives for it on the committed C3 index.
+    #[test]
+    fn the_large_round_case_sends_two_requests_in_one_round() {
+        let options = committed_options(tempfile::tempdir().expect("temp dir").path());
+        let spec = committed_manifest().search.expect("the search section");
+        let cases = read_search_cases(&options, &spec).expect("the search cases");
+        let rounds = |case: &SearchCase| {
+            case.trace
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["stage"] == "jev")
+                .count()
+        };
+        let splitting: Vec<&SearchCase> = cases
+            .iter()
+            .filter(|case| case.payloads.len() > rounds(case))
+            .collect();
+        assert_eq!(
+            splitting.len(),
+            1,
+            "the golden holds {} cases with more payloads than judge rounds: {:?}",
+            splitting.len(),
+            splitting
+                .iter()
+                .map(|case| &case.case_id)
+                .collect::<Vec<_>>()
+        );
+        let case = splitting[0];
+        let rounds = rounds(case);
+        assert_eq!(case.jev_usage["requests"].as_u64(), Some(rounds as u64 + 1));
+
+        let (_directory, index) = opened(&case.fixture);
+        let judge = sag2::BatchedJudge::new(sag2::OracleJudge::new());
+        sag2::search(&index, &judge, &case.query, &search_options(case)).expect("search");
+        let sent = judge.transport().payloads();
+        assert_eq!(sent.len(), case.payloads.len(), "{}", case.case_id);
+        // Every batch of a round carries the round's state: one state per round.
+        let states: BTreeSet<String> = sent
+            .iter()
+            .map(|payload| {
+                let value: serde_json::Value = serde_json::from_slice(payload).expect("a payload");
+                value["state"].as_str().expect("the state").to_owned()
+            })
+            .collect();
+        assert_eq!(states.len(), rounds, "{}", case.case_id);
     }
 }

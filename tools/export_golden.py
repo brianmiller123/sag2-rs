@@ -60,10 +60,10 @@ Outputs (all under ``--out``, default ``golden/``):
     Gate C's frozen judge trace (design §1.3): one line per search case with
     the byte-exact request payloads, their journal digests, the ranked
     candidates, the trace records and the judge usage; C0 also carries the
-    ``max_hops`` 0/1 variants and one multi-turn ``context`` case.  And the
-    corpus + chunk
-    parameters each case's index is built from (C0 at ``index_workers`` 1 and
-    4, C4 and C3 at 1)
+    ``max_hops`` 0/1 variants and one multi-turn ``context`` case, and C3 one
+    case whose largest round splits into two requests (``candidate_k`` 250).
+    And the corpus + chunk parameters each case's index is built from (C0 at
+    ``index_workers`` 1 and 4, C4 and C3 at 1)
 ``journal/jev/<digest>.json``
     Gate C's committed journal (design §7.2): one record per payload
     ``search.jsonl.gz`` holds, in the reference's ``RequestJournal`` record
@@ -133,7 +133,7 @@ if os.environ.get("PYTHONHASHSEED") != "0":
     )
 
 DEFAULT_REFERENCE = Path("../SAG-Benchmark/sag2/scripts")
-GENERATOR_VERSION = "0.8.2"
+GENERATOR_VERSION = "0.8.3"
 
 # Design §3.3: the v1 `rust_index_metadata` key set.  A Rust-built index must
 # carry exactly these keys; the values are compared against the runtime.
@@ -1236,7 +1236,18 @@ def export_search(reference, fixtures, c4, sag2, work_dir):
             (1,),
             [(None, query, None, None) for query in c4_queries(c4, sag2)],
         ),
-        (c3, c3.chunk_chars, (1,), [(None, query, None, None) for query in c3.queries]),
+        (
+            c3,
+            c3.chunk_chars,
+            (1,),
+            [(None, query, None, None) for query in c3.queries]
+            # Audit finding 009: one judge round over the 64,000-token batch
+            # budget (`sag2.py:872`) becomes two requests.  C3's first query
+            # ("lex21 lex59") at `candidate_k` 250 sends 59,090, 62,233 and
+            # 63,971 + 1,777 estimated input tokens over its three rounds,
+            # each state at 1,042-1,772 tokens, far below the 32,000 bound.
+            + [("q00-split", c3.queries[0], {"candidate_k": 250}, None)],
+        ),
     ]
     corpora, cases = [], []
     for fixture, chunk_chars, worker_counts, queries in specs:

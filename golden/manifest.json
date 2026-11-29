@@ -1,5 +1,5 @@
 {
-  "generator_version": "0.8.2",
+  "generator_version": "0.8.3",
   "python": "3.12.11",
   "sqlite": "3.50.4",
   "jieba": "0.42.1",
@@ -143,9 +143,9 @@
     },
     {
       "path": "search.jsonl.gz",
-      "sha256": "69f08df800469f56cb753499a50988efb2a1e934e5e0675bb882ad49b5a02ecb",
-      "lines": 84,
-      "gzip_bytes": 5685913
+      "sha256": "1b907e5c7f95c13825bf744e239b448c4680dabe1c74f1fa82f7142e245848ab",
+      "lines": 85,
+      "gzip_bytes": 5741589
     },
     {
       "path": "search_corpus.jsonl",
@@ -353,9 +353,9 @@
     "probes_golden": "freq_probes.jsonl"
   },
   "search": {
-    "cases": 84,
+    "cases": 85,
     "corpora": 3,
-    "payloads": 238,
+    "payloads": 242,
     "endpoint": "http://localhost/decisions",
     "defaults": {
       "candidate_k": 100,
