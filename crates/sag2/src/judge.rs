@@ -181,6 +181,16 @@ pub enum FatalReason {
     /// A body that is not a judge response: `response.json()` fails on it, or
     /// the object lacks what `score` reads (`sag2.py:799`, `:886`, `:896`).
     UndecodableBody,
+    /// The request journal ended the request, as the reference's `post` dies
+    /// on an uncaught exception: a saved record that must be inspected before
+    /// the request is made again, one that cannot be read or parsed
+    /// (`model_api.py:52-56`), or a file that could not be written
+    /// (`model_api.py:73-91`).  The reference retries none of them.
+    Journal {
+        /// The reference's sentence, or the error's class or text, and the
+        /// path of the file it is about.
+        detail: String,
+    },
 }
 
 impl std::fmt::Display for FatalReason {
@@ -192,6 +202,7 @@ impl std::fmt::Display for FatalReason {
             FatalReason::UndecodableBody => {
                 write!(formatter, "the response body is not a judge response")
             }
+            FatalReason::Journal { detail } => formatter.write_str(detail),
         }
     }
 }

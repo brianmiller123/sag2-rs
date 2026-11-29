@@ -28,13 +28,17 @@ const SERVICE: &str = "jev";
 /// decoded as a live 2xx body is, with `request_attempts` 1, `http_attempts`
 /// set only when the stored response has the key and `failed_attempts` empty
 /// unless it has that too (`sag2.py:901-903`).  A record without a
-/// `response`, or one that cannot be read or decoded, is [`JudgeError::Fatal`]:
-/// the saved response must be inspected before the request is made again
-/// (`model_api.py:53-56`); its path is in the crate's error log.  No record is
-/// [`JudgeError::DataGap`] with the digest: a score is never invented.
+/// response object, or one that cannot be read or parsed, is
+/// [`JudgeError::Fatal`] with [`FatalReason::Journal`], which names the
+/// record's path: the saved response must be inspected before the request
+/// is made again (`model_api.py:52-56`).  A stored response that is not a
+/// judge response is [`FatalReason::UndecodableBody`]; its path is in the
+/// crate's error log.  No record is [`JudgeError::DataGap`] with the digest:
+/// a score is never invented.
 ///
-/// `requests` counts the calls and `hits` those that found a record file; the
-/// difference is the number of data gaps.
+/// `requests` counts the calls and `hits` those a record answered; the
+/// difference counts the data gaps and the calls that ended in
+/// [`JudgeError::Fatal`] alike.
 #[derive(Debug)]
 pub struct ReplayTransport {
     directory: PathBuf,
@@ -61,7 +65,7 @@ impl ReplayTransport {
         self.requests.load(Ordering::Relaxed)
     }
 
-    /// How many of them found a record file.
+    /// How many of them a record answered.
     pub fn hits(&self) -> usize {
         self.hits.load(Ordering::Relaxed)
     }
@@ -124,10 +128,14 @@ impl Transport for ReplayTransport {
 /// JSON object or has an `error` key leaves its record without `response`
 /// and is [`JudgeError::Fatal`] (`model_api.py:86-89`), and a 2xx other than
 /// 200 is no success (`model_api.py:82`, `:93-97`): it ends the request with
-/// `Fatal { Status }`.  Every other failure is the loop's error, passed on
-/// unchanged; the attempt directory, which the reference's error names
-/// (`model_api.py:94-97`), is in the crate's error log.  An attempt the
-/// cancel channel cuts short ends no attempt file and no journal record.
+/// `Fatal { Status }`.  A file that cannot be written ends the request at
+/// once with [`FatalReason::Journal`] naming the error and the file, as the
+/// reference's uncaught `OSError` does (`model_api.py:73-91`): no further
+/// request is sent and no delay follows.  Every other failure is the loop's
+/// error, passed on unchanged; the attempt directory, which the reference's
+/// error names (`model_api.py:94-97`), is in the crate's error log.  An
+/// attempt the cancel channel cuts short ends no attempt file and no journal
+/// record.
 #[derive(Debug)]
 pub struct RequestJournal {
     directory: PathBuf,
@@ -216,7 +224,8 @@ impl RequestJournal {
 
     /// What the reference's loop does with one attempt that has ended
     /// (`model_api.py:73-91`): its file, and for a 200 the record, completed
-    /// when the body is a response.
+    /// when the body is a response.  A file that cannot be written is the
+    /// error that ends the request, as the reference's uncaught `OSError`.
     fn attempt(
         &self,
         key: &Key,
@@ -224,7 +233,7 @@ impl RequestJournal {
         payload: &Payload,
         record: &AttemptRecord,
         progress: &mut Progress,
-    ) -> io::Result<()> {
+    ) -> Result<(), JudgeError> {
         let mut value = Object::with_capacity(4);
         value.insert(
             "status",
@@ -248,7 +257,8 @@ impl RequestJournal {
                 Value::Str(String::from_utf8_lossy(&record.body).into_owned())
             },
         );
-        write_json(&key.attempt(number), &value)?;
+        let attempt_file = key.attempt(number);
+        write_json(&attempt_file, &value).map_err(|error| unwritable(&attempt_file, &error))?;
         progress.status = record.status;
         progress.failure = record.error.as_ref().map(class_name);
         if record.status != Some(200) {
@@ -261,11 +271,11 @@ impl RequestJournal {
         value.insert("endpoint", Value::Str(self.transport.endpoint().to_owned()));
         value.insert("request", payload.to_value());
         value.insert("raw_response", Value::Str(body.into_owned()));
-        write_json(&path, &value)?;
+        write_json(&path, &value).map_err(|error| unwritable(&path, &error))?;
         match stored {
             Some(stored) => {
                 value.insert("response", native(&stored));
-                write_json(&path, &value)?;
+                write_json(&path, &value).map_err(|error| unwritable(&path, &error))?;
                 progress.stored = Some(stored);
             }
             None => log::error!(
@@ -288,17 +298,8 @@ impl Transport for RequestJournal {
         let mut number = key.attempts_present();
         let result = self.transport.request_observed(payload, &mut |record| {
             number += 1;
-            if let Err(error) = self.attempt(&key, number, payload, &record, &mut progress) {
-                log::error!("the request journal could not be written: {error}");
-                progress.write_failed = Some(JudgeError::Transport {
-                    kind: TransportKind::Connection,
-                    attempt: record.attempt,
-                });
-            }
+            self.attempt(&key, number, payload, &record, &mut progress)
         });
-        if let Some(error) = progress.write_failed {
-            return Err(error);
-        }
         let failure = |status: String, error: String| {
             format!(
                 "{SERVICE} request failed: HTTP {status}, {error}; see {}",
@@ -472,8 +473,10 @@ impl Key {
     }
 
     /// The record's response, decoded, when there is a record (`model_api.py:50-57`).
-    /// `Err` is [`FatalReason::UndecodableBody`] for a record that must be
-    /// inspected first or cannot be decoded; the log says which and where.
+    /// `Err` is [`FatalReason::Journal`], naming the record's path, for one
+    /// that must be inspected first or cannot be read or parsed, and
+    /// [`FatalReason::UndecodableBody`] for a stored response that is not a
+    /// judge response; the log says the path for that one.
     fn read(&self) -> Result<Option<(Response, Json)>, JudgeError> {
         let path = self.record();
         let bytes = match fs::read(&path) {
@@ -488,29 +491,23 @@ impl Key {
             {
                 return Ok(None);
             }
-            Err(error) => {
-                log::error!(
-                    "the saved response cannot be read: {}: {error}",
-                    path.display()
-                );
-                return Err(undecodable());
-            }
+            // `path.read_text()` (`model_api.py:52`) raises the error's class, uncaught.
+            Err(error) => return Err(unreadable(&path, io_class(&error))),
         };
-        let inspect = || {
-            log::error!(
-                "Inspect the saved successful HTTP response before retrying: {}",
-                path.display()
-            );
-            undecodable()
-        };
-        let Ok(Json::Object(mut record)) = serde_json::from_slice::<Json>(&bytes) else {
-            return Err(inspect());
+        // `json.loads(..` of text that is not UTF-8 or not JSON raises its
+        // own class, uncaught.
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| unreadable(&path, "UnicodeDecodeError"))?;
+        let parsed =
+            serde_json::from_str::<Json>(text).map_err(|_| unreadable(&path, "JSONDecodeError"))?;
+        let Json::Object(mut record) = parsed else {
+            return Err(inspect(&path));
         };
         let Some(stored) = record.remove("response") else {
-            return Err(inspect());
+            return Err(inspect(&path));
         };
         let Json::Object(object) = stored else {
-            return Err(inspect());
+            return Err(inspect(&path));
         };
         // `sag2.py:901-903`: the counts the reference reads back from `data`,
         // when the stored response carries them.
@@ -546,8 +543,6 @@ struct Progress {
     /// The response object of the 200 that ended the request, when its body
     /// was one.
     stored: Option<Json>,
-    /// The error a file that could not be written ends the request with.
-    write_failed: Option<JudgeError>,
 }
 
 /// `token_usage` (`model_api.py:22-36`): each count under its first name and,
@@ -640,6 +635,45 @@ fn undecodable() -> JudgeError {
     JudgeError::Fatal {
         reason: FatalReason::UndecodableBody,
     }
+}
+
+/// A failure of the journal's files that ends the request for good, as the
+/// reference's uncaught exceptions in `post` do.
+fn journal(detail: String) -> JudgeError {
+    JudgeError::Fatal {
+        reason: FatalReason::Journal { detail },
+    }
+}
+
+/// `model_api.py:53-56`: the saved record has no response to replay.
+fn inspect(path: &Path) -> JudgeError {
+    journal(format!(
+        "Inspect the saved successful HTTP response before retrying: {}",
+        path.display()
+    ))
+}
+
+/// What the reference's `json.loads(path.read_text())` (`model_api.py:52`)
+/// dies on: the error's class, and the record's path.
+fn unreadable(path: &Path, class: &str) -> JudgeError {
+    journal(format!("{class}: '{}'", path.display()))
+}
+
+/// The class `path.read_text()` raises for this error, as the reference's
+/// `type(exc).__name__` names it (`model_api.py:52`, `:72`).
+fn io_class(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::NotFound => "FileNotFoundError",
+        io::ErrorKind::PermissionDenied => "PermissionError",
+        io::ErrorKind::IsADirectory => "IsADirectoryError",
+        _ => "OSError",
+    }
+}
+
+/// A file that could not be written, as the reference's uncaught `OSError`
+/// names it (`model_api.py:73-91`): the error, and the file.
+fn unwritable(path: &Path, error: &io::Error) -> JudgeError {
+    journal(format!("{error}: '{}'", path.display()))
 }
 
 /// `write_json` (`model_api.py:15-20`): the directory is created, the text

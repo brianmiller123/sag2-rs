@@ -58,6 +58,7 @@ fn a_cancel_after_an_attempt_ends_the_loop_before_the_next_one() {
             if record.attempt == 3 {
                 cancel.cancel();
             }
+            Ok(())
         })
         .expect_err("a cancelled request has no response");
 

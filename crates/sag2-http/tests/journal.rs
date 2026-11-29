@@ -12,7 +12,7 @@ use common::{
     capture_logs, counts, logged_lines, payload, secs, Delays, MockServer, Scratch, Step,
     JUDGE_RESPONSE, KEY, PATIENCE,
 };
-use sag2::{FatalReason, JudgeError, Object, Payload, Transport, TransportKind, Value};
+use sag2::{FatalReason, JudgeError, Object, Payload, Transport, Value};
 use sag2_http::{Cancel, HttpTransport, ReplayTransport, RequestJournal, TokenUsage};
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
@@ -224,7 +224,6 @@ fn a_missing_record_is_a_data_gap_under_the_reference_digest() {
 
 #[test]
 fn a_record_without_a_response_must_be_inspected_before_the_request_is_sent_again() {
-    capture_logs();
     let scratch = Scratch::new("replay-inspect");
     let server = MockServer::start();
     let path = write_record(&scratch, &endpoint(&server), &payload(), None);
@@ -239,22 +238,14 @@ fn a_record_without_a_response_must_be_inspected_before_the_request_is_sent_agai
         matches!(
             error,
             JudgeError::Fatal {
-                reason: FatalReason::UndecodableBody
-            }
+                reason: FatalReason::Journal { ref detail }
+            } if detail.ends_with(&path.display().to_string())
         ),
         "{error:?}"
     );
     assert!(
         server.requests().is_empty(),
         "a request whose record exists is not sent"
-    );
-    assert!(
-        logged(&format!(
-            "Inspect the saved successful HTTP response before retrying: {}",
-            path.display()
-        )),
-        "{:?}",
-        logged_lines()
     );
     assert!(journal.records().is_empty());
     assert_eq!(
@@ -266,17 +257,23 @@ fn a_record_without_a_response_must_be_inspected_before_the_request_is_sent_agai
             .into_owned()],
         "no attempt file for a request that was not sent"
     );
-    let error = ReplayTransport::new(scratch.path(), &server.url())
+    let transport = ReplayTransport::new(scratch.path(), &server.url());
+    let error = transport
         .request(&payload())
         .expect_err("inspect the saved response first");
     assert!(
         matches!(
             error,
             JudgeError::Fatal {
-                reason: FatalReason::UndecodableBody
-            }
+                reason: FatalReason::Journal { ref detail }
+            } if detail.ends_with(&path.display().to_string())
         ),
         "{error:?}"
+    );
+    assert_eq!(
+        (transport.requests(), transport.hits()),
+        (1, 0),
+        "a record that answers nothing is no hit"
     );
 }
 
@@ -748,8 +745,8 @@ fn a_200_whose_body_has_an_error_key_is_an_invalid_successful_response() {
         matches!(
             again,
             JudgeError::Fatal {
-                reason: FatalReason::UndecodableBody
-            }
+                reason: FatalReason::Journal { ref detail }
+            } if detail.ends_with(&record_file)
         ),
         "{again:?}"
     );
@@ -912,8 +909,9 @@ fn attempt_files_are_numbered_after_the_ones_already_present() {
 }
 
 #[test]
-fn a_journal_that_cannot_be_written_fails_the_request() {
-    capture_logs();
+fn a_file_that_cannot_be_written_ends_the_request_at_once() {
+    // A regular file where `jev` belongs: the failure is in the shape of the
+    // directory, so it is the same under any user.
     let scratch = Scratch::new("unwritable");
     fs::write(
         scratch.path().join("jev"),
@@ -921,8 +919,18 @@ fn a_journal_that_cannot_be_written_fails_the_request() {
     )
     .expect("the blocker");
     let server = MockServer::start();
-    server.push(Step::respond(200, JUDGE_RESPONSE));
-    let journal = journal(&scratch, &server, &Delays::default());
+    for _ in 0..4 {
+        server.push(Step::respond(500, "later"));
+    }
+    let delays = Delays::default();
+    let journal = journal(&scratch, &server, &delays);
+    let digest = digest_of(&endpoint(&server), &payload());
+    let attempt_file = scratch
+        .path()
+        .join("jev")
+        .join(format!("{digest}.attempt-0001.json"))
+        .display()
+        .to_string();
 
     let error = journal
         .request(&payload())
@@ -931,18 +939,17 @@ fn a_journal_that_cannot_be_written_fails_the_request() {
     assert!(
         matches!(
             error,
-            JudgeError::Transport {
-                kind: TransportKind::Connection,
-                attempt: 1
+            JudgeError::Fatal {
+                reason: FatalReason::Journal { .. }
             }
         ),
         "{error:?}"
     );
-    assert_eq!(server.requests().len(), 1);
+    assert!(error.to_string().contains(&attempt_file), "{error}");
+    assert_eq!(server.requests().len(), 1, "no further request is sent");
     assert!(
-        logged("the request journal could not be written"),
-        "{:?}",
-        logged_lines()
+        delays.take().is_empty(),
+        "no backoff follows the failed write"
     );
     assert!(journal.records().is_empty());
 }
@@ -965,10 +972,9 @@ fn a_file_is_written_beside_its_target_and_renamed_into_place() {
     assert!(
         matches!(
             error,
-            JudgeError::Transport {
-                kind: TransportKind::Connection,
-                attempt: 1
-            }
+            JudgeError::Fatal {
+                reason: FatalReason::Journal { ref detail }
+            } if detail.contains(&blocked)
         ),
         "{error:?}"
     );

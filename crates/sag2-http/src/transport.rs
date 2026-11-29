@@ -282,11 +282,13 @@ impl HttpTransport {
     /// Sends `payload` with the reference's retry loop, handing `observer`
     /// one record per attempt that ended, before deciding what follows it.
     /// An attempt the cancel channel cuts short ends no record: the call
-    /// returns [`JudgeError::Cancelled`] and leaves nothing in flight.
+    /// returns [`JudgeError::Cancelled`] and leaves nothing in flight.  An
+    /// observer that fails ends the request with its error at once: the
+    /// reply is not examined, nothing is retried and no delay follows.
     pub fn request_observed(
         &self,
         payload: &Payload,
-        observer: &mut dyn FnMut(AttemptRecord),
+        observer: &mut dyn FnMut(AttemptRecord) -> Result<(), JudgeError>,
     ) -> Result<Response, JudgeError> {
         self.run(payload, Some(observer))
     }
@@ -296,7 +298,7 @@ impl HttpTransport {
     fn run(
         &self,
         payload: &Payload,
-        observer: Option<&mut dyn FnMut(AttemptRecord)>,
+        observer: Option<&mut dyn FnMut(AttemptRecord) -> Result<(), JudgeError>>,
     ) -> Result<Response, JudgeError> {
         let engine = self.engine()?;
         let result = self.retry(&engine, Bytes::from(payload.to_bytes()), observer);
@@ -314,7 +316,7 @@ impl HttpTransport {
         &self,
         engine: &Engine,
         body: Bytes,
-        mut observer: Option<&mut dyn FnMut(AttemptRecord)>,
+        mut observer: Option<&mut dyn FnMut(AttemptRecord) -> Result<(), JudgeError>>,
     ) -> Result<Response, JudgeError> {
         let sleeper = self.sleeper.as_ref().unwrap_or(&engine.default_sleeper);
         let mut failures = Object::new();
@@ -332,7 +334,7 @@ impl HttpTransport {
                     error: reply.failure().map(Failure::kind),
                     elapsed: started.elapsed(),
                     body: redact(reply.body(), &self.api_key),
-                });
+                })?;
             }
             match reply {
                 Reply::Failed { failure } => {

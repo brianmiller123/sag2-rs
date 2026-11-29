@@ -30,7 +30,10 @@ fn every_attempt_is_reported_with_its_status_its_failure_its_time_and_a_redacted
 
     let mut records = Vec::new();
     let response = transport
-        .request_observed(&payload(), &mut |record| records.push(record))
+        .request_observed(&payload(), &mut |record| {
+            records.push(record);
+            Ok(())
+        })
         .expect("the fourth attempt answers");
 
     assert_eq!(records.len(), 4, "one record per attempt");
@@ -96,7 +99,10 @@ fn a_retried_status_whose_body_is_cut_off_ends_the_request() {
 
     let mut records = Vec::new();
     let error = transport
-        .request_observed(&payload(), &mut |record| records.push(record))
+        .request_observed(&payload(), &mut |record| {
+            records.push(record);
+            Ok(())
+        })
         .expect_err("a cut-off body is not a response");
 
     match error {
@@ -134,7 +140,10 @@ fn a_success_whose_body_is_cut_off_ends_the_request() {
 
     let mut records = Vec::new();
     let error = transport
-        .request_observed(&payload(), &mut |record| records.push(record))
+        .request_observed(&payload(), &mut |record| {
+            records.push(record);
+            Ok(())
+        })
         .expect_err("a cut-off body is not a response");
 
     match error {
