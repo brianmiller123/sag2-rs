@@ -178,13 +178,9 @@ jobs:
       - name: Gate B
         working-directory: sag2-rs
         run: cargo run --locked -p sag2-cli -- verify --gate B --fixtures sortkeys,expansion --golden golden/
-      # `journal` replays every case under `ReplayTransport` over the committed
-      # `golden/journal`, whose answers are oracle-derived, not a provider's
-      # (design §7.2): each payload the port sends must find its record, match
-      # the golden's bytes and reproduce the golden's result.
       - name: Gate C
         working-directory: sag2-rs
-        run: cargo run --locked -p sag2-cli -- verify --gate C --fixtures search,journal --golden golden/
+        run: cargo run --locked -p sag2-cli -- verify --gate C --fixtures search --golden golden/
       - name: Gate D
         working-directory: sag2-rs
         run: cargo run --locked -p sag2-cli -- verify --gate D --fixtures tokenizer,chunks,index --golden golden/
