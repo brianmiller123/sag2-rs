@@ -399,7 +399,6 @@ fn a_request_is_recorded_and_the_identical_one_is_reused() {
         ),
         ("jev", None, Some("jev-1"))
     );
-    drop(records);
     let summary = journal.summary("jev");
     assert_eq!((summary.requests, summary.reused_requests), (2, 1));
     assert_eq!((summary.input_tokens, summary.output_tokens), (24, 68));
@@ -632,7 +631,6 @@ fn usage_and_cost_are_accounted_per_service() {
             .collect::<Vec<_>>(),
         [Some(0.5), None, Some(0.25), Some(0.5)]
     );
-    drop(records);
     let summary = journal.summary("jev");
     assert_eq!((summary.requests, summary.reused_requests), (4, 0));
     assert_eq!(
@@ -789,11 +787,158 @@ fn a_200_that_is_no_object_leaves_its_record_without_a_response() {
         json!({"endpoint": endpoint(&server), "request": serde_json::from_str::<Json>(&sag2_json::compact_json(&payload().to_value())).expect("the payload as JSON"), "raw_response": "[]"})
     );
     assert!(
-        logged("Provider returned an invalid successful response: "),
+        logged(&format!(
+            "Provider returned an invalid successful response: {}{}{digest}.json",
+            directory(&scratch),
+            std::path::MAIN_SEPARATOR
+        )),
         "{:?}",
         logged_lines()
     );
     assert!(journal.records().is_empty());
+}
+
+#[test]
+fn a_200_whose_error_is_false_as_python_reads_it_is_a_response() {
+    // `model_api.py:86` reads `data.get("error")` as Python holds it: an
+    // absent key, null, false, 0, 0.0, "", {} and [] are all false.
+    let false_bodies = [
+        r#"{"model":"jev-1","answers":{}}"#,
+        r#"{"model":"jev-1","answers":{},"error":null}"#,
+        r#"{"model":"jev-1","answers":{},"error":false}"#,
+        r#"{"model":"jev-1","answers":{},"error":0}"#,
+        r#"{"model":"jev-1","answers":{},"error":0.0}"#,
+        r#"{"model":"jev-1","answers":{},"error":""}"#,
+        r#"{"model":"jev-1","answers":{},"error":{}}"#,
+        r#"{"model":"jev-1","answers":{},"error":[]}"#,
+    ];
+    let true_bodies = [
+        r#"{"model":"jev-1","answers":{},"error":"x"}"#,
+        r#"{"model":"jev-1","answers":{},"error":1}"#,
+        r#"{"model":"jev-1","answers":{},"error":[0]}"#,
+        r#"{"model":"jev-1","answers":{},"error":{"a":0}}"#,
+    ];
+    let scratch = Scratch::new("error-truthiness");
+    let server = MockServer::start();
+    let journal = journal(&scratch, &server, &Delays::default());
+
+    for (index, body) in false_bodies.into_iter().enumerate() {
+        server.push(Step::respond(200, body));
+        let payload = modelled(&format!("false-{index}"));
+        let digest = digest_of(&endpoint(&server), &payload);
+
+        let response = journal.request(&payload).expect("the body is a response");
+
+        assert_eq!(response.model, "jev-1", "{body}");
+        let record: Json =
+            serde_json::from_str(&read(&scratch, &format!("{digest}.json"))).expect("JSON");
+        assert_eq!(record["response"]["model"], json!("jev-1"), "{body}");
+        let sent: Json = serde_json::from_str(body).expect("the body as JSON");
+        let expected = &sent["error"];
+        match expected.as_f64() {
+            Some(error) => assert_eq!(record["response"]["error"].as_f64(), Some(error)),
+            None => assert_eq!(record["response"]["error"], *expected, "{body}"),
+        }
+        let records = journal.records();
+        assert_eq!(records.len(), 2 * index + 1, "{body}: one record");
+        assert!(!records[2 * index].reused, "{body}");
+
+        let replay = journal.request(&payload).expect("the record answers");
+
+        assert_eq!(replay.model, "jev-1", "{body}");
+        assert_eq!(
+            server.requests().len(),
+            index + 1,
+            "{body}: the replay sent nothing"
+        );
+        let records = journal.records();
+        assert_eq!(records.len(), 2 * index + 2, "{body}");
+        assert!(records[2 * index + 1].reused, "{body}");
+    }
+
+    for (index, body) in true_bodies.into_iter().enumerate() {
+        server.push(Step::respond(200, body));
+        let payload = modelled(&format!("true-{index}"));
+        let digest = digest_of(&endpoint(&server), &payload);
+
+        let error = journal
+            .request(&payload)
+            .expect_err("an error Python holds true is the invalid successful response");
+
+        assert!(
+            matches!(
+                error,
+                JudgeError::Fatal {
+                    reason: FatalReason::UndecodableBody
+                }
+            ),
+            "{body}: {error:?}"
+        );
+        let record: Json =
+            serde_json::from_str(&read(&scratch, &format!("{digest}.json"))).expect("JSON");
+        assert!(record.get("response").is_none(), "{body}");
+    }
+}
+
+#[test]
+fn a_body_that_is_not_utf8_leaves_no_file_and_no_record() {
+    capture_logs();
+    let scratch = Scratch::new("not-utf8");
+    let server = MockServer::start();
+    let mut body = br#"{"model":"jev-1","answers":{},"note":""#.to_vec();
+    body.push(0xFF);
+    body.extend_from_slice(b"\"}");
+    for status in [200, 200, 400] {
+        server.push(Step::respond_bytes(status, body.clone()));
+    }
+    let journal = journal(&scratch, &server, &Delays::default());
+
+    // `model_api.py:70`: `response.text()` fails before the status is
+    // examined, so nothing is written for such an attempt, whatever the status.
+    for _ in 0..2 {
+        let error = journal
+            .request(&payload())
+            .expect_err("the body is not text");
+        assert!(
+            matches!(
+                error,
+                JudgeError::Fatal {
+                    reason: FatalReason::UndecodableBody
+                }
+            ),
+            "{error:?}"
+        );
+    }
+    let error = journal
+        .request(&modelled("400"))
+        .expect_err("the body is not text");
+    assert!(
+        matches!(
+            error,
+            JudgeError::Fatal {
+                reason: FatalReason::Status { status: 400 }
+            }
+        ),
+        "{error:?}"
+    );
+
+    assert_eq!(
+        server.requests().len(),
+        3,
+        "nothing was recorded, so every request was sent"
+    );
+    assert!(
+        !scratch.path().join("jev").exists(),
+        "no attempt file and no record were written"
+    );
+    assert!(journal.records().is_empty());
+    assert!(
+        !logged_lines()
+            .iter()
+            .any(|line| line.contains(&directory(&scratch))),
+        "nothing is logged for it: {:?}",
+        logged_lines()
+    );
 }
 
 #[test]

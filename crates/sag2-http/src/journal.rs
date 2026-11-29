@@ -85,26 +85,29 @@ impl Transport for ReplayTransport {
     }
 }
 
-/// The reference's `RequestJournal` for the service `"jev"`
-/// (`model_api.py:39-108`): a [`Transport`] that answers from the journal and,
-/// when it has nothing, sends the request through its [`HttpTransport`],
-/// keeping what every attempt and the success looked like.
+/// The replay and the record half of the reference's `RequestJournal.post`
+/// for the service `"jev"` (`model_api.py:47-111`): a [`Transport`] that
+/// answers from the journal and, when it has nothing, sends the request
+/// through its [`HttpTransport`], keeping what every attempt and the success
+/// looked like.
 ///
 /// **Files.** All under `directory/jev/`, UTF-8 JSON with two-space
 /// indentation and a final newline, each written to `<name>.tmp` beside its
 /// target and renamed into place (`write_json`, `model_api.py:15-20`):
 ///
-/// - `<digest>.attempt-<nnnn>.json` for every attempt that ended, numbered
-///   from one plus the attempt files already present, in the reference's key
-///   order `status`, `error`, `seconds`, `body`.  `body` is the response
+/// - `<digest>.attempt-<nnnn>.json` for every attempt that ended with a body
+///   that is UTF-8, numbered from one plus the attempt files already
+///   present, in the reference's key order `status`, `error`, `seconds`,
+///   `body`.  `body` is the response
 ///   text with every occurrence of the API key replaced by `<REDACTED>`, or
 ///   `null` when a transport failure ended the attempt; `error` is
 ///   `TimeoutError` or `ClientConnectionError`, the two classes the
 ///   reference catches (`model_api.py:71`), not the concrete subclass it
 ///   would name.
 /// - `<digest>.json` once a 200 arrived: `endpoint`, `request`,
-///   `raw_response`, then `response` once the body proved to be a JSON object
-///   without an `error` key (`model_api.py:82-91`).
+///   `raw_response`, then `response` once the body proved to be a JSON
+///   object whose `error` is absent or false as Python reads it — `null`,
+///   `false`, `0`, `0.0`, `""`, `{}`, `[]` and the like (`model_api.py:82-91`).
 ///
 /// **The key.** `sha256(compact_json([endpoint, payload]))` in lowercase
 /// hex (`model_api.py:48`), over the endpoint the transport posts to and
@@ -125,17 +128,45 @@ impl Transport for ReplayTransport {
 /// ([`HttpTransport::request_observed`]); the journal writes and accounts
 /// and retries nothing on its own.  It ends a request by itself only as the
 /// reference's `post` does once an attempt is over: a 200 whose body is no
-/// JSON object or has an `error` key leaves its record without `response`
-/// and is [`JudgeError::Fatal`] (`model_api.py:86-89`), and a 2xx other than
-/// 200 is no success (`model_api.py:82`, `:93-97`): it ends the request with
-/// `Fatal { Status }`.  A file that cannot be written ends the request at
-/// once with [`FatalReason::Journal`] naming the error and the file, as the
-/// reference's uncaught `OSError` does (`model_api.py:73-91`): no further
-/// request is sent and no delay follows.  Every other failure is the loop's
-/// error, passed on unchanged; the attempt directory, which the reference's
-/// error names (`model_api.py:94-97`), is in the crate's error log.  An
-/// attempt the cancel channel cuts short ends no attempt file and no journal
-/// record.
+/// JSON object or whose `error` is true as Python reads it leaves its record
+/// without `response` and is [`JudgeError::Fatal`] (`model_api.py:86-89`),
+/// and a 2xx other than 200 is no success (`model_api.py:82`, `:93-97`): it
+/// ends the request with `Fatal { Status }`.  A file that cannot be written
+/// ends the request at once with [`FatalReason::Journal`] naming the error
+/// and the file, as the reference's uncaught `OSError` does
+/// (`model_api.py:73-91`): no further request is sent and no delay follows.
+/// Every other failure is the loop's error, passed on unchanged; the
+/// attempt directory, which the reference's error names (`model_api.py:94-97`),
+/// is in the crate's error log.  An attempt the cancel channel cuts short
+/// ends no attempt file and no journal record.
+///
+/// **Where the port does not do what the reference does.**  Where the
+/// reference's `post` dies on an uncaught exception, the port ends the
+/// request with an error instead: [`FatalReason::Journal`] names the record
+/// that must be inspected or cannot be read, and the file that could not be
+/// written.  Three outcomes differ further:
+///
+/// - A body that is not UTF-8.  The reference's `response.text()`
+///   (`model_api.py:70`) raises `UnicodeDecodeError` before the status is
+///   examined, and the exception leaves `post` before anything is written.
+///   The port writes no attempt file and no record for that attempt and
+///   updates no progress, whatever the status, and logs no line for it; the
+///   transport's own classification decides what follows — a 2xx ends the
+///   request with `Fatal { UndecodableBody }`, a status the loop retries is
+///   retried, which is further than the reference gets.  This is the one
+///   place where the port does not copy the reference's crash into an error
+///   of its own.
+/// - A response cut off after its status line.  The reference assigned
+///   `status` before reading the body (`model_api.py:69-70`), so it writes
+///   `"status": 200` with `"error": "ClientOSError"` and `"body": null`,
+///   then a record without `response`, and dies on `json.loads(None)` with a
+///   `TypeError`.  The port's transport reports no status for a response
+///   whose body did not arrive: the attempt file says `"status": null`, the
+///   loop retries it as a connection failure and nothing is recorded.  The
+///   port never reaches that crash.
+/// - A 2xx other than 200 whose body does not decode as a judge response
+///   ends as the loop's `Fatal { UndecodableBody }`; only a decodable one
+///   ends as `Fatal { Status }`, the reference's `RuntimeError`.
 #[derive(Debug)]
 pub struct RequestJournal {
     directory: PathBuf,
@@ -155,14 +186,21 @@ impl RequestJournal {
     }
 
     /// Every request answered so far, sent or reused, in order
-    /// (`model_api.py:101-108`).
-    pub fn records(&self) -> MutexGuard<'_, Vec<JournalRecord>> {
+    /// (`model_api.py:101-108`), as a copy: nothing is held on to, so the
+    /// caller may go on to `summary` or `request`.
+    pub fn records(&self) -> Vec<JournalRecord> {
+        self.locked().clone()
+    }
+
+    /// The records behind their lock, shared by `records`, `summary` and
+    /// `account`; a lock a panic left behind is taken over.
+    fn locked(&self) -> MutexGuard<'_, Vec<JournalRecord>> {
         self.records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The reference's `summary` (`model_api.py:110-122`) over the records of
+    /// The reference's `summary` (`model_api.py:113-125`) over the records of
     /// `service`: the token sums, `requests`, `reused_requests`, the sum of
     /// the provider costs when every record reports one, and the models that
     /// answered, sorted and unique.
@@ -172,7 +210,7 @@ impl RequestJournal {
         let mut provider_cost_usd = Some(0.0);
         let mut models = BTreeSet::new();
         for record in self
-            .records()
+            .locked()
             .iter()
             .filter(|record| record.service == service)
         {
@@ -206,7 +244,7 @@ impl RequestJournal {
 
     /// Appends the record of an answered request (`model_api.py:101-108`).
     fn account(&self, key: &Key, reused: bool, stored: &Json) {
-        self.records().push(JournalRecord {
+        self.locked().push(JournalRecord {
             service: SERVICE.to_owned(),
             reused,
             payload_sha256: key.digest.clone(),
@@ -222,10 +260,11 @@ impl RequestJournal {
         });
     }
 
-    /// What the reference's loop does with one attempt that has ended
-    /// (`model_api.py:73-91`): its file, and for a 200 the record, completed
-    /// when the body is a response.  A file that cannot be written is the
-    /// error that ends the request, as the reference's uncaught `OSError`.
+    /// What the reference's loop does with one attempt that has ended with a
+    /// body that is UTF-8 (`model_api.py:73-91`): its file, and for a 200 the
+    /// record, completed when the body is a response.  A file that cannot be
+    /// written is the error that ends the request, as the reference's
+    /// uncaught `OSError`.
     fn attempt(
         &self,
         key: &Key,
@@ -296,7 +335,15 @@ impl Transport for RequestJournal {
         }
         let mut progress = Progress::default();
         let mut number = key.attempts_present();
+        // Whether the last attempt went unwritten for a body that is not UTF-8.
+        let mut unwritten = false;
         let result = self.transport.request_observed(payload, &mut |record| {
+            // `model_api.py:70`: `response.text()` fails on a body that is
+            // not UTF-8 before the status is examined, and `post` writes nothing.
+            unwritten = std::str::from_utf8(&record.body).is_err();
+            if unwritten {
+                return Ok(());
+            }
             number += 1;
             self.attempt(&key, number, payload, &record, &mut progress)
         });
@@ -332,17 +379,20 @@ impl Transport for RequestJournal {
                 }))
             }
             Err(error) => {
-                log::error!(
-                    "{}",
-                    failure(
-                        progress
-                            .status
-                            .map_or_else(|| "None".to_owned(), |status| status.to_string()),
-                        progress
-                            .failure
-                            .map_or_else(|| "None".to_owned(), str::to_owned)
-                    )
-                );
+                // `model_api.py:93-97` follows an attempt it wrote: a 200 whose body was no response raised its `ValueError` before (`:86-89`), and a body that is not UTF-8 ended the request with nothing written.
+                if progress.status != Some(200) && !unwritten {
+                    log::error!(
+                        "{}",
+                        failure(
+                            progress
+                                .status
+                                .map_or_else(|| "None".to_owned(), |status| status.to_string()),
+                            progress
+                                .failure
+                                .map_or_else(|| "None".to_owned(), str::to_owned)
+                        )
+                    );
+                }
                 Err(error)
             }
         }
@@ -400,7 +450,7 @@ pub struct JournalRecord {
     pub actual_model: Option<String>,
 }
 
-/// The reference's `summary` (`model_api.py:110-122`).
+/// The reference's `summary` (`model_api.py:113-125`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JournalSummary {
     /// Input tokens over the records.
@@ -587,14 +637,27 @@ fn token_usage(response: &Json) -> TokenUsage {
 }
 
 /// Whether a 200's body is a response (`model_api.py:85-89`): a JSON object
-/// without an `error` key.
+/// whose `error` is absent or false as Python reads it.
 fn response_object(body: &str) -> Option<Json> {
     let parsed = serde_json::from_str::<Json>(body).ok()?;
     match &parsed {
-        Json::Object(object) if !object.contains_key("error") => {}
+        Json::Object(object) if object.get("error").is_none_or(|error| !truthy(error)) => {}
         _ => return None,
     }
     Some(parsed)
+}
+
+/// `bool(value)` of a JSON value: false for `null`, `false`, every zero,
+/// `""`, `{}` and `[]`, true for everything else.
+fn truthy(value: &Json) -> bool {
+    match value {
+        Json::Null => false,
+        Json::Bool(boolean) => *boolean,
+        Json::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Json::String(text) => !text.is_empty(),
+        Json::Array(items) => !items.is_empty(),
+        Json::Object(object) => !object.is_empty(),
+    }
 }
 
 /// The `sag2` value of a parsed JSON value.

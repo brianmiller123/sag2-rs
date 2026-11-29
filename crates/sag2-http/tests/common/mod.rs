@@ -172,12 +172,12 @@ impl Request {
 /// What the server does with one connection.
 #[derive(Debug, Clone)]
 pub enum Step {
-    /// Answer with `status` and `body`, `Content-Type: application/json`
-    /// unless `headers` sets one.
+    /// Answer with `status` and the bytes `body`, `Content-Type:
+    /// application/json` unless `headers` sets one.
     Respond {
         status: u16,
         headers: Vec<(&'static str, String)>,
-        body: String,
+        body: Vec<u8>,
     },
     /// Answer with `status` and `body`, announcing `missing` body bytes more
     /// than `body` has, then close: the client gets a cut-off body.
@@ -196,6 +196,16 @@ pub enum Step {
 impl Step {
     /// A response with `status` and `body`.
     pub fn respond(status: u16, body: impl Into<String>) -> Self {
+        Self::Respond {
+            status,
+            headers: Vec::new(),
+            body: body.into().into_bytes(),
+        }
+    }
+
+    /// A response with `status` and the bytes `body`: one that is not UTF-8
+    /// text.
+    pub fn respond_bytes(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self::Respond {
             status,
             headers: Vec::new(),
@@ -347,7 +357,7 @@ fn serve(mut stream: TcpStream, state: &State) {
             body,
             missing,
         }) => {
-            let _ = write_response(&mut stream, status, &[], &body, missing);
+            let _ = write_response(&mut stream, status, &[], body.as_bytes(), missing);
         }
         Some(Step::Close) => {}
         Some(Step::Hold) => hold(&mut stream, state),
@@ -356,7 +366,7 @@ fn serve(mut stream: TcpStream, state: &State) {
                 &mut stream,
                 UNSCHEDULED,
                 &[],
-                "the script has no step left",
+                b"the script has no step left",
                 0,
             );
         }
@@ -418,7 +428,7 @@ fn write_response(
     stream: &mut TcpStream,
     status: u16,
     headers: &[(&'static str, String)],
-    body: &str,
+    body: &[u8],
     missing: usize,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -442,7 +452,7 @@ fn write_response(
     head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
     if !bodyless {
-        stream.write_all(body.as_bytes())?;
+        stream.write_all(body)?;
     }
     stream.flush()
 }
