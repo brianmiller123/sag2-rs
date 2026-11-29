@@ -146,10 +146,10 @@ pub(super) fn opened(fixture: &str) -> (tempfile::TempDir, CorpusIndex) {
 /// `expected` and `actual` showing the two values.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Recorded {
-    case_id: String,
-    path: String,
-    expected: String,
-    actual: String,
+    pub(super) case_id: String,
+    pub(super) path: String,
+    pub(super) expected: String,
+    pub(super) actual: String,
 }
 
 pub(super) fn recorded(
@@ -166,7 +166,7 @@ pub(super) fn recorded(
     }
 }
 
-fn assert_entries(entries: &[Recorded], wanted: &[Recorded], case: &str) {
+pub(super) fn assert_entries(entries: &[Recorded], wanted: &[Recorded], case: &str) {
     assert_eq!(entries.len(), wanted.len(), "{case}: recorded {entries:#?}");
     for (entry, wanted) in entries.iter().zip(wanted) {
         assert_eq!(entry.case_id, wanted.case_id, "{case}: case of {entry:#?}");
@@ -193,26 +193,6 @@ pub(super) fn assert_failures(failures: &[Failure], wanted: &[Recorded], case: &
             path: failure.path.clone(),
             expected: failure.expected.clone(),
             actual: failure.actual.clone(),
-        })
-        .collect();
-    assert_entries(&shown, wanted, case);
-}
-
-/// `ulp_flips` is exactly `wanted`.
-fn assert_flips(ulp_flips: &[serde_json::Value], wanted: &[Recorded], case: &str) {
-    fn field(flip: &serde_json::Value, name: &str) -> String {
-        flip[name]
-            .as_str()
-            .unwrap_or_else(|| panic!("a {name}"))
-            .to_owned()
-    }
-    let shown: Vec<Recorded> = ulp_flips
-        .iter()
-        .map(|flip| Recorded {
-            case_id: field(flip, "case_id"),
-            path: field(flip, "path"),
-            expected: field(flip, "expected"),
-            actual: field(flip, "actual"),
         })
         .collect();
     assert_entries(&shown, wanted, case);
@@ -388,28 +368,6 @@ impl From<Vec<Recorded>> for Seeded {
             failures,
             ulp_flips: Vec::new(),
         }
-    }
-}
-
-/// One seeded divergence of a golden record (`Seed` is `sag2_index`'s).
-pub(super) type Divergence = fn(&mut serde_json::Value) -> Seeded;
-
-/// The unperturbed record records nothing; every seeded divergence
-/// records exactly what its seed says.
-pub(super) fn assert_seeded(
-    committed: &serde_json::Value,
-    compared: impl Fn(&serde_json::Value) -> (Vec<Failure>, Vec<serde_json::Value>),
-    cases: &[(&str, Divergence)],
-) {
-    let (failures, ulp_flips) = compared(committed);
-    assert_failures(&failures, &[], "the unperturbed record");
-    assert_flips(&ulp_flips, &[], "the unperturbed record");
-    for (name, seed) in cases {
-        let mut record = committed.clone();
-        let wanted = seed(&mut record);
-        let (failures, ulp_flips) = compared(&record);
-        assert_failures(&failures, &wanted.failures, name);
-        assert_flips(&ulp_flips, &wanted.ulp_flips, name);
     }
 }
 
