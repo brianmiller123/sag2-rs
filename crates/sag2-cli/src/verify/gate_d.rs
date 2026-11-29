@@ -1,0 +1,2685 @@
+//! Gate D: the tokenizer, chunk, index and frequency comparators (design §1.4 for `index`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::process::ExitCode;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use sag2_index::Profile;
+use serde::Deserialize;
+
+use super::manifest::{FreqProbe, Manifest, UnicodeSparseSpec, UnicodeTableSpec};
+use super::preflight::{preflight, verify_manifest_files, SQLITE_ALLOWLIST};
+use super::report::{push_gate_failure, write_report, Failure, GateFailures, MAX_FAILURES};
+use super::values::{compare_json_exact, display_text, gunzip, hex_bits, serialise_spans};
+use super::Options;
+
+/// Gate D `tokenizer`: segment sequences, exhaustive Unicode tables and the
+/// ASCII cross product (design §4.4).  `token_positions_diff` must be exactly
+/// zero - a tolerance is not allowed here.
+fn gate_d_tokenizer(
+    options: &Options,
+    manifest: &Manifest,
+    failures: &mut Vec<Failure>,
+) -> Result<serde_json::Value, String> {
+    verify_manifest_files(
+        options,
+        manifest,
+        &[
+            "tokenizer.jsonl",
+            "ascii_runs.jsonl",
+            "unicode_lower.bin.gz",
+            "unicode_casefold.bin.gz",
+            "unicode_combining.bin.gz",
+            "unicode_categories.bin.gz",
+            "unicode_alnum.bin.gz",
+            "unicode_nfkd.bin.gz",
+            "unicode_nfkc.bin.gz",
+            "unicode_compose.bin.gz",
+        ],
+    )?;
+    let failures_before = failures.len();
+
+    let segments = compare_token_lines(&options.golden.join("tokenizer.jsonl"), failures)?;
+    let expected_segments = manifest
+        .tokenizer
+        .as_ref()
+        .ok_or_else(|| "manifest has no tokenizer section".to_owned())?
+        .segments;
+    if segments.total != expected_segments {
+        return Err(format!(
+            "golden inconsistency: tokenizer.jsonl holds {} segments, manifest says {}",
+            segments.total, expected_segments
+        ));
+    }
+    let runs = compare_token_lines(&options.golden.join("ascii_runs.jsonl"), failures)?;
+    let expected_runs = manifest
+        .ascii_runs
+        .as_ref()
+        .ok_or_else(|| "manifest has no ascii_runs section".to_owned())?
+        .runs;
+    if runs.total != expected_runs {
+        return Err(format!(
+            "golden inconsistency: ascii_runs.jsonl holds {} runs, manifest says {}",
+            runs.total, expected_runs
+        ));
+    }
+
+    let mut tables: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut codepoints_checked = 0_usize;
+    let mut codepoint_diffs = 0_usize;
+    for spec in manifest.unicode_tables.values() {
+        let file = manifest
+            .files
+            .iter()
+            .find(|file| file.path == spec.path)
+            .ok_or_else(|| format!("manifest does not list {}", spec.path))?;
+        if file.records != Some(spec.codepoints) {
+            return Err(format!(
+                "golden inconsistency: {} records disagree with the unicode table spec",
+                spec.path
+            ));
+        }
+    }
+    for name in ["lower", "casefold", "combining", "categories", "alnum"] {
+        let spec = manifest
+            .unicode_tables
+            .get(name)
+            .ok_or_else(|| format!("manifest has no unicode table {name}"))?;
+        let path = options.golden.join(&spec.path);
+        let bytes =
+            fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let data = gunzip(&path, &bytes)?;
+        let counts = gate_d_table(name, spec, &data, failures)?;
+        codepoints_checked += counts.codepoints;
+        codepoint_diffs += counts.diffs;
+        tables.insert(
+            name.to_owned(),
+            serde_json::json!({"codepoints": counts.codepoints, "diffs": counts.diffs}),
+        );
+    }
+
+    let nfkc = manifest
+        .unicode_sparse
+        .get("nfkc")
+        .ok_or_else(|| "manifest has no sparse nfkc table".to_owned())?;
+    let nfkc_path = options.golden.join(&nfkc.path);
+    let nfkc_bytes = fs::read(&nfkc_path)
+        .map_err(|error| format!("cannot read {}: {error}", nfkc_path.display()))?;
+    let nfkc_data = gunzip(&nfkc_path, &nfkc_bytes)?;
+    let nfkc_counts = gate_d_sparse_table("nfkc", nfkc, &nfkc_data, failures)?;
+    codepoints_checked += nfkc_counts.codepoints;
+    codepoint_diffs += nfkc_counts.diffs;
+    tables.insert(
+        "nfkc".to_owned(),
+        serde_json::json!({"codepoints": nfkc_counts.codepoints, "diffs": nfkc_counts.diffs}),
+    );
+
+    println!(
+        "{:<12} {:>9} {:>9} {:>10} {:>6}",
+        "fixture", "segments", "equal", "positions", "diff"
+    );
+    println!(
+        "{:<12} {:>9} {:>9} {:>10} {:>6}",
+        "tokenizer", segments.total, segments.equal, segments.positions, segments.diff
+    );
+    println!(
+        "{:<12} {:>9} {:>9} {:>10} {:>6}",
+        "ascii_runs", runs.total, runs.equal, runs.positions, runs.diff
+    );
+    println!(
+        "unicode: {} tables, {} code points, {} diffs",
+        tables.len(),
+        codepoints_checked,
+        codepoint_diffs
+    );
+    let passed = failures_before == failures.len()
+        && segments.diff == 0
+        && segments.equal == segments.total
+        && runs.diff == 0
+        && runs.equal == runs.total
+        && codepoint_diffs == 0;
+    Ok(serde_json::json!({
+        "segments_total": segments.total,
+        "segments_equal": segments.equal,
+        "token_positions_total": segments.positions,
+        "token_positions_diff": segments.diff,
+        "ascii_runs_total": runs.total,
+        "ascii_runs_equal": runs.equal,
+        "ascii_run_positions_diff": runs.diff,
+        "codepoints_checked": codepoints_checked,
+        "codepoint_diffs": codepoint_diffs,
+        "tables": tables,
+        "passed": passed,
+    }))
+}
+
+/// One `chunks.jsonl` line (`export_golden.py` `_chunk_case`).
+#[derive(Deserialize)]
+pub(super) struct ChunkGolden {
+    doc_id: String,
+    pub(super) fixture: String,
+    pub(super) title: String,
+    pub(super) source: String,
+    pub(super) path: Option<String>,
+    #[serde(default)]
+    pub(super) idx: Option<String>,
+    chunk_path: Option<String>,
+    target: usize,
+    chunks: Vec<ChunkExpectation>,
+}
+
+#[derive(Deserialize)]
+struct ChunkExpectation {
+    heading: String,
+    spans: Vec<(usize, usize)>,
+    content: String,
+}
+
+/// One `index_expected.jsonl` line (`export_golden.py` `index_expectation`).
+#[derive(Deserialize)]
+pub(super) struct IndexGolden {
+    pub(super) fixture: String,
+    pub(super) index: String,
+    pub(super) fingerprint: String,
+    pub(super) chunk_chars: usize,
+    metadata_rows: usize,
+    signature: String,
+    /// Relative source tree when the fixture was built in `source_dir` mode
+    /// (`content=''` + `start_char`/`end_char` + `source_files`).
+    #[serde(default)]
+    pub(super) source_dir: Option<String>,
+    /// D1: `SELECT type,name,sql FROM sqlite_master` (whitespace-normalised).
+    schema: Vec<SchemaGolden>,
+    chunks: Vec<ChunkRowGolden>,
+    /// D3: every `chunk_fts` row; `[rowid,title,heading,body]`, or
+    /// `[rowid,title,heading]` under `content=''` (design §1.4 D3).
+    fts_rows: Vec<Vec<serde_json::Value>>,
+    /// D3: `source_files` rows, empty for a materialised index.
+    #[serde(default)]
+    source_files: Vec<SourceFileGolden>,
+    fts_vocabulary: BTreeMap<String, Vec<(String, i64)>>,
+    /// D4: `(rowid, bm25)` rows of the reference ranking SQL.
+    probes: Vec<ProbeGolden>,
+    statistics_signature: String,
+    statistics: String,
+    rust_index_metadata_keys: Vec<String>,
+}
+
+/// One `sqlite_master` entry (design §1.4 D1).
+#[derive(Deserialize, PartialEq, Eq)]
+struct SchemaGolden {
+    #[serde(rename = "type")]
+    kind: String,
+    name: String,
+    sql: Option<String>,
+}
+
+/// One `source_files` row (`sag2.py:246`, `content=''` schema only).
+#[derive(Deserialize, PartialEq, Eq, Debug)]
+struct SourceFileGolden {
+    document_id: i64,
+    path: String,
+    sha256: String,
+}
+
+/// One D4 probe: the reference `MATCH` expression and its ranked rows.
+#[derive(Deserialize)]
+struct ProbeGolden {
+    /// The expression whose `sag_stats` blob the ranking SQL is bound to
+    /// (`sag2.py:487-492`).
+    expression: String,
+    /// The expression the ranking SQL actually matches, i.e. `expression`
+    /// composed with `term` exactly as `sag2.py:484` does.
+    query: String,
+    limit: usize,
+    /// `(rowid, bm25 bits as little-endian hex)`, ordered by `(score, rowid)`.
+    rows: Vec<(i64, String)>,
+}
+
+/// `SELECT * FROM chunks` in column order (`sag2.py:236-252`).
+///
+/// The materialised schema stores `content`/`full_doc`; the `source_dir`
+/// schema stores `start_char`/`end_char`.  Exactly one pair is present.
+#[derive(Deserialize)]
+struct ChunkRowGolden {
+    id: i64,
+    document_id: i64,
+    title: String,
+    heading: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    full_doc: Option<String>,
+    #[serde(default)]
+    start_char: Option<i64>,
+    #[serde(default)]
+    end_char: Option<i64>,
+    spans: String,
+    characters: i64,
+    source_id: String,
+}
+
+/// Gate D `chunks`: `chunk_document` over every fixture document, the desktop
+/// reference cases and the `tests/test_chunking.py` scenarios.
+fn gate_d_chunks(
+    options: &Options,
+    manifest: &Manifest,
+    failures: &mut Vec<Failure>,
+) -> Result<serde_json::Value, String> {
+    verify_manifest_files(options, manifest, &["chunks.jsonl"])?;
+    let entries = read_chunk_goldens(options)?;
+    let mut documents = 0_usize;
+    let mut chunks_total = 0_usize;
+    let mut chunks_equal = 0_usize;
+    let mut chunk_diffs = 0_usize;
+
+    for entry in &entries {
+        documents += 1;
+        let actual =
+            sag2_core::chunk_document(&entry.source, entry.target, entry.chunk_path.as_deref())
+                .map_err(|error| format!("{}: {error}", entry.doc_id))?;
+        if actual.len() != entry.chunks.len() {
+            chunk_diffs += 1;
+            push_gate_failure(
+                failures,
+                &entry.doc_id,
+                "chunk_count",
+                entry.chunks.len().to_string(),
+                actual.len().to_string(),
+            );
+        }
+        let positions = entry.chunks.len().max(actual.len());
+        for position in 0..positions {
+            chunks_total += 1;
+            let expected = entry.chunks.get(position);
+            let got = actual.get(position);
+            let mut equal = true;
+            match (expected, got) {
+                (Some(expected), Some(got)) => {
+                    if expected.heading != got.heading {
+                        equal = false;
+                        push_gate_failure(
+                            failures,
+                            &entry.doc_id,
+                            format!("chunks[{position}].heading"),
+                            display_text(&expected.heading),
+                            display_text(&got.heading),
+                        );
+                    }
+                    if expected.spans != got.spans {
+                        equal = false;
+                        push_gate_failure(
+                            failures,
+                            &entry.doc_id,
+                            format!("chunks[{position}].spans"),
+                            serialise_spans_usize(&expected.spans),
+                            serialise_spans_usize(&got.spans),
+                        );
+                    }
+                    if expected.content != got.content {
+                        equal = false;
+                        push_gate_failure(
+                            failures,
+                            &entry.doc_id,
+                            format!("chunks[{position}].content"),
+                            display_text(&expected.content),
+                            display_text(&got.content),
+                        );
+                    }
+                }
+                (Some(expected), None) => {
+                    equal = false;
+                    push_gate_failure(
+                        failures,
+                        &entry.doc_id,
+                        format!("chunks[{position}]"),
+                        display_text(&expected.content),
+                        "<missing>",
+                    );
+                }
+                (None, Some(got)) => {
+                    equal = false;
+                    push_gate_failure(
+                        failures,
+                        &entry.doc_id,
+                        format!("chunks[{position}]"),
+                        "<missing>",
+                        display_text(&got.content),
+                    );
+                }
+                (None, None) => unreachable!("position < max(len)"),
+            }
+            if equal {
+                chunks_equal += 1;
+            } else {
+                chunk_diffs += 1;
+            }
+        }
+    }
+
+    let spec = manifest
+        .chunks
+        .as_ref()
+        .ok_or_else(|| "manifest has no chunks section".to_owned())?;
+    if documents != spec.documents || chunks_total != spec.chunks {
+        return Err(format!(
+            "golden inconsistency: chunks.jsonl holds {documents} documents / \
+             {chunks_total} chunks, manifest says {} / {}",
+            spec.documents, spec.chunks
+        ));
+    }
+    let passed = chunk_diffs == 0;
+    println!(
+        "{:<12} {:>9} {:>9} {:>9} {:>7}",
+        "fixture", "documents", "chunks", "equal", "diff"
+    );
+    println!(
+        "{:<12} {:>9} {:>9} {:>9} {:>7}",
+        "chunks", documents, chunks_total, chunks_equal, chunk_diffs
+    );
+    Ok(serde_json::json!({
+        "documents": documents,
+        "chunks": chunks_total,
+        "chunks_equal": chunks_equal,
+        "chunk_diffs": chunk_diffs,
+        "passed": passed,
+    }))
+}
+
+/// A failure while reading or comparing a built index (tooling error, exit 3).
+#[derive(Debug)]
+struct GateError(String);
+
+impl From<rusqlite::Error> for GateError {
+    fn from(error: rusqlite::Error) -> Self {
+        GateError(format!("sqlite: {error}"))
+    }
+}
+
+impl From<String> for GateError {
+    fn from(message: String) -> Self {
+        GateError(message)
+    }
+}
+
+/// Gate D `index`: build the same corpus with this crate and compare the
+/// observable index contents against the Python build (design §1.4 D1-D3).
+fn gate_d_index(
+    options: &Options,
+    manifest: &Manifest,
+    failures: &mut Vec<Failure>,
+) -> Result<serde_json::Value, GateError> {
+    verify_manifest_files(options, manifest, &["index_expected.jsonl", "chunks.jsonl"])?;
+    let spec = manifest
+        .index_expected
+        .as_ref()
+        .ok_or_else(|| "manifest has no index_expected section".to_owned())?;
+    let chunks = read_chunk_goldens(options)?;
+    let goldens = read_index_goldens(options)?;
+    if goldens.len() != spec.fixtures {
+        return Err(format!(
+            "golden inconsistency: index_expected.jsonl holds {} fixtures, manifest says {}",
+            goldens.len(),
+            spec.fixtures
+        )
+        .into());
+    }
+    let probes: usize = goldens.iter().map(|golden| golden.probes.len()).sum();
+    if probes != spec.probes {
+        return Err(format!(
+            "golden inconsistency: index_expected.jsonl holds {probes} D4 probes, \
+             manifest says {}",
+            spec.probes
+        )
+        .into());
+    }
+    for golden in &goldens {
+        let fixture = manifest
+            .fixtures
+            .iter()
+            .find(|fixture| fixture.fixture == golden.fixture)
+            .ok_or_else(|| {
+                format!(
+                    "golden inconsistency: {} is absent from the manifest fixtures",
+                    golden.fixture
+                )
+            })?;
+        if fixture.signature != golden.signature
+            || fixture.index != golden.index
+            || fixture.chunks != golden.chunks.len()
+        {
+            return Err(format!(
+                "golden inconsistency: manifest and index_expected disagree for {}",
+                golden.fixture
+            )
+            .into());
+        }
+    }
+
+    let mut gate = GateFailures::new(failures);
+    let temporary;
+    let directory: &Path = match &options.index_dir {
+        Some(directory) => {
+            fs::create_dir_all(directory)
+                .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+            directory
+        }
+        None => {
+            temporary = tempfile::tempdir()
+                .map_err(|error| format!("cannot create the index build directory: {error}"))?;
+            temporary.path()
+        }
+    };
+    let expected_metadata = expected_rust_metadata();
+    let mut subchecks = SubChecks::default();
+    let mut fixtures_equal = 0_usize;
+    let mut fixtures_total = 0_usize;
+    for golden in &goldens {
+        fixtures_total += 1;
+        let before = gate.diffs;
+        let documents: Vec<sag2_index::Document> = chunks
+            .iter()
+            .filter(|entry| entry.fixture == golden.fixture)
+            .map(|entry| sag2_index::Document {
+                title: &entry.title,
+                text: &entry.source,
+                path: entry.path.as_deref(),
+                // `chunks.jsonl` writes `"idx": null` for a document whose
+                // corpus row had no `idx` key (`export_golden.py:1420`
+                // `document.get("idx")`), so in this derived artifact `None`
+                // means absent, not the reference's present null.
+                idx: match entry.idx.as_deref() {
+                    Some(text) => sag2_index::DocumentIdx::Text(text),
+                    None => sag2_index::DocumentIdx::Absent,
+                },
+            })
+            .collect();
+        if documents.is_empty() {
+            gate.push(&golden.fixture, "corpus", "at least one document", "none");
+            continue;
+        }
+        // `source_dir` fixtures are built against the checked-in source tree
+        // (`golden/sources/<fixture>`), so the contentless branch, the
+        // `start_char`/`end_char` layout and `source_files` are gate-covered
+        // (design §1.4 sample corpora, F-005).
+        let source_dir = match golden.source_dir.as_deref() {
+            None => None,
+            Some(relative) => {
+                let path = options.golden.join(relative);
+                let resolved = fs::canonicalize(&path).map_err(|error| {
+                    format!("cannot resolve source tree {}: {error}", path.display())
+                })?;
+                Some(resolved)
+            }
+        };
+        let path = directory.join(&golden.index);
+        let opened = sag2_index::CorpusIndex::open(
+            &path,
+            &documents,
+            &golden.fingerprint,
+            sag2_index::IndexOptions {
+                chunk_chars: golden.chunk_chars,
+                index_workers: 1,
+                source_dir: source_dir.clone(),
+                profile: Profile::Sag2ZhV1,
+                dictionary_dir: None,
+                rebuild: sag2_index::RebuildPolicy::Always,
+                force: false,
+            },
+        );
+        let (outcome, reader) = match opened {
+            Ok((index, outcome)) => {
+                // A contentless build's returned handle reads the chunk text
+                // back from the source tree, so the `index` fixtures can
+                // cross-check the reader against the same file after the SQL
+                // comparison below.
+                let reader = source_dir.as_ref().map(|_| index);
+                (outcome, reader)
+            }
+            Err(error) => {
+                gate.push(
+                    &golden.fixture,
+                    "build",
+                    "a built index",
+                    format!("{error}"),
+                );
+                continue;
+            }
+        };
+        if outcome.action == sag2_index::OpenAction::Reused {
+            gate.push(
+                &golden.fixture,
+                "build/action",
+                "Built or Rebuilt",
+                format!("{:?}", outcome.action),
+            );
+        }
+        let db = open_index(&path)?;
+        sag2_index::register_rank(&db)
+            .map_err(|error| format!("cannot register the rank extension: {error}"))?;
+        compare_index(
+            &db,
+            golden,
+            source_dir.as_deref(),
+            &expected_metadata,
+            &golden.rust_index_metadata_keys,
+            &mut subchecks,
+            &mut gate,
+        )?;
+        if let Some(reader) = &reader {
+            let tree = source_dir
+                .as_deref()
+                .expect("a contentless fixture resolved a source tree");
+            cross_check_source_reader(reader, &db, golden, tree, &mut subchecks, &mut gate)?;
+        }
+        if gate.diffs == before {
+            fixtures_equal += 1;
+        }
+    }
+    println!(
+        "{:<12} {:>9} {:>9} {:>9}",
+        "fixture", "fixtures", "equal", "failed"
+    );
+    println!(
+        "{:<12} {:>9} {:>9} {:>9}",
+        "index",
+        fixtures_total,
+        fixtures_equal,
+        fixtures_total - fixtures_equal
+    );
+    // The tallies must show work (N-003): an empty count means the comparison
+    // silently covered nothing, so a green report could advertise checks that
+    // never ran.
+    for (name, count) in [
+        ("D1 sqlite_master rows", subchecks.d1_entries),
+        ("D3 chunk_fts rows", subchecks.d3_rows),
+        ("D3 source_files rows", subchecks.d3_source_files),
+        ("D4 probes", subchecks.d4_probes),
+        ("D4 ranked rows", subchecks.d4_rows),
+        ("D4 source-dir reader rows", subchecks.d4_reader_rows),
+    ] {
+        if count == 0 {
+            gate.push("subchecks", name.to_string(), ">= 1", count.to_string());
+        }
+    }
+    println!(
+        "sub-checks: D1 {} fixtures / {} sqlite_master rows, D3 {} fixtures / {} chunk_fts rows \
+         / {} source_files rows, D4 {} fixtures / {} probes / {} ranked rows / {} reader rows",
+        subchecks.d1_fixtures,
+        subchecks.d1_entries,
+        subchecks.d3_fixtures,
+        subchecks.d3_rows,
+        subchecks.d3_source_files,
+        subchecks.d4_fixtures,
+        subchecks.d4_probes,
+        subchecks.d4_rows,
+        subchecks.d4_reader_rows
+    );
+    Ok(serde_json::json!({
+        "fixtures": fixtures_total,
+        "fixtures_equal": fixtures_equal,
+        "subchecks": {
+            "D1_sqlite_master": {
+                "fixtures": subchecks.d1_fixtures,
+                "rows": subchecks.d1_entries,
+            },
+            "D3_chunk_fts_rows": {
+                "fixtures": subchecks.d3_fixtures,
+                "rows": subchecks.d3_rows,
+            },
+            "D3_source_files_rows": {
+                "fixtures": subchecks.d3_fixtures,
+                "rows": subchecks.d3_source_files,
+            },
+            "D4_probes": {
+                "fixtures": subchecks.d4_fixtures,
+                "probes": subchecks.d4_probes,
+                "ranked_rows": subchecks.d4_rows,
+                "source_reader_rows": subchecks.d4_reader_rows,
+            },
+        },
+        "passed": gate.diffs == 0,
+    }))
+}
+
+/// Open the index `path` read-only for the comparison.
+///
+/// The open is routed through `sag2_index::inspect`, the port's choke point,
+/// so an index in WAL mode, or with a `-wal` beside it, is refused before
+/// SQLite opens it (CVE-2026-119375) and the refusal's message is this
+/// function's error.  Any other condition is left to the open below, which
+/// reports it as it always did.
+fn open_index(path: &Path) -> Result<Connection, String> {
+    if let Err(error) = sag2_index::inspect(path) {
+        if matches!(
+            error,
+            sag2_index::OpenError::WalBeside { .. } | sag2_index::OpenError::WalMode { .. }
+        ) {
+            return Err(error.to_string());
+        }
+    }
+    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("cannot reopen {}: {error}", path.display()))
+}
+
+pub(super) fn read_chunk_goldens(options: &Options) -> Result<Vec<ChunkGolden>, String> {
+    let path = options.golden.join("chunks.jsonl");
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut entries = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        entries.push(
+            serde_json::from_str(line)
+                .map_err(|error| format!("{}:{}: {error}", path.display(), line_index + 1))?,
+        );
+    }
+    Ok(entries)
+}
+
+fn read_index_goldens(options: &Options) -> Result<Vec<IndexGolden>, String> {
+    let path = options.golden.join("index_expected.jsonl");
+    let text = fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut entries = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        entries.push(
+            serde_json::from_str(line)
+                .map_err(|error| format!("{}:{}: {error}", path.display(), line_index + 1))?,
+        );
+    }
+    Ok(entries)
+}
+
+/// The `rust_index_metadata` rows a default build declares: the design §3.3 v1
+/// key set, which is exactly what `golden/index_expected.jsonl` records.
+///
+/// The multilingual plan's `analysis`/`analysis_dict` rows are conditional
+/// (`sag2_index::build`): a `Sag2ZhV1` build does not write them, so the keys a
+/// default index carries are the reference dump's keys.
+fn expected_rust_metadata() -> BTreeMap<&'static str, &'static str> {
+    let versions = &sag2_index::RUNTIME_VERSIONS;
+    [
+        ("format_version", sag2_index::FORMAT_VERSION_STR),
+        ("tokenizer_version", versions.tokenizer_version),
+        ("chunk_policy_version", versions.chunk_policy_version),
+        ("jieba_dict_sha256", versions.jieba_dict_sha256),
+        ("unicode_version", versions.unicode_version),
+        ("uca_version", versions.uca_version),
+        ("uca_keys_sha256", versions.uca_keys_sha256),
+        ("sqlite_version", versions.sqlite_version),
+        ("sag_rank_sha256", versions.sag_rank_sha256),
+        ("sag2_rs_version", versions.sag2_rs_version),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// The `rust_index_metadata/keys` comparison, as the `(expected, actual)`
+/// strings a failure reports.
+///
+/// All three sets must be equal: what this build declares, what the index
+/// carries, and what the recorded fixtures require.  A superset of the golden
+/// keys is a difference too, because the reference build never wrote an extra
+/// row (design §3.3).
+fn metadata_key_failure(
+    expected: &[&str],
+    actual: &[&str],
+    golden: &[&str],
+) -> Option<(String, String)> {
+    if actual == expected && actual == golden {
+        return None;
+    }
+    Some((format!("{expected:?}"), format!("{actual:?}")))
+}
+
+/// Counts of the D1/D3/D4 sub-checks, so the gate report shows they ran.
+#[derive(Default)]
+struct SubChecks {
+    d1_fixtures: usize,
+    d1_entries: usize,
+    d3_fixtures: usize,
+    d3_rows: usize,
+    d3_source_files: usize,
+    d4_fixtures: usize,
+    d4_probes: usize,
+    d4_rows: usize,
+    /// Rows the contentless reader materialised and cross-checked against the
+    /// direct-SQL oracle (`sag2.py:533-558`).
+    d4_reader_rows: usize,
+}
+
+/// A `sqlite_master` row reduced to what design §1.4 D1 compares.
+type NormalisedSchema = Vec<(String, String, Option<String>)>;
+
+/// Design §1.4 D1: `sqlite_master.sql` is compared after whitespace
+/// normalisation (runs of whitespace collapse to one space, ends trimmed) so
+/// that a reformatted `CREATE` statement is not a schema difference.
+fn normalise_sql(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalised_schema(entries: &[SchemaGolden]) -> NormalisedSchema {
+    entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.kind.clone(),
+                entry.name.clone(),
+                entry.sql.as_deref().map(normalise_sql),
+            )
+        })
+        .collect()
+}
+
+fn describe_schema_entry(entry: Option<&(String, String, Option<String>)>) -> String {
+    match entry {
+        None => "<missing>".to_owned(),
+        Some((kind, name, sql)) => format!("{kind} {name}: {}", sql.as_deref().unwrap_or("<null>")),
+    }
+}
+
+/// Compare a Rust-built index with the Python build (design §1.4 D1-D4).
+///
+/// `source_dir` is the resolved source tree for a contentless fixture, `None`
+/// for a materialised one.  A golden fixture's signatures carry the
+/// machine-independent *relative* source path; the expected forms are rebuilt
+/// here from the path this run actually resolved (F-007).
+fn compare_index(
+    db: &Connection,
+    golden: &IndexGolden,
+    source_dir: Option<&Path>,
+    expected_metadata: &BTreeMap<&'static str, &'static str>,
+    golden_keys: &[String],
+    subchecks: &mut SubChecks,
+    gate: &mut GateFailures<'_>,
+) -> Result<(), GateError> {
+    let fixture = golden.fixture.as_str();
+    let signed = |stored: &str| match source_dir {
+        None => stored.to_owned(),
+        Some(path) => sag2_index::signature(&golden.fingerprint, golden.chunk_chars, Some(path)),
+    };
+    subchecks.d1_fixtures += 1;
+    subchecks.d3_fixtures += 1;
+    subchecks.d4_fixtures += 1;
+
+    // D1 — every `sqlite_master` row (name, type, normalised sql) except
+    // SQLite's internals and `rust_index_metadata`, which design §3.2 adds on
+    // the Rust side only (its key set is compared below).
+    {
+        let mut statement = db.prepare(
+            "SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
+             AND name <> 'rust_index_metadata' ORDER BY name",
+        )?;
+        let actual: NormalisedSchema = normalised_schema(
+            &statement
+                .query_map([], |row| {
+                    Ok(SchemaGolden {
+                        kind: row.get(0)?,
+                        name: row.get(1)?,
+                        sql: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        let expected = normalised_schema(&golden.schema);
+        subchecks.d1_entries += actual.len();
+        if actual != expected {
+            let at = expected
+                .iter()
+                .zip(&actual)
+                .position(|(left, right)| left != right)
+                .unwrap_or(expected.len().min(actual.len()));
+            let name = expected
+                .get(at)
+                .or_else(|| actual.get(at))
+                .map(|entry| entry.1.clone())
+                .unwrap_or_else(|| "<missing>".to_owned());
+            gate.push(
+                fixture,
+                format!("sqlite_master/{name}"),
+                describe_schema_entry(expected.get(at)),
+                describe_schema_entry(actual.get(at)),
+            );
+        }
+    }
+
+    let metadata_rows: i64 = db.query_row("SELECT COUNT(*) FROM metadata", [], |row| row.get(0))?;
+    if metadata_rows != golden.metadata_rows as i64 {
+        gate.push(
+            fixture,
+            "metadata/rows",
+            golden.metadata_rows.to_string(),
+            metadata_rows.to_string(),
+        );
+    }
+    let signature: String = db.query_row("SELECT signature FROM metadata LIMIT 1", [], |row| {
+        row.get(0)
+    })?;
+    let expected_signature = signed(&golden.signature);
+    if signature != expected_signature {
+        gate.push(fixture, "metadata/signature", expected_signature, signature);
+    }
+
+    // D3 (first half) — every `chunks` row, in the schema variant the fixture
+    // declares (`sag2.py:236-252`).
+    let contentless = source_dir.is_some();
+    let mut statement = db.prepare(if contentless {
+        "SELECT id,document_id,title,heading,start_char,end_char,spans,characters,source_id \
+         FROM chunks ORDER BY id"
+    } else {
+        "SELECT id,document_id,title,heading,content,full_doc,spans,characters,source_id \
+         FROM chunks ORDER BY id"
+    })?;
+    let mut rows = statement.query([])?;
+    let mut position = 0_usize;
+    while let Some(row) = rows.next()? {
+        let actual = ChunkRowGolden {
+            id: row.get(0)?,
+            document_id: row.get(1)?,
+            title: row.get(2)?,
+            heading: row.get(3)?,
+            content: (!contentless).then(|| row.get(4)).transpose()?,
+            full_doc: (!contentless).then(|| row.get(5)).transpose()?,
+            start_char: contentless.then(|| row.get(4)).transpose()?,
+            end_char: contentless.then(|| row.get(5)).transpose()?,
+            spans: row.get(6)?,
+            characters: row.get(7)?,
+            source_id: row.get(8)?,
+        };
+        match golden.chunks.get(position) {
+            Some(expected) => compare_chunk_row(fixture, position, expected, &actual, gate),
+            None => gate.push(
+                fixture,
+                format!("chunks[{position}]"),
+                "<missing>",
+                format!("id {}", actual.id),
+            ),
+        }
+        position += 1;
+    }
+    if position != golden.chunks.len() {
+        gate.push(
+            fixture,
+            "chunks/length",
+            golden.chunks.len().to_string(),
+            position.to_string(),
+        );
+    }
+    drop(rows);
+    drop(statement);
+
+    // D3 (second half) — every `chunk_fts` row.  Under `content=''` FTS5
+    // stores no column values, so the design drops `body`; the rowid↔term
+    // binding is then covered by D4, which must bind rows for that fixture.
+    {
+        let mut statement = db.prepare(if contentless {
+            "SELECT rowid,title,heading FROM chunk_fts ORDER BY rowid"
+        } else {
+            "SELECT rowid,title,heading,body FROM chunk_fts ORDER BY rowid"
+        })?;
+        let mut rows = statement.query([])?;
+        let mut position = 0_usize;
+        let width = if contentless { 3 } else { 4 };
+        while let Some(row) = rows.next()? {
+            let mut actual = vec![serde_json::Value::from(row.get::<_, i64>(0)?)];
+            for column in 1..width {
+                actual.push(match row.get::<_, Option<String>>(column)? {
+                    Some(text) => serde_json::Value::String(text),
+                    None => serde_json::Value::Null,
+                });
+            }
+            subchecks.d3_rows += 1;
+            match golden.fts_rows.get(position) {
+                Some(expected) if *expected == actual => {}
+                Some(expected) => gate.push(
+                    fixture,
+                    format!("chunk_fts[{position}]"),
+                    format!("{expected:?}"),
+                    format!("{actual:?}"),
+                ),
+                None => gate.push(
+                    fixture,
+                    format!("chunk_fts[{position}]"),
+                    "<missing>",
+                    format!("{actual:?}"),
+                ),
+            }
+            position += 1;
+        }
+        if position != golden.fts_rows.len() {
+            gate.push(
+                fixture,
+                "chunk_fts/length",
+                golden.fts_rows.len().to_string(),
+                position.to_string(),
+            );
+        }
+    }
+
+    // D3 (third half) — the `source_files` provenance table of a `source_dir`
+    // build (`sag2.py:246`, `:284-290`), which is what the contentless
+    // statistics corpus is read back from.
+    if contentless {
+        let mut statement =
+            db.prepare("SELECT document_id, path, sha256 FROM source_files ORDER BY document_id")?;
+        let actual: Vec<SourceFileGolden> = statement
+            .query_map([], |row| {
+                Ok(SourceFileGolden {
+                    document_id: row.get(0)?,
+                    path: row.get(1)?,
+                    sha256: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        subchecks.d3_source_files += actual.len();
+        if actual != golden.source_files {
+            let at = golden
+                .source_files
+                .iter()
+                .zip(&actual)
+                .position(|(left, right)| left != right)
+                .unwrap_or(golden.source_files.len().min(actual.len()));
+            gate.push(
+                fixture,
+                format!(
+                    "source_files[{at}]/{}",
+                    golden
+                        .source_files
+                        .get(at)
+                        .map_or("<missing>", |entry| entry.path.as_str())
+                ),
+                format!(
+                    "{} rows, first difference at {at}: {:?}",
+                    golden.source_files.len(),
+                    golden.source_files.get(at)
+                ),
+                format!("{} rows: {:?}", actual.len(), actual.get(at)),
+            );
+        }
+    }
+
+    // D4 — replay the ranking SQL for every probe and compare
+    // `(rowid, bm25 bits)` row for row (`sag2.py:484-492`).
+    for (probe_index, probe) in golden.probes.iter().enumerate() {
+        let blob: Option<Vec<u8>> = db
+            .query_row(sag2_index::SAG_STATS_SQL, [&probe.expression], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten();
+        let mut statement = db.prepare(sag2_index::BASE_SQL)?;
+        let actual: Vec<(i64, String)> = statement
+            .query_map(
+                rusqlite::params![
+                    blob.unwrap_or_default(),
+                    probe.query,
+                    "[]",
+                    probe.limit as i64
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, hex_bits(row.get::<_, f64>(1)?))),
+            )?
+            .collect::<Result<_, _>>()?;
+        subchecks.d4_probes += 1;
+        subchecks.d4_rows += actual.len();
+        if actual.is_empty() {
+            gate.push(
+                fixture,
+                format!("probe[{probe_index}]/{}", probe.query),
+                "at least one ranked row",
+                "none (vacuous probe)",
+            );
+        }
+        if actual != probe.rows {
+            let at = probe
+                .rows
+                .iter()
+                .zip(&actual)
+                .position(|(left, right)| left != right)
+                .unwrap_or(probe.rows.len().min(actual.len()));
+            gate.push(
+                fixture,
+                format!("probe[{probe_index}]/{}", probe.query),
+                format!(
+                    "{} rows, first difference at {at}: {:?}",
+                    probe.rows.len(),
+                    probe.rows.get(at)
+                ),
+                format!("{} rows: {:?}", actual.len(), actual.get(at)),
+            );
+        }
+    }
+
+    db.execute(
+        "CREATE VIRTUAL TABLE temp.vocab USING fts5vocab(main,chunk_fts,'col')",
+        [],
+    )?;
+    for (column, expected) in &golden.fts_vocabulary {
+        let mut statement =
+            db.prepare("SELECT term, doc FROM temp.vocab WHERE col=? ORDER BY term")?;
+        let actual: Vec<(String, i64)> = statement
+            .query_map([column], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if &actual != expected {
+            let first = expected
+                .iter()
+                .zip(&actual)
+                .position(|(left, right)| left != right)
+                .unwrap_or(expected.len().min(actual.len()));
+            let expected_at = expected.get(first).map(|value| format!("{value:?}"));
+            let actual_at = actual.get(first).map(|value| format!("{value:?}"));
+            gate.push(
+                fixture,
+                format!("chunk_fts/{column}"),
+                format!(
+                    "{} terms, first difference at {first}: {}",
+                    expected.len(),
+                    expected_at.unwrap_or_else(|| "<missing>".to_owned())
+                ),
+                format!(
+                    "{} terms: {}",
+                    actual.len(),
+                    actual_at.unwrap_or_else(|| "<missing>".to_owned())
+                ),
+            );
+        }
+    }
+
+    // D2 — `index_statistics` holds exactly one row (F-008).
+    let statistics_rows: i64 =
+        db.query_row("SELECT COUNT(*) FROM index_statistics", [], |row| {
+            row.get(0)
+        })?;
+    if statistics_rows != 1 {
+        gate.push(
+            fixture,
+            "index_statistics/rows",
+            "1".to_owned(),
+            statistics_rows.to_string(),
+        );
+    }
+    let expected_statistics_signature = signed(&golden.statistics_signature);
+    let (statistics_signature, statistics): (String, String) =
+        db.query_row("SELECT signature, data FROM index_statistics", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    if statistics_signature != expected_statistics_signature {
+        gate.push(
+            fixture,
+            "index_statistics/signature",
+            expected_statistics_signature,
+            statistics_signature,
+        );
+    }
+    let expected: serde_json::Value = serde_json::from_str(&golden.statistics)
+        .map_err(|error| format!("{}: golden statistics is not JSON: {error}", golden.fixture))?;
+    let actual: serde_json::Value = serde_json::from_str(&statistics)
+        .map_err(|error| format!("{}: built statistics is not JSON: {error}", golden.fixture))?;
+    compare_statistics(fixture, "index_statistics.data.", &expected, &actual, gate);
+
+    let mut actual_metadata: BTreeMap<String, String> = BTreeMap::new();
+    {
+        let mut statement = db.prepare("SELECT key, value FROM rust_index_metadata")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            actual_metadata.insert(row.get(0)?, row.get(1)?);
+        }
+    }
+    let mut expected_keys: Vec<&str> = expected_metadata.keys().copied().collect();
+    expected_keys.sort_unstable();
+    let mut actual_keys: Vec<&str> = actual_metadata.keys().map(String::as_str).collect();
+    actual_keys.sort_unstable();
+    let mut golden_keys: Vec<&str> = golden_keys.iter().map(String::as_str).collect();
+    golden_keys.sort_unstable();
+    if let Some((expected, actual)) =
+        metadata_key_failure(&expected_keys, &actual_keys, &golden_keys)
+    {
+        gate.push(fixture, "rust_index_metadata/keys", expected, actual);
+    }
+    for (key, expected) in expected_metadata {
+        match actual_metadata.get(*key) {
+            Some(value) if value == expected => {}
+            Some(value) => gate.push(
+                fixture,
+                format!("rust_index_metadata/{key}"),
+                (*expected).to_owned(),
+                value.clone(),
+            ),
+            None => gate.push(
+                fixture,
+                format!("rust_index_metadata/{key}"),
+                (*expected).to_owned(),
+                "<missing>",
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Run the contentless reader over the built index and compare every chunk it
+/// materialises with the row the direct-SQL oracle reads (`sag2.py:533-558`).
+///
+/// The gate has already compared the file with the Python golden; this compares
+/// the port's **read path** with the same file's rows, field for field: the
+/// projection (document id, title, heading, spans, characters, source id, and
+/// the absence of `full_doc`) and the span→body splice.  The union of the
+/// golden's probe expressions must reach every `chunks` row; a partial read is
+/// a gate failure, not a smaller comparison.
+///
+/// The oracle is deliberately **not** independent of the read path, so this
+/// check has a bounded power: it rebuilds the expected body with the same
+/// [`sag2_core::source_content`] and resolves `source_files.path` with the same
+/// `source_dir.join` the reader uses, and both sides read the same tree.  A
+/// defect inside that slicer or that join is therefore invisible here, and so
+/// is a reader that skipped the sha256 comparison — for an unchanged tree it
+/// would produce byte-identical output.  What this catches is a wrong row
+/// projection, a bad span splice, a missing/extra materialised chunk and a
+/// silent coverage loss.
+///
+/// The independent cross-implementation check is the `golden-source` replay
+/// (`tools/differential/ci_check.py --source-golden`), whose rows come from the
+/// Python reference; the source-integrity refusals (`source_changed`,
+/// `source_io`, `source_not_utf8`, `source_missing`, `source_spans`) are pinned
+/// there by its mutation probes.  Do not claim this gate proves them.
+fn cross_check_source_reader(
+    index: &sag2_index::CorpusIndex,
+    db: &Connection,
+    golden: &IndexGolden,
+    source_dir: &Path,
+    subchecks: &mut SubChecks,
+    gate: &mut GateFailures<'_>,
+) -> Result<(), GateError> {
+    let fixture = golden.fixture.as_str();
+    // The SQL oracle: every `chunks` row in the contentless projection.
+    let mut oracle: BTreeMap<i64, ChunkRowGolden> = BTreeMap::new();
+    {
+        let mut statement = db.prepare(
+            "SELECT id,document_id,title,heading,start_char,end_char,spans,characters,source_id \
+             FROM chunks ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let entry = ChunkRowGolden {
+                id: row.get(0)?,
+                document_id: row.get(1)?,
+                title: row.get(2)?,
+                heading: row.get(3)?,
+                content: None,
+                full_doc: None,
+                start_char: Some(row.get(4)?),
+                end_char: Some(row.get(5)?),
+                spans: row.get(6)?,
+                characters: row.get(7)?,
+                source_id: row.get(8)?,
+            };
+            oracle.insert(entry.id, entry);
+        }
+    }
+    // The bodies the gate rebuilds for itself: the source text each
+    // `source_files` row names, read from the tree this run resolved.
+    let mut texts: BTreeMap<i64, String> = BTreeMap::new();
+    {
+        let mut statement =
+            db.prepare("SELECT document_id, path FROM source_files ORDER BY document_id")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let document_id: i64 = row.get(0)?;
+            let relative: String = row.get(1)?;
+            let path = source_dir.join(&relative);
+            let bytes = fs::read(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| format!("{} is not valid UTF-8", path.display()))?;
+            texts.insert(document_id, text);
+        }
+    }
+
+    let limit = golden.chunks.len().max(1);
+    let mut covered: BTreeSet<i64> = BTreeSet::new();
+    for probe in &golden.probes {
+        let hits = index
+            .retrieve(&probe.expression, &BTreeSet::new(), limit, None)
+            .map_err(|error| {
+                format!(
+                    "{}: the reader could not retrieve {:?}: {error}",
+                    fixture, probe.expression
+                )
+            })?;
+        if hits.is_empty() {
+            gate.push(
+                fixture,
+                format!("reader/{}", probe.expression),
+                "at least one materialised chunk",
+                "none (vacuous probe)",
+            );
+        }
+        for hit in &hits {
+            subchecks.d4_reader_rows += 1;
+            let at = format!("reader/{}", hit.id);
+            let Some(row) = oracle.get(&hit.id) else {
+                gate.push(fixture, at, "a chunks row", "<missing>");
+                continue;
+            };
+            covered.insert(hit.id);
+            let spans = serde_json::to_string(&hit.spans)
+                .map_err(|error| format!("cannot render hit spans: {error}"))?;
+            for (name, expected, actual) in [
+                (
+                    "document_id",
+                    row.document_id.to_string(),
+                    hit.document_id.to_string(),
+                ),
+                ("title", row.title.clone(), hit.title.clone()),
+                ("heading", row.heading.clone(), hit.heading.clone()),
+                ("spans", row.spans.clone(), spans),
+                (
+                    "characters",
+                    row.characters.to_string(),
+                    hit.characters.to_string(),
+                ),
+                ("source_id", row.source_id.clone(), hit.source_id.clone()),
+            ] {
+                if expected != actual {
+                    gate.push(fixture, format!("{at}.{name}"), expected, actual);
+                }
+            }
+            if let Some(full_doc) = &hit.full_doc {
+                gate.push(
+                    fixture,
+                    format!("{at}.full_doc"),
+                    "absent (contentless rows carry no full_doc)",
+                    full_doc.clone(),
+                );
+            }
+            // The gate's own reconstruction from the row's spans and the source
+            // file must equal the reader's content.
+            let text = texts
+                .get(&row.document_id)
+                .map(String::as_str)
+                .unwrap_or("");
+            let ranges: Vec<(usize, usize)> = hit
+                .spans
+                .iter()
+                .map(|&(start, end)| (start as usize, end as usize))
+                .collect();
+            let expected = sag2_core::source_content(text, &ranges);
+            if expected != hit.content {
+                gate.push(
+                    fixture,
+                    format!("{at}.content"),
+                    expected,
+                    hit.content.clone(),
+                );
+            }
+        }
+    }
+    let missing: Vec<i64> = oracle
+        .keys()
+        .copied()
+        .filter(|id| !covered.contains(id))
+        .collect();
+    if !missing.is_empty() {
+        gate.push(
+            fixture,
+            "reader/coverage",
+            format!(
+                "every chunks row reached by the golden probes ({} rows)",
+                oracle.len()
+            ),
+            format!("{} row(s) never retrieved: {missing:?}", missing.len()),
+        );
+    }
+    Ok(())
+}
+
+fn compare_chunk_row(
+    fixture: &str,
+    position: usize,
+    expected: &ChunkRowGolden,
+    actual: &ChunkRowGolden,
+    gate: &mut GateFailures<'_>,
+) {
+    let field = |name: &str| format!("chunks[{position}].{name}");
+    if expected.id != actual.id {
+        gate.push(
+            fixture,
+            field("id"),
+            expected.id.to_string(),
+            actual.id.to_string(),
+        );
+    }
+    if expected.document_id != actual.document_id {
+        gate.push(
+            fixture,
+            field("document_id"),
+            expected.document_id.to_string(),
+            actual.document_id.to_string(),
+        );
+    }
+    for (name, left, right) in [
+        ("title", &expected.title, &actual.title),
+        ("heading", &expected.heading, &actual.heading),
+        ("spans", &expected.spans, &actual.spans),
+        ("source_id", &expected.source_id, &actual.source_id),
+    ] {
+        if left != right {
+            gate.push(
+                fixture,
+                field(name),
+                display_text(left),
+                display_text(right),
+            );
+        }
+    }
+    for (name, left, right) in [
+        ("content", &expected.content, &actual.content),
+        ("full_doc", &expected.full_doc, &actual.full_doc),
+    ] {
+        if left != right {
+            gate.push(
+                fixture,
+                field(name),
+                display_option(left),
+                display_option(right),
+            );
+        }
+    }
+    for (name, left, right) in [
+        ("start_char", expected.start_char, actual.start_char),
+        ("end_char", expected.end_char, actual.end_char),
+        (
+            "characters",
+            Some(expected.characters),
+            Some(actual.characters),
+        ),
+    ] {
+        if left != right {
+            gate.push(
+                fixture,
+                field(name),
+                display_count(left),
+                display_count(right),
+            );
+        }
+    }
+}
+
+fn display_option(value: &Option<String>) -> String {
+    match value {
+        Some(text) => display_text(text),
+        None => "<null>".to_owned(),
+    }
+}
+
+fn display_count(value: Option<i64>) -> String {
+    match value {
+        Some(number) => number.to_string(),
+        None => "<null>".to_owned(),
+    }
+}
+
+/// Compare the seven-key `index_statistics.data` structure (design §1.4 D2).
+fn compare_statistics(
+    fixture: &str,
+    prefix: &str,
+    expected: &serde_json::Value,
+    actual: &serde_json::Value,
+    gate: &mut GateFailures<'_>,
+) {
+    let (Some(expected), Some(actual)) = (expected.as_object(), actual.as_object()) else {
+        gate.push(
+            fixture,
+            prefix.trim_end_matches('.'),
+            "object",
+            format!("{actual}"),
+        );
+        return;
+    };
+    let mut keys: BTreeSet<&str> = expected.keys().map(String::as_str).collect();
+    keys.extend(actual.keys().map(String::as_str));
+    for key in keys {
+        let path = format!("{prefix}{key}");
+        match (expected.get(key), actual.get(key)) {
+            (None, Some(value)) => gate.push(fixture, path, "<missing>", format!("{value}")),
+            (Some(value), None) => gate.push(fixture, path, format!("{value}"), "<missing>"),
+            (Some(left), Some(right)) if key == "diversity_idf" => {
+                compare_float_map(fixture, &path, left, right, gate)
+            }
+            (Some(left), Some(right)) => compare_json_exact(fixture, &path, left, right, gate),
+            (None, None) => {}
+        }
+    }
+}
+
+/// Compare `diversity_idf` at `eq_f64_bits` (design §1.4 D2: the values feed
+/// the DPP vector weights, so the strict layer applies; the report's
+/// `"f64": "bits"` claim is exactly what runs here).
+fn compare_float_map(
+    fixture: &str,
+    prefix: &str,
+    expected: &serde_json::Value,
+    actual: &serde_json::Value,
+    gate: &mut GateFailures<'_>,
+) {
+    let (Some(expected), Some(actual)) = (expected.as_object(), actual.as_object()) else {
+        gate.push(fixture, prefix, "object", format!("{actual}"));
+        return;
+    };
+    let mut keys: BTreeSet<&str> = expected.keys().map(String::as_str).collect();
+    keys.extend(actual.keys().map(String::as_str));
+    for key in keys {
+        let path = format!("{prefix}.{key}");
+        match (
+            expected.get(key).and_then(serde_json::Value::as_f64),
+            actual.get(key).and_then(serde_json::Value::as_f64),
+        ) {
+            (Some(left), Some(right)) if left.to_bits() == right.to_bits() => {}
+            (Some(left), Some(right)) => gate.push(
+                fixture,
+                path,
+                format!("{left:?} (bits {:016x})", left.to_bits()),
+                format!("{right:?} (bits {:016x})", right.to_bits()),
+            ),
+            _ => gate.push(
+                fixture,
+                path,
+                expected
+                    .get(key)
+                    .map_or("<missing>".to_owned(), |value| format!("{value}")),
+                actual
+                    .get(key)
+                    .map_or("<missing>".to_owned(), |value| format!("{value}")),
+            ),
+        }
+    }
+}
+
+/// Spans are code point offsets (`chunking.py:153-178`); the report only needs
+/// the serialised form.
+fn serialise_spans_usize(spans: &[(usize, usize)]) -> String {
+    let spans: Vec<(u64, u64)> = spans
+        .iter()
+        .map(|&(start, end)| (start as u64, end as u64))
+        .collect();
+    serialise_spans(&spans)
+}
+
+/// Gate D `freq`: rule 5's short-key table and its tokenizer probes
+/// (design §4.1 rule 5, §4.3).
+///
+/// Three checks, because the table is a decision structure rather than data:
+/// set equality over every stored key (no missing, no extra), an explicit
+/// anchor-position tally (the boundary case that a one-sided window silently
+/// drops), and `tokenize(key)` against the reference for the probe sample.
+fn gate_d_freq(
+    options: &Options,
+    manifest: &Manifest,
+    failures: &mut Vec<Failure>,
+) -> Result<serde_json::Value, String> {
+    verify_manifest_files(
+        options,
+        manifest,
+        &["freq_keys.txt.gz", "freq_probes.jsonl"],
+    )?;
+    let spec = manifest
+        .freq
+        .as_ref()
+        .ok_or_else(|| "manifest has no freq section".to_owned())?;
+    let failures_before = failures.len();
+    if sag2_core::max_key_chars() != spec.max_chars {
+        return Err(format!(
+            "unsupported: this build indexes FREQ keys up to {} code points, golden says {}",
+            sag2_core::max_key_chars(),
+            spec.max_chars
+        ));
+    }
+    if sag2_core::anchor_every() != spec.anchor_every {
+        return Err(format!(
+            "unsupported: this build anchors every {} entries, golden says {}",
+            sag2_core::anchor_every(),
+            spec.anchor_every
+        ));
+    }
+
+    let keys_path = options.golden.join("freq_keys.txt.gz");
+    let compressed = fs::read(&keys_path)
+        .map_err(|error| format!("cannot read {}: {error}", keys_path.display()))?;
+    let text = String::from_utf8(gunzip(&keys_path, &compressed)?)
+        .map_err(|error| format!("{} is not UTF-8: {error}", keys_path.display()))?;
+    let golden: Vec<&str> = text.lines().collect();
+    if golden.len() != spec.keys {
+        return Err(format!(
+            "golden inconsistency: freq_keys.txt.gz holds {} keys, manifest says {}",
+            golden.len(),
+            spec.keys
+        ));
+    }
+
+    // Set equality over the whole table.
+    let entries = sag2_core::short_entries();
+    let entries_set: BTreeSet<&str> = entries.iter().copied().collect();
+    let golden_set: BTreeSet<&str> = golden.iter().copied().collect();
+    let missing: Vec<&&str> = golden_set.difference(&entries_set).collect();
+    let extra: Vec<&&str> = entries_set.difference(&golden_set).collect();
+    if entries.len() != golden.len() {
+        push_gate_failure(
+            failures,
+            "freq/keys",
+            "count",
+            golden.len().to_string(),
+            entries.len().to_string(),
+        );
+    }
+    for key in missing.iter().take(10) {
+        push_gate_failure(
+            failures,
+            "freq/keys",
+            "missing",
+            format!("{key:?} is in the golden"),
+            "absent from the compiled table".to_owned(),
+        );
+    }
+    for key in extra.iter().take(10) {
+        push_gate_failure(
+            failures,
+            "freq/keys",
+            "extra",
+            "absent from the golden".to_owned(),
+            format!("{key:?} is in the compiled table"),
+        );
+    }
+    if missing.is_empty() && extra.is_empty() {
+        // Both sides are in UTF-8 byte order, so equal sets must be equal
+        // sequences; the binary search depends on that order.
+        for (position, (expected, actual)) in golden.iter().zip(&entries).enumerate() {
+            if expected != actual {
+                push_gate_failure(
+                    failures,
+                    "freq/keys",
+                    format!("order[{position}]"),
+                    format!("{expected:?}"),
+                    format!("{actual:?}"),
+                );
+                break;
+            }
+        }
+    }
+
+    // Anchor coverage: every anchor-position key must be *findable* through
+    // the public lookup (the entry is in the blob either way; the binary
+    // search is what the anchor boundary breaks), and the tally must not
+    // silently become zero on a future rebuild.
+    let stride = spec.anchor_every;
+    let mut anchors = 0_usize;
+    let mut anchor_missing = 0_usize;
+    for (position, key) in golden.iter().enumerate() {
+        if !position.is_multiple_of(stride) {
+            continue;
+        }
+        anchors += 1;
+        if !sag2_core::freq_contains(key) {
+            anchor_missing += 1;
+            if anchor_missing <= 10 {
+                push_gate_failure(
+                    failures,
+                    "freq/anchors",
+                    format!("anchor[{position}]"),
+                    format!("{key:?} is findable"),
+                    "the lookup reports it absent".to_owned(),
+                );
+            }
+        }
+    }
+    if anchors != spec.anchor_entries {
+        return Err(format!(
+            "golden inconsistency: {} anchor positions, manifest says {}",
+            anchors, spec.anchor_entries
+        ));
+    }
+    if anchors == 0 {
+        push_gate_failure(
+            failures,
+            "freq/anchors",
+            "count",
+            "> 0 anchor entries",
+            "0".to_owned(),
+        );
+    }
+
+    // Probes: `tokenize(key)` must equal the reference's token list.
+    let probes_path = options.golden.join("freq_probes.jsonl");
+    let probes_text = fs::read_to_string(&probes_path)
+        .map_err(|error| format!("cannot read {}: {error}", probes_path.display()))?;
+    let mut probes: Vec<FreqProbe> = Vec::new();
+    for (number, line) in probes_text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        probes.push(
+            serde_json::from_str(line)
+                .map_err(|error| format!("{}:{}: {error}", probes_path.display(), number + 1))?,
+        );
+    }
+    if probes.len() != spec.probes {
+        return Err(format!(
+            "golden inconsistency: freq_probes.jsonl holds {} probes, manifest says {}",
+            probes.len(),
+            spec.probes
+        ));
+    }
+    let mut probe_diffs = 0_usize;
+    for probe in &probes {
+        let actual = sag2_core::tokenize(&probe.key);
+        if actual == probe.tokens {
+            continue;
+        }
+        probe_diffs += 1;
+        if probe_diffs <= 10 {
+            push_gate_failure(
+                failures,
+                "freq/probes",
+                format!("tokenize({:?})", probe.key),
+                format!("{:?}", probe.tokens),
+                format!("{actual:?}"),
+            );
+        }
+    }
+
+    let passed = failures.len() == failures_before;
+    println!(
+        "freq: {} keys ({} missing, {} extra), {} anchors ({} missing), {} probes ({} diffs)",
+        golden.len(),
+        missing.len(),
+        extra.len(),
+        anchors,
+        anchor_missing,
+        probes.len(),
+        probe_diffs
+    );
+    Ok(serde_json::json!({
+        "keys": golden.len(),
+        "missing": missing.len(),
+        "extra": extra.len(),
+        "anchors": anchors,
+        "anchor_missing": anchor_missing,
+        "probes": probes.len(),
+        "corpus_probes": spec.corpus_probes,
+        "probe_diffs": probe_diffs,
+        "passed": passed,
+    }))
+}
+
+pub(super) fn run_gate_d(options: &Options) -> Result<ExitCode, String> {
+    let fixtures = options
+        .fixtures
+        .clone()
+        .unwrap_or_else(|| vec!["tokenizer".to_owned()]);
+    for fixture in &fixtures {
+        if !matches!(fixture.as_str(), "tokenizer" | "chunks" | "index" | "freq") {
+            return Err(format!(
+                "gate D fixture {fixture} is not implemented; use tokenizer, chunks, index or freq"
+            ));
+        }
+    }
+    let manifest = preflight(options)?;
+    let mut failures: Vec<Failure> = Vec::new();
+    let mut sections = serde_json::Map::new();
+    let mut passed = true;
+
+    // `freq` is rule 5 of the tokenizer, so `tokenizer` always runs it; naming
+    // `freq` alone is how a table change is checked by itself.
+    if fixtures
+        .iter()
+        .any(|fixture| fixture == "tokenizer" || fixture == "freq")
+    {
+        let section = gate_d_freq(options, &manifest, &mut failures)?;
+        passed &= section["passed"].as_bool().unwrap_or(false);
+        sections.insert("freq".to_owned(), section);
+    }
+    if fixtures.iter().any(|fixture| fixture == "tokenizer") {
+        let section = gate_d_tokenizer(options, &manifest, &mut failures)?;
+        passed &= section["passed"].as_bool().unwrap_or(false);
+        sections.insert("tokenizer".to_owned(), section);
+    }
+    if fixtures.iter().any(|fixture| fixture == "chunks") {
+        let section = gate_d_chunks(options, &manifest, &mut failures)?;
+        passed &= section["passed"].as_bool().unwrap_or(false);
+        sections.insert("chunks".to_owned(), section);
+    }
+    if fixtures.iter().any(|fixture| fixture == "index") {
+        let section = gate_d_index(options, &manifest, &mut failures).map_err(|error| error.0)?;
+        passed &= section["passed"].as_bool().unwrap_or(false);
+        sections.insert("index".to_owned(), section);
+    }
+    passed &= failures.is_empty();
+    println!(
+        "gate D ({}): {} failures",
+        fixtures.join(","),
+        failures.len()
+    );
+    for failure in failures.iter().take(10) {
+        println!(
+            "  {} {}: expected {}, got {}",
+            failure.case_id, failure.path, failure.expected, failure.actual
+        );
+    }
+
+    let report = serde_json::json!({
+        "golden": {
+            "dir": options.golden.display().to_string(),
+            "generated_by": format!("export_golden.py@{}", manifest.generator_version),
+            "python": manifest.python,
+            "sqlite": manifest.sqlite,
+            "runtime_sqlite": sag2_index::sqlite_version(),
+            "reference": {
+                "dir": options.reference.display().to_string(),
+                "commit": manifest.reference.commit,
+            },
+        },
+        "toolchain": {
+            "sqlite_allowlist": SQLITE_ALLOWLIST,
+            "jieba": manifest.jieba,
+            "pyuca": manifest.pyuca,
+            "unicode": manifest.unicode,
+        },
+        "tolerances": {"level": "S", "f64": "bits", "ids": "exact"},
+        "gates": {"D": {
+            "fixtures": fixtures,
+            "sections": sections,
+            "schema_exclusions": [
+                "rust_index_metadata (design §3.2 Rust-only provenance table; \
+                 D2 compares its key set and values)"
+            ],
+        }},
+        "excluded_fields": [],
+        "excluded_checks": ["db_physical_bytes"],
+        "failures": failures,
+        "ulp_flips": [],
+        "unsupported": [],
+    });
+    write_report(&options.report, &report);
+    Ok(if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
+
+#[derive(Deserialize)]
+struct TokenLine {
+    #[serde(default)]
+    segment_id: Option<String>,
+    text: String,
+    tokens: Vec<String>,
+}
+
+#[derive(Default)]
+struct TokenCounts {
+    total: usize,
+    equal: usize,
+    positions: usize,
+    diff: usize,
+}
+
+/// Compare one JSONL token golden against `sag2_core::tokenize`.  The first
+/// differing token per segment is reported with its position.
+fn compare_token_lines(path: &Path, failures: &mut Vec<Failure>) -> Result<TokenCounts, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut counts = TokenCounts::default();
+    for (line_index, line) in text.lines().enumerate() {
+        let entry: TokenLine = serde_json::from_str(line)
+            .map_err(|error| format!("{}:{}: {error}", path.display(), line_index + 1))?;
+        let case_id = entry
+            .segment_id
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", path.display(), line_index + 1));
+        let actual = sag2_core::tokenize(&entry.text);
+        counts.total += 1;
+        let positions = entry.tokens.len().max(actual.len());
+        counts.positions += positions;
+        let mut mismatches = 0_usize;
+        let mut first: Option<(usize, String, String)> = None;
+        for position in 0..positions {
+            let expected = entry.tokens.get(position);
+            let got = actual.get(position);
+            if expected == got {
+                continue;
+            }
+            mismatches += 1;
+            if first.is_none() {
+                first = Some((
+                    position,
+                    expected
+                        .map(|token| format!("{token:?}"))
+                        .unwrap_or_else(|| "<missing>".to_owned()),
+                    got.map(|token| format!("{token:?}"))
+                        .unwrap_or_else(|| "<missing>".to_owned()),
+                ));
+            }
+        }
+        if mismatches == 0 {
+            counts.equal += 1;
+        } else {
+            counts.diff += mismatches;
+            if failures.len() < MAX_FAILURES {
+                let (position, expected, got) = first.expect("mismatch position");
+                failures.push(Failure {
+                    case_id,
+                    path: format!("tokens[{position}]"),
+                    expected,
+                    actual: got,
+                    delta: None,
+                });
+            }
+        }
+    }
+    Ok(counts)
+}
+
+#[derive(Default)]
+struct TableCounts {
+    codepoints: usize,
+    diffs: usize,
+}
+
+/// Compare one exhaustive table against `sag2_core`.  Lone surrogates are not
+/// scalar values, so the golden's identity record is asserted instead.
+fn gate_d_table(
+    name: &str,
+    spec: &UnicodeTableSpec,
+    data: &[u8],
+    failures: &mut Vec<Failure>,
+) -> Result<TableCounts, String> {
+    if data.len() < 8 || &data[..8] != spec.magic.as_bytes() {
+        return Err(format!(
+            "{} does not start with the manifest magic",
+            spec.path
+        ));
+    }
+    let expected_len = 8 + spec.codepoints * spec.record_bytes;
+    if data.len() != expected_len {
+        return Err(format!(
+            "{} holds {} bytes, manifest layout says {expected_len}",
+            spec.path,
+            data.len()
+        ));
+    }
+    let mut counts = TableCounts::default();
+    for cp in 0..spec.codepoints {
+        counts.codepoints += 1;
+        let scalar = cp as u32;
+        let base = 8 + cp * spec.record_bytes;
+        let surrogate = (0xD800..=0xDFFF).contains(&cp);
+        let (expected, actual) = match name {
+            "lower" | "casefold" => {
+                let length = data[base + 4] as usize;
+                let mapped: Vec<u32> = (0..length)
+                    .map(|index| {
+                        let at = base + 5 + index * 4;
+                        u32::from_le_bytes(data[at..at + 4].try_into().expect("mapping slot"))
+                    })
+                    .collect();
+                if surrogate {
+                    let identity = mapped == [scalar];
+                    if !identity {
+                        counts.diffs += 1;
+                        push_table_failure(
+                            failures,
+                            name,
+                            cp,
+                            format!("{mapped:?}"),
+                            "<surrogate>".to_owned(),
+                        );
+                    }
+                    continue;
+                }
+                let character = char::from_u32(scalar).expect("scalar value");
+                let produced: Vec<u32> = if name == "lower" {
+                    sag2_core::lower(&character.to_string())
+                } else {
+                    sag2_core::casefold(&character.to_string())
+                }
+                .chars()
+                .map(|mapped| mapped as u32)
+                .collect();
+                (format!("{mapped:?}"), format!("{produced:?}"))
+            }
+            "combining" => {
+                let class = data[base + 4];
+                if surrogate {
+                    if class != 0 {
+                        counts.diffs += 1;
+                        push_table_failure(
+                            failures,
+                            name,
+                            cp,
+                            class.to_string(),
+                            "<surrogate>".to_owned(),
+                        );
+                    }
+                    continue;
+                }
+                (
+                    class.to_string(),
+                    sag2_core::combining_class(scalar).to_string(),
+                )
+            }
+            "categories" => {
+                let mask = data[base + 4];
+                if surrogate {
+                    if mask != 0 {
+                        counts.diffs += 1;
+                        push_table_failure(
+                            failures,
+                            name,
+                            cp,
+                            mask.to_string(),
+                            "<surrogate>".to_owned(),
+                        );
+                    }
+                    continue;
+                }
+                let mut actual = 0_u8;
+                if sag2_core::is_letter(scalar) {
+                    actual |= 0b0001;
+                }
+                if sag2_core::is_number(scalar) {
+                    actual |= 0b0010;
+                }
+                if sag2_core::is_uppercase(scalar) {
+                    actual |= 0b0100;
+                }
+                if sag2_core::is_mark(scalar) {
+                    actual |= 0b1000;
+                }
+                if sag2_core::is_cased(scalar) {
+                    actual |= 0b010000;
+                }
+                if sag2_core::is_case_ignorable(scalar) {
+                    actual |= 0b100000;
+                }
+                (mask.to_string(), actual.to_string())
+            }
+            "alnum" => {
+                let flag = data[base + 4] != 0;
+                if surrogate {
+                    if flag {
+                        counts.diffs += 1;
+                        push_table_failure(
+                            failures,
+                            name,
+                            cp,
+                            flag.to_string(),
+                            "<surrogate>".to_owned(),
+                        );
+                    }
+                    continue;
+                }
+                (flag.to_string(), sag2_core::is_alnum(scalar).to_string())
+            }
+            other => return Err(format!("unknown unicode table {other}")),
+        };
+        if expected != actual {
+            counts.diffs += 1;
+            push_table_failure(failures, name, cp, expected, actual);
+        }
+    }
+    Ok(counts)
+}
+
+/// Compare one sparse table (`cp:u32le, len:u8, cps`), treating missing code
+/// points as identity.  Used for the exhaustive NFKC check.
+fn gate_d_sparse_table(
+    name: &str,
+    spec: &UnicodeSparseSpec,
+    data: &[u8],
+    failures: &mut Vec<Failure>,
+) -> Result<TableCounts, String> {
+    if data.len() < 13 || &data[..8] != spec.magic.as_bytes() {
+        return Err(format!(
+            "{} does not start with the manifest magic",
+            spec.path
+        ));
+    }
+    let count = u32::from_le_bytes(data[8..12].try_into().expect("sparse count")) as usize;
+    let width = data[12] as usize;
+    let stride = 5 + 4 * width;
+    let expected_len = 13 + count * stride;
+    if count != spec.records || data.len() != expected_len {
+        return Err(format!(
+            "{} holds {} records / {} bytes, manifest says {} records with {stride}-byte stride",
+            spec.path,
+            count,
+            data.len(),
+            spec.records
+        ));
+    }
+    let records = &data[13..];
+    let mut counts = TableCounts::default();
+    for cp in 0..0x11_0000_usize {
+        if (0xD800..=0xDFFF).contains(&cp) {
+            continue;
+        }
+        counts.codepoints += 1;
+        // Binary search the sparse record for this code point.
+        let mut low = 0_usize;
+        let mut high = count;
+        let mut mapped: Option<(usize, usize)> = None;
+        while low < high {
+            let middle = (low + high) / 2;
+            let base = middle * stride;
+            let found = u32::from_le_bytes(
+                records[base..base + 4]
+                    .try_into()
+                    .expect("sparse record cp"),
+            );
+            match found.cmp(&(cp as u32)) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => {
+                    mapped = Some((base, records[base + 4] as usize));
+                    break;
+                }
+            }
+        }
+        let expected: Vec<u32> = match mapped {
+            Some((base, length)) => (0..length)
+                .map(|index| {
+                    let at = base + 5 + index * 4;
+                    u32::from_le_bytes(records[at..at + 4].try_into().expect("sparse cps"))
+                })
+                .collect(),
+            None => vec![cp as u32],
+        };
+        let character = char::from_u32(cp as u32).expect("scalar value");
+        let actual: Vec<u32> = sag2_core::nfkc(&character.to_string())
+            .chars()
+            .map(|mapped| mapped as u32)
+            .collect();
+        if expected != actual {
+            counts.diffs += 1;
+            push_table_failure(
+                failures,
+                name,
+                cp,
+                format!("{expected:?}"),
+                format!("{actual:?}"),
+            );
+        }
+    }
+    Ok(counts)
+}
+
+fn push_table_failure(
+    failures: &mut Vec<Failure>,
+    table: &str,
+    cp: usize,
+    expected: String,
+    actual: String,
+) {
+    if failures.len() < MAX_FAILURES {
+        failures.push(Failure {
+            case_id: format!("unicode/{table}"),
+            path: format!("U+{cp:04X}"),
+            expected,
+            actual,
+            delta: None,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::support::{
+        assert_failures, built, committed_manifest_value, decompressed, first_char_replaced,
+        golden_path, golden_with, gzip, options_on, recorded, Recorded,
+    };
+    use sag2_index::{CorpusIndex, DocumentIdx, IndexOptions};
+
+    #[test]
+    fn a_wal_mode_index_is_refused_before_sqlite_opens_it() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let corpus = [sag2_index::Document {
+            title: "Anchor",
+            text: "Alice Paul birthplace.",
+            path: None,
+            idx: DocumentIdx::Absent,
+        }];
+        let (index, _) = CorpusIndex::open(
+            &path,
+            &corpus,
+            "wal-refusal-fixture",
+            IndexOptions {
+                index_workers: 1,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the index");
+        drop(index);
+        // Converted the way a tool that prefers WAL would leave it.
+        {
+            let db = rusqlite::Connection::open(&path).expect("open read-write");
+            let journal: String = db
+                .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                .expect("switch the index to WAL");
+            assert_eq!(journal, "wal");
+        }
+        let bytes = std::fs::read(&path).expect("read the index");
+        assert_eq!(&bytes[18..20], &[2, 2], "the fixture is in WAL mode");
+        let wal = {
+            let mut name = path.as_os_str().to_os_string();
+            name.push("-wal");
+            path.with_file_name(name)
+        };
+        assert!(
+            !wal.exists(),
+            "the last connection checkpointed the fixture's WAL away"
+        );
+
+        match open_index(&path) {
+            Ok(_) => panic!("a WAL-mode index was opened"),
+            Err(message) => {
+                assert!(
+                    message.contains(&path.display().to_string()),
+                    "the message names the file: {message}"
+                );
+                assert!(
+                    message.contains("CVE-2026-119375"),
+                    "the message names the advisory: {message}"
+                );
+                assert!(
+                    message.contains("rebuild the index"),
+                    "the message names the remedy: {message}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read(&path).expect("read the index"), bytes);
+        assert!(!wal.exists(), "nothing was written beside the index");
+    }
+
+    #[test]
+    fn the_provenance_key_set_is_compared_exactly() {
+        let declared = ["format_version", "tokenizer_version"];
+        let golden = declared;
+
+        // A declared key the index does not carry is a failure.
+        let (expected_column, actual_column) =
+            metadata_key_failure(&declared, &["format_version"], &golden)
+                .expect("a key-set failure");
+        assert_eq!(expected_column, format!("{declared:?}"));
+        assert_eq!(actual_column, r#"["format_version"]"#);
+
+        // An extra row is a failure too: before the C1 fix every build wrote
+        // `analysis` and `analysis_dict`, and a golden set without them must
+        // reject that superset.
+        let with_analysis = ["analysis", "format_version", "tokenizer_version"];
+        metadata_key_failure(&declared, &with_analysis, &golden)
+            .expect("a superset of the declared set is a failure");
+        metadata_key_failure(&declared, &with_analysis, &with_analysis)
+            .expect("a superset of the golden set is a failure");
+
+        // A golden set that disagrees with the declared set fails as well.
+        metadata_key_failure(&declared, &declared, &with_analysis)
+            .expect("the golden set must equal the declared set");
+
+        assert_eq!(metadata_key_failure(&declared, &declared, &golden), None);
+    }
+
+    /// What `compare_index` records for `golden` against the built index,
+    /// read as the gate reads it with `source_dir`: the failures and the
+    /// number of differences it counted.  Every call opens the index afresh,
+    /// as the gate does for each fixture: the comparison creates a temporary
+    /// table on its connection.
+    fn index_differences(
+        index: &Path,
+        source_dir: Option<&Path>,
+        golden: &IndexGolden,
+    ) -> (Vec<Failure>, usize) {
+        let db = Connection::open_with_flags(index, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open the built index");
+        sag2_index::register_rank(&db)
+            .map_err(|error| format!("{error}"))
+            .expect("register the rank extension");
+        let mut failures = Vec::new();
+        let mut subchecks = SubChecks::default();
+        let diffs = {
+            let mut gate = GateFailures::new(&mut failures);
+            compare_index(
+                &db,
+                golden,
+                source_dir,
+                &expected_rust_metadata(),
+                &golden.rust_index_metadata_keys,
+                &mut subchecks,
+                &mut gate,
+            )
+            .expect("compare_index");
+            gate.diffs
+        };
+        (failures, diffs)
+    }
+
+    #[test]
+    fn compare_index_records_each_seeded_difference() {
+        let (_directory, index, _, line) = built("C5");
+        type Seed = fn(&mut IndexGolden) -> Vec<Recorded>;
+        let cases: Vec<(&str, Seed)> = vec![
+            ("a changed DDL token", |golden| {
+                let schema = golden
+                    .schema
+                    .iter_mut()
+                    .find(|entry| entry.name == "chunks")
+                    .expect("the chunks schema entry");
+                let sql = schema.sql.as_mut().expect("a CREATE statement");
+                *sql = sql.replacen("CREATE TABLE chunks", "CREATE TABLE chunkz", 1);
+                vec![recorded(
+                    "C5",
+                    "sqlite_master/chunks",
+                    "CREATE TABLE chunkz",
+                    "CREATE TABLE chunks",
+                )]
+            }),
+            ("a changed chunk id", |golden| {
+                let id = golden.chunks[3].id;
+                golden.chunks[3].id = id + 1000;
+                vec![recorded(
+                    "C5",
+                    "chunks[3].id",
+                    (id + 1000).to_string(),
+                    id.to_string(),
+                )]
+            }),
+            ("a changed chunk span", |golden| {
+                let row = &mut golden.chunks[3];
+                let committed = row.spans.clone();
+                let mut spans: Vec<(u64, u64)> = serde_json::from_str(&committed).expect("spans");
+                spans[0].1 += 1;
+                row.spans = serialise_spans(&spans);
+                vec![recorded("C5", "chunks[3].spans", &row.spans, &committed)]
+            }),
+            ("a changed chunk content byte", |golden| {
+                let content = golden.chunks[3]
+                    .content
+                    .as_mut()
+                    .expect("materialised content");
+                let committed = content.clone();
+                *content = first_char_replaced(&committed);
+                let shown = |text: &str| text.chars().take(2).collect::<String>();
+                vec![recorded(
+                    "C5",
+                    "chunks[3].content",
+                    shown(content),
+                    shown(&committed),
+                )]
+            }),
+            ("a changed chunk character count", |golden| {
+                let row = &mut golden.chunks[3];
+                row.characters += 1;
+                vec![recorded(
+                    "C5",
+                    "chunks[3].characters",
+                    row.characters.to_string(),
+                    (row.characters - 1).to_string(),
+                )]
+            }),
+            ("a missing chunks row", |golden| {
+                let last = golden.chunks.pop().expect("chunks rows");
+                vec![
+                    recorded(
+                        "C5",
+                        format!("chunks[{}]", golden.chunks.len()),
+                        "<missing>",
+                        format!("id {}", last.id),
+                    ),
+                    recorded(
+                        "C5",
+                        "chunks/length",
+                        golden.chunks.len().to_string(),
+                        (golden.chunks.len() + 1).to_string(),
+                    ),
+                ]
+            }),
+            ("a changed chunk_fts row", |golden| {
+                let title = golden.fts_rows[3][1].as_str().expect("a title").to_owned();
+                let changed = format!("X{title}");
+                golden.fts_rows[3][1] = serde_json::json!(changed);
+                vec![recorded("C5", "chunk_fts[3]", &changed, &title)]
+            }),
+            ("an unexpected extra chunk_fts row", |golden| {
+                golden
+                    .fts_rows
+                    .push(golden.fts_rows.last().expect("fts rows").clone());
+                vec![recorded(
+                    "C5",
+                    "chunk_fts/length",
+                    golden.fts_rows.len().to_string(),
+                    (golden.fts_rows.len() - 1).to_string(),
+                )]
+            }),
+            ("a changed D4 score byte", |golden| {
+                let probe = &mut golden.probes[0];
+                let committed = probe.rows[0].1.clone();
+                let low = u8::from_str_radix(&committed[14..], 16).expect("a hex byte");
+                let flipped = low ^ 1;
+                let changed = format!("{}{flipped:02x}", &committed[..14]);
+                probe.rows[0].1 = changed.clone();
+                vec![recorded(
+                    "C5",
+                    format!("probe[0]/{}", probe.query),
+                    &changed,
+                    &committed,
+                )]
+            }),
+            ("a changed statistics count", |golden| {
+                let mut statistics: serde_json::Value =
+                    serde_json::from_str(&golden.statistics).expect("statistics");
+                let committed = statistics["total"].to_string();
+                statistics["total"] =
+                    serde_json::json!(statistics["total"].as_i64().expect("a count") + 1);
+                let changed = statistics["total"].to_string();
+                golden.statistics = statistics.to_string();
+                vec![recorded(
+                    "C5",
+                    "index_statistics.data.total",
+                    &changed,
+                    &committed,
+                )]
+            }),
+            ("a removed provenance key", |golden| {
+                golden.rust_index_metadata_keys.pop();
+                // The declared keys and the index's agree, so both
+                // columns show them; the golden's set is what differs.
+                let mut keys: Vec<&str> = expected_rust_metadata().keys().copied().collect();
+                keys.sort_unstable();
+                let keys = format!("{keys:?}");
+                vec![recorded("C5", "rust_index_metadata/keys", &keys, &keys)]
+            }),
+        ];
+
+        let (failures, diffs) =
+            index_differences(&index, None, &serde_json::from_str(&line).expect("C5"));
+        assert_failures(&failures, &[], "the unperturbed record");
+        assert_eq!(diffs, 0);
+        for (name, seed) in cases {
+            let mut golden: IndexGolden = serde_json::from_str(&line).expect("C5");
+            let wanted = seed(&mut golden);
+            let (failures, diffs) = index_differences(&index, None, &golden);
+            assert_failures(&failures, &wanted, name);
+            assert_eq!(diffs, wanted.len(), "{name}: differences counted");
+        }
+    }
+
+    #[test]
+    fn compare_index_records_a_seeded_source_files_difference() {
+        // `C6-source` is the only contentless fixture: `compare_index` reads
+        // `source_files` back for a `source_dir` build alone.
+        let (_directory, index, source_dir, line) = built("C6-source");
+        let source_dir = source_dir.as_deref().expect("a contentless fixture");
+        let committed: IndexGolden = serde_json::from_str(&line).expect("C6-source");
+        let (failures, diffs) = index_differences(&index, Some(source_dir), &committed);
+        assert_failures(&failures, &[], "the unperturbed record");
+        assert_eq!(diffs, 0);
+
+        // The first row's digest with its first hex digit moved.
+        let mut golden: IndexGolden = serde_json::from_str(&line).expect("C6-source");
+        let row = golden.source_files.first_mut().expect("a source_files row");
+        let digest = row.sha256.clone();
+        row.sha256 = format!(
+            "{}{}",
+            if digest.starts_with('0') { '1' } else { '0' },
+            &digest[1..]
+        );
+        let changed = row.sha256.clone();
+        let (document_id, path) = (row.document_id, row.path.clone());
+        let rows = golden.source_files.len();
+        let shown = |sha256: &str| {
+            format!(
+                "SourceFileGolden {{ document_id: {document_id}, path: {:?}, sha256: {:?} }}",
+                path, sha256
+            )
+        };
+        let (failures, diffs) = index_differences(&index, Some(source_dir), &golden);
+        let wanted = vec![recorded(
+            "C6-source",
+            format!("source_files[0]/{path}"),
+            format!(
+                "{rows} rows, first difference at 0: Some({})",
+                shown(&changed)
+            ),
+            format!("{rows} rows: Some({})", shown(&digest)),
+        )];
+        assert_failures(&failures, &wanted, "a changed source_files digest");
+        assert_eq!(
+            diffs,
+            wanted.len(),
+            "a changed source_files digest: differences counted"
+        );
+    }
+
+    /// `gate_d_freq` over `keys` (`freq_keys.txt.gz`) and `probes`
+    /// (`freq_probes.jsonl`), the manifest describing exactly those keys.
+    fn freq_compared(keys: &[String], probes: &[String]) -> (Vec<Failure>, serde_json::Value) {
+        let keys_text = format!("{}\n", keys.join("\n"));
+        let probes_text = format!("{}\n", probes.join("\n"));
+        let root = tempfile::tempdir().expect("freq golden directory");
+        let (golden, manifest) = golden_with(
+            root.path(),
+            &[
+                ("freq_keys.txt.gz", gzip(keys_text.as_bytes()).as_slice()),
+                ("freq_probes.jsonl", probes_text.as_bytes()),
+            ],
+            |manifest| {
+                let stride = manifest["freq"]["anchor_every"]
+                    .as_u64()
+                    .expect("anchor_every") as usize;
+                manifest["freq"]["keys"] = serde_json::json!(keys.len());
+                manifest["freq"]["anchor_entries"] =
+                    serde_json::json!((0..keys.len()).step_by(stride).count());
+            },
+        );
+        let mut failures = Vec::new();
+        let section = gate_d_freq(&options_on(golden, root.path()), &manifest, &mut failures)
+            .expect("gate_d_freq");
+        (failures, section)
+    }
+
+    #[test]
+    fn gate_d_freq_records_each_seeded_difference() {
+        let keys: Vec<String> = String::from_utf8(decompressed("freq_keys.txt.gz"))
+            .expect("UTF-8")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let probes: Vec<String> = fs::read_to_string(golden_path("freq_probes.jsonl"))
+            .expect("freq_probes.jsonl")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // Every seed changes the key lines or the probe lines.
+        type Seed = fn(&mut Vec<String>, &mut Vec<String>) -> Vec<Recorded>;
+        let cases: Vec<(&str, Seed)> = vec![
+            ("a changed probe token", |_, probes| {
+                let mut probe: serde_json::Value =
+                    serde_json::from_str(&probes[0]).expect("a probe");
+                let golden: Vec<String> =
+                    serde_json::from_value(probe["tokens"].clone()).expect("tokens");
+                let mut changed = golden.clone();
+                let replaced = first_char_replaced(&changed[0]);
+                changed[0] = replaced;
+                let path = format!("tokenize({:?})", probe["key"].as_str().expect("a key"));
+                probe["tokens"] = serde_json::json!(changed);
+                probes[0] = probe.to_string();
+                vec![recorded(
+                    "freq/probes",
+                    path,
+                    format!("{changed:?}"),
+                    format!("{golden:?}"),
+                )]
+            }),
+            ("a key the compiled table does not hold", |keys, _| {
+                // The first key sits on an anchor position, where the
+                // public lookup must find it.
+                let golden = keys[0].clone();
+                let replaced = first_char_replaced(&golden);
+                keys[0] = replaced;
+                let changed = keys[0].clone();
+                vec![
+                    recorded(
+                        "freq/keys",
+                        "missing",
+                        format!("{changed:?} is in the golden"),
+                        "absent from the compiled table",
+                    ),
+                    recorded(
+                        "freq/keys",
+                        "extra",
+                        "absent from the golden",
+                        format!("{golden:?} is in the compiled table"),
+                    ),
+                    recorded(
+                        "freq/anchors",
+                        "anchor[0]",
+                        format!("{changed:?} is findable"),
+                        "the lookup reports it absent",
+                    ),
+                ]
+            }),
+            ("a key the golden does not hold", |keys, _| {
+                let last = keys.pop().expect("a key");
+                vec![
+                    recorded(
+                        "freq/keys",
+                        "count",
+                        keys.len().to_string(),
+                        (keys.len() + 1).to_string(),
+                    ),
+                    recorded(
+                        "freq/keys",
+                        "extra",
+                        "absent from the golden",
+                        format!("{last:?} is in the compiled table"),
+                    ),
+                ]
+            }),
+            ("two keys that trade places in the byte order", |keys, _| {
+                keys.swap(0, 1);
+                vec![recorded(
+                    "freq/keys",
+                    "order[0]",
+                    format!("{:?}", keys[0]),
+                    format!("{:?}", keys[1]),
+                )]
+            }),
+        ];
+        let (failures, section) = freq_compared(&keys, &probes);
+        assert_failures(&failures, &[], "the unperturbed records");
+        assert_eq!(section["passed"], true, "{section}");
+        for (name, seed) in cases {
+            let (mut keys, mut probes) = (keys.clone(), probes.clone());
+            let wanted = seed(&mut keys, &mut probes);
+            let (failures, section) = freq_compared(&keys, &probes);
+            assert_failures(&failures, &wanted, name);
+            assert_eq!(section["passed"], false, "{name}: {section}");
+        }
+    }
+
+    /// The first `codepoints` records of the committed Unicode table `name`,
+    /// with the manifest's spec for them.
+    fn table(name: &str, codepoints: usize) -> (UnicodeTableSpec, Vec<u8>) {
+        let mut spec: UnicodeTableSpec =
+            serde_json::from_value(committed_manifest_value()["unicode_tables"][name].clone())
+                .expect("a table spec");
+        let path = golden_path(&spec.path);
+        let data =
+            gunzip(&path, &fs::read(&path).expect("the committed table")).expect("decompress");
+        let end = 8 + codepoints * spec.record_bytes;
+        spec.codepoints = codepoints;
+        (spec, data[..end].to_vec())
+    }
+
+    #[test]
+    fn gate_d_table_records_each_seeded_difference() {
+        /// Enough of every table for the Latin letters and the first combining mark.
+        const LATIN: usize = 0x400;
+        /// Enough of a table for its first lone surrogate, U+D800.
+        const FIRST_SURROGATE: usize = 0xD800 + 1;
+        /// The code point a mapping record holds: four little-endian bytes at `base`.
+        fn mapped(data: &[u8], at: usize) -> String {
+            let code = u32::from_le_bytes(data[at..at + 4].try_into().expect("a mapping slot"));
+            format!("[{code}]")
+        }
+        // Every seed changes one byte of the record that starts at `base`.
+        type Seed = fn(&mut [u8], base: usize) -> Recorded;
+        let cases: Vec<(&str, usize, usize, Seed)> = vec![
+            ("lower", LATIN, 0x41, |data, base| {
+                assert_eq!(data[base + 4], 1, "U+0041 lowercases to one code point");
+                data[base + 5] ^= 1;
+                recorded("unicode/lower", "U+0041", mapped(data, base + 5), "[97]")
+            }),
+            ("lower", FIRST_SURROGATE, 0xD800, |data, base| {
+                // A lone surrogate's record must be the identity.
+                data[base + 5] ^= 1;
+                recorded(
+                    "unicode/lower",
+                    "U+D800",
+                    mapped(data, base + 5),
+                    "<surrogate>",
+                )
+            }),
+            ("casefold", LATIN, 0x41, |data, base| {
+                data[base + 5] ^= 1;
+                recorded("unicode/casefold", "U+0041", mapped(data, base + 5), "[97]")
+            }),
+            ("combining", LATIN, 0x300, |data, base| {
+                let golden = data[base + 4];
+                data[base + 4] ^= 1;
+                recorded(
+                    "unicode/combining",
+                    "U+0300",
+                    data[base + 4].to_string(),
+                    golden.to_string(),
+                )
+            }),
+            ("categories", LATIN, 0x41, |data, base| {
+                let golden = data[base + 4];
+                data[base + 4] ^= 1;
+                recorded(
+                    "unicode/categories",
+                    "U+0041",
+                    data[base + 4].to_string(),
+                    golden.to_string(),
+                )
+            }),
+            ("alnum", LATIN, 0x41, |data, base| {
+                data[base + 4] ^= 1;
+                recorded("unicode/alnum", "U+0041", "false", "true")
+            }),
+            ("alnum", FIRST_SURROGATE, 0xD800, |data, base| {
+                data[base + 4] = 1;
+                recorded("unicode/alnum", "U+D800", "true", "<surrogate>")
+            }),
+        ];
+        let compared = |name: &str, spec: &UnicodeTableSpec, data: &[u8]| {
+            let mut failures = Vec::new();
+            let counts = gate_d_table(name, spec, data, &mut failures).expect("gate_d_table");
+            (failures, counts.diffs)
+        };
+        for (name, codepoints, _, _) in &cases {
+            let (spec, data) = table(name, *codepoints);
+            let (failures, diffs) = compared(name, &spec, &data);
+            assert_failures(&failures, &[], &format!("the unperturbed {name} table"));
+            assert_eq!(diffs, 0, "the unperturbed {name} table");
+        }
+        for (name, codepoints, cp, seed) in cases {
+            let (spec, mut data) = table(name, codepoints);
+            let wanted = seed(&mut data, 8 + cp * spec.record_bytes);
+            let (failures, diffs) = compared(name, &spec, &data);
+            assert_failures(&failures, &[wanted], name);
+            assert_eq!(diffs, 1, "{name}: one difference counted");
+        }
+    }
+}
