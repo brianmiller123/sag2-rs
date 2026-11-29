@@ -80,6 +80,7 @@ use std::path::Path;
 
 mod dpp;
 mod judge;
+mod logging;
 mod search;
 
 #[cfg(feature = "async")]
@@ -116,6 +117,7 @@ pub use search::{
 
 #[cfg(feature = "async")]
 pub use async_index::{AsyncError, AsyncIndex};
+pub use logging::init_logging;
 
 /// The model name recorded in the fixtures (`tests/test_sag2.py:35`:
 /// `"jev-latest"`), which [`BatchedJudge::new`] sends.  It is not a reference
