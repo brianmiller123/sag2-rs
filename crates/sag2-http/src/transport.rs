@@ -32,7 +32,8 @@ const MAX_REDIRECTS: usize = 10;
 /// What replaces the API key in a reported body.
 const REDACTED: &[u8] = b"<REDACTED>";
 
-/// Why a transport cannot be built from its configuration.
+/// Why a judge transport cannot be built: its configuration cannot be read,
+/// or what it read is unusable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -49,6 +50,18 @@ pub enum ConfigError {
         /// What is wrong with it; never the key itself.
         reason: String,
     },
+    /// A variable the configuration reads is not there.
+    Missing {
+        /// Its name.
+        name: String,
+    },
+    /// The env file cannot be read.
+    EnvFile {
+        /// Its path as it was given.
+        path: String,
+        /// What is wrong with it.
+        reason: String,
+    },
 }
 
 impl fmt::Display for ConfigError {
@@ -62,6 +75,10 @@ impl fmt::Display for ConfigError {
                 formatter,
                 "the API key cannot be sent in a header: {reason}"
             ),
+            Self::Missing { name } => write!(formatter, "{name} is not set"),
+            Self::EnvFile { path, reason } => {
+                write!(formatter, "the env file `{path}` cannot be read: {reason}")
+            }
         }
     }
 }
@@ -255,6 +272,11 @@ impl HttpTransport {
             sleeper: Some(sleeper),
             ..self
         }
+    }
+
+    /// The endpoint requests are posted to, normalised as the reference does.
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
     }
 
     /// Sends `payload` with the reference's retry loop, handing `observer`
@@ -507,7 +529,7 @@ impl fmt::Debug for HttpTransport {
 
 /// `sag2.py:768`, `:772-773`: strip every trailing slash, then append `/systemone`
 /// unless the endpoint already ends in `/decisions` or `/systemone`.
-fn normalize_endpoint(endpoint: &str) -> String {
+pub(crate) fn normalize_endpoint(endpoint: &str) -> String {
     let endpoint = endpoint.trim_end_matches('/');
     if endpoint.ends_with("/decisions") || endpoint.ends_with("/systemone") {
         endpoint.to_owned()

@@ -20,10 +20,16 @@ use serde_json::{Map, Value};
 /// the reference writes, and `http_attempts` and `failed_attempts` are unset.
 pub(crate) fn decode_response(body: &[u8]) -> Result<Response, JudgeError> {
     let text = std::str::from_utf8(body).map_err(|_| undecodable())?;
-    let Value::Object(object) = serde_json::from_str(text).map_err(|_| undecodable())? else {
-        return Err(undecodable());
-    };
-    let answers = field(&object, "answers")?
+    match serde_json::from_str(text).map_err(|_| undecodable())? {
+        Value::Object(object) => decode_object(&object),
+        _ => Err(undecodable()),
+    }
+}
+
+/// Decodes the object of a response body — read as UTF-8 JSON text by
+/// [`decode_response`], or a journal's stored `response` — the same way.
+pub(crate) fn decode_object(object: &Map<String, Value>) -> Result<Response, JudgeError> {
+    let answers = field(object, "answers")?
         .as_object()
         .ok_or_else(undecodable)?
         .iter()
@@ -50,7 +56,7 @@ pub(crate) fn decode_response(body: &[u8]) -> Result<Response, JudgeError> {
         Some(_) => return Err(undecodable()),
     };
     Ok(Response {
-        model: field(&object, "model")?
+        model: field(object, "model")?
             .as_str()
             .ok_or_else(undecodable)?
             .to_owned(),

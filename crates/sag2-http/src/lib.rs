@@ -17,12 +17,22 @@
 //! `block_on` there, and a runtime that resolved a host name also refuses to
 //! be dropped there.  `sag2`'s `async` feature already runs `search` on
 //! `spawn_blocking`.
+//!
+//! [`RequestJournal`] keeps what every attempt and every successful response
+//! of a judge request looked like, under the digest of that request, as the
+//! reference's journal does, and [`ReplayTransport`] answers from such a
+//! journal without sending anything.  [`JudgeConfig`] reads the `JEV_*`
+//! variables the reference's benchmark reads.
 
 #![deny(missing_docs)]
 
 mod cancel;
+mod config;
 mod decode;
+mod journal;
 mod transport;
 
 pub use cancel::Cancel;
+pub use config::JudgeConfig;
+pub use journal::{JournalRecord, JournalSummary, ReplayTransport, RequestJournal, TokenUsage};
 pub use transport::{AttemptRecord, ConfigError, HttpTransport, Sleeper};
