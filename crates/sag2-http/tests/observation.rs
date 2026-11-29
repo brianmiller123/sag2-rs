@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{counts, payload, secs, Delays, MockServer, Step, JUDGE_RESPONSE, KEY, PATIENCE};
-use sag2::{Transport, TransportKind};
+use sag2::{JudgeError, TransportKind};
 use sag2_http::HttpTransport;
 
 #[test]
@@ -85,7 +85,7 @@ fn every_attempt_is_reported_with_its_status_its_failure_its_time_and_a_redacted
 }
 
 #[test]
-fn a_retried_response_whose_body_is_cut_off_is_counted_twice() {
+fn a_retried_status_whose_body_is_cut_off_ends_the_request() {
     let server = MockServer::start();
     server.push(Step::truncate(503, "short", 100));
     server.push(Step::respond(200, JUDGE_RESPONSE));
@@ -94,20 +94,36 @@ fn a_retried_response_whose_body_is_cut_off_is_counted_twice() {
         .expect("transport")
         .with_sleeper(delays.sleeper());
 
-    let response = transport
-        .request(&payload())
-        .expect("the second attempt answers");
+    let mut records = Vec::new();
+    let error = transport
+        .request_observed(&payload(), &mut |record| records.push(record))
+        .expect_err("a cut-off body is not a response");
 
-    assert_eq!(
-        counts(&response.failed_attempts),
-        [("http_503".to_owned(), 1), ("connection".to_owned(), 1)]
+    match error {
+        JudgeError::Transport { kind, attempt } => {
+            assert!(matches!(kind, TransportKind::Connection), "{kind:?}");
+            assert_eq!(attempt, 1);
+        }
+        other => panic!("the cut-off body ends the request: {other:?}"),
+    }
+    assert_eq!(records.len(), 1, "one attempt ended");
+    assert_eq!(records[0].attempt, 1);
+    assert_eq!(records[0].status, Some(503));
+    assert!(
+        matches!(records[0].error, Some(TransportKind::Connection)),
+        "{:?}",
+        records[0].error
     );
-    assert_eq!(response.http_attempts, Some(2));
-    assert_eq!(delays.take(), secs(&[1]));
+    assert!(records[0].body.is_empty(), "{:?}", records[0].body);
+    assert!(
+        delays.take().is_empty(),
+        "no delay follows the attempt that ended the request"
+    );
+    assert_eq!(server.requests().len(), 1, "no second attempt was sent");
 }
 
 #[test]
-fn a_success_whose_body_is_cut_off_is_retried_as_a_connection_failure() {
+fn a_success_whose_body_is_cut_off_ends_the_request() {
     let server = MockServer::start();
     server.push(Step::truncate(200, JUDGE_RESPONSE, 10));
     server.push(Step::respond(200, JUDGE_RESPONSE));
@@ -116,14 +132,30 @@ fn a_success_whose_body_is_cut_off_is_retried_as_a_connection_failure() {
         .expect("transport")
         .with_sleeper(delays.sleeper());
 
-    let response = transport
-        .request(&payload())
-        .expect("the second attempt answers");
+    let mut records = Vec::new();
+    let error = transport
+        .request_observed(&payload(), &mut |record| records.push(record))
+        .expect_err("a cut-off body is not a response");
 
-    assert_eq!(
-        counts(&response.failed_attempts),
-        [("connection".to_owned(), 1)]
+    match error {
+        JudgeError::Transport { kind, attempt } => {
+            assert!(matches!(kind, TransportKind::Connection), "{kind:?}");
+            assert_eq!(attempt, 1);
+        }
+        other => panic!("the cut-off body ends the request: {other:?}"),
+    }
+    assert_eq!(records.len(), 1, "one attempt ended");
+    assert_eq!(records[0].attempt, 1);
+    assert_eq!(records[0].status, Some(200));
+    assert!(
+        matches!(records[0].error, Some(TransportKind::Connection)),
+        "{:?}",
+        records[0].error
     );
-    assert_eq!(response.http_attempts, Some(2));
-    assert_eq!(delays.take(), secs(&[1]));
+    assert!(records[0].body.is_empty(), "{:?}", records[0].body);
+    assert!(
+        delays.take().is_empty(),
+        "no delay follows the attempt that ended the request"
+    );
+    assert_eq!(server.requests().len(), 1, "no second attempt was sent");
 }

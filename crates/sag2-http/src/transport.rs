@@ -19,7 +19,7 @@ use crate::decode::decode_response;
 /// was latched during the wait.
 pub type Sleeper = Arc<dyn Fn(Duration) -> Result<(), JudgeError> + Send + Sync>;
 
-/// The statuses retried against the limited budget (`sag2.py:791`); 499 is
+/// The statuses retried against the limited budget (`sag2.py:790-791`); 499 is
 /// not among them.
 const LIMITED_STATUSES: [u16; 6] = [408, 429, 500, 502, 503, 504];
 /// The limited-retry budget (`limited_retries < 3`).
@@ -34,6 +34,7 @@ const REDACTED: &[u8] = b"<REDACTED>";
 
 /// Why a transport cannot be built from its configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// The endpoint, after the reference's normalisation, is not an absolute
     /// `http` or `https` URL.
@@ -68,8 +69,10 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// One attempt of a request, handed to the observer of
-/// [`HttpTransport::request_observed`] once the attempt has ended.
+/// [`HttpTransport::request_observed`] once the attempt has ended.  An
+/// attempt the cancel channel cuts short ends none.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct AttemptRecord {
     /// The attempt's number, from 1.
     pub attempt: u32,
@@ -81,7 +84,7 @@ pub struct AttemptRecord {
     /// From sending the request to the end of the response or of the failure.
     pub elapsed: Duration,
     /// The response body as received, every occurrence of the API key
-    /// replaced by `<REDACTED>`; empty when the body did not arrive.
+    /// replaced by `<REDACTED>`; empty when the body did not arrive in full.
     pub body: Vec<u8>,
 }
 
@@ -95,10 +98,12 @@ pub struct HttpTransport {
     timeout: Duration,
     cancel: Cancel,
     sleeper: Option<Sleeper>,
-    /// The runtime of the last request, kept while requests succeed.  A
-    /// request that ends in an error discards it: dropping the runtime closes
-    /// every connection it held, so nothing a cancelled or failed request
-    /// left in flight stays there.
+    /// The runtime of the last request, kept while its connections stay
+    /// usable.  A request that ends cancelled, or with a connection failure
+    /// or timeout, discards it: dropping the runtime closes every connection
+    /// it held, so nothing such a request left in flight stays there.  A
+    /// response received in full leaves it, whatever its status made of the
+    /// request.
     engine: Mutex<Option<Arc<Engine>>>,
 }
 
@@ -114,7 +119,8 @@ struct Engine {
 enum Reply {
     /// No response arrived.
     Failed { failure: Failure },
-    /// A response arrived; its body may not have.
+    /// A response arrived; its body may not have in full, or not before the
+    /// attempt's timeout.
     Answered {
         status: u16,
         retry_after: Option<Duration>,
@@ -123,8 +129,10 @@ enum Reply {
     },
 }
 
-/// How an attempt failed at the connection level: the two the reference's
-/// loop catches (`sag2.py:804-806`).
+/// How an attempt failed at the connection level: the two classes the
+/// reference's loop names (`sag2.py:804-805`).  Before a response arrives it
+/// catches both; after the headers only a timeout is still caught
+/// ([`body_ended`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
     Timeout,
@@ -200,7 +208,7 @@ impl std::error::Error for RedirectsExhausted {}
 
 impl HttpTransport {
     /// Creates the transport for `api_key` at `endpoint`, normalised as the
-    /// reference does (`sag2.py:770-776`): every trailing slash is dropped,
+    /// reference does (`sag2.py:768`, `:772-773`): every trailing slash is dropped,
     /// then `/systemone` is appended unless the endpoint ends in `/decisions`
     /// or `/systemone`.  `timeout` bounds each attempt from its first byte to
     /// the end of its response; its expiry is a timeout.
@@ -258,9 +266,22 @@ impl HttpTransport {
         payload: &Payload,
         observer: &mut dyn FnMut(AttemptRecord),
     ) -> Result<Response, JudgeError> {
+        self.run(payload, Some(observer))
+    }
+
+    /// [`Self::request_observed`] with nobody watching: no attempt record is
+    /// built and no body redacted.
+    fn run(
+        &self,
+        payload: &Payload,
+        observer: Option<&mut dyn FnMut(AttemptRecord)>,
+    ) -> Result<Response, JudgeError> {
         let engine = self.engine()?;
         let result = self.retry(&engine, Bytes::from(payload.to_bytes()), observer);
-        if result.is_err() {
+        if matches!(
+            result,
+            Err(JudgeError::Transport { .. } | JudgeError::Cancelled)
+        ) {
             self.discard(&engine);
         }
         result
@@ -271,7 +292,7 @@ impl HttpTransport {
         &self,
         engine: &Engine,
         body: Bytes,
-        observer: &mut dyn FnMut(AttemptRecord),
+        mut observer: Option<&mut dyn FnMut(AttemptRecord)>,
     ) -> Result<Response, JudgeError> {
         let sleeper = self.sleeper.as_ref().unwrap_or(&engine.default_sleeper);
         let mut failures = Object::new();
@@ -282,13 +303,15 @@ impl HttpTransport {
             let reply = engine
                 .runtime
                 .block_on(self.send(&engine.client, body.clone()))?;
-            observer(AttemptRecord {
-                attempt,
-                status: reply.status(),
-                error: reply.failure().map(Failure::kind),
-                elapsed: started.elapsed(),
-                body: redact(reply.body(), &self.api_key),
-            });
+            if let Some(observer) = observer.as_mut() {
+                observer(AttemptRecord {
+                    attempt,
+                    status: reply.status(),
+                    error: reply.failure().map(Failure::kind),
+                    elapsed: started.elapsed(),
+                    body: redact(reply.body(), &self.api_key),
+                });
+            }
             match reply {
                 Reply::Failed { failure } => {
                     transport_failure(&mut failures, failure, attempt, &mut limited_retries)?;
@@ -307,12 +330,7 @@ impl HttpTransport {
                         count(&mut failures, &format!("http_{status}"));
                         match body {
                             Err(failure) => {
-                                transport_failure(
-                                    &mut failures,
-                                    failure,
-                                    attempt,
-                                    &mut limited_retries,
-                                )?;
+                                body_ended(&mut failures, failure, attempt, &mut limited_retries)?;
                             }
                             Ok(_) if status != 499 => limited_retries += 1,
                             Ok(_) => {}
@@ -341,12 +359,7 @@ impl HttpTransport {
                                 });
                             }
                             Err(failure) => {
-                                transport_failure(
-                                    &mut failures,
-                                    failure,
-                                    attempt,
-                                    &mut limited_retries,
-                                )?;
+                                body_ended(&mut failures, failure, attempt, &mut limited_retries)?;
                             }
                         }
                     }
@@ -385,8 +398,9 @@ impl HttpTransport {
         Ok(built)
     }
 
-    /// Forgets `engine`, so that it is dropped with the request that failed
-    /// on it, or with the last request still running on it.
+    /// Forgets `engine`, so that it is dropped with the request whose
+    /// connection failed, timed out or was cancelled, with anything that
+    /// request left in flight.
     fn discard(&self, engine: &Arc<Engine>) {
         let mut kept = self
             .engine
@@ -465,7 +479,7 @@ impl Engine {
 
 impl Transport for HttpTransport {
     fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
-        self.request_observed(payload, &mut |_| {})
+        self.run(payload, None)
     }
 }
 
@@ -491,7 +505,7 @@ impl fmt::Debug for HttpTransport {
     }
 }
 
-/// `sag2.py:773-776`: strip every trailing slash, then append `/systemone`
+/// `sag2.py:768`, `:772-773`: strip every trailing slash, then append `/systemone`
 /// unless the endpoint already ends in `/decisions` or `/systemone`.
 fn normalize_endpoint(endpoint: &str) -> String {
     let endpoint = endpoint.trim_end_matches('/');
@@ -570,7 +584,7 @@ fn backoff(attempt: u32) -> Duration {
     Duration::from_secs(1u64 << attempt.saturating_sub(1).min(5)).min(LONGEST_DELAY)
 }
 
-/// A `Counter` increment (`sag2.py:794,806`): the key keeps the position of
+/// A `Counter` increment (`sag2.py:793,805`): the key keeps the position of
 /// its first count.
 fn count(failures: &mut Object, key: &str) {
     let so_far = match failures.get(key) {
@@ -599,8 +613,28 @@ fn transport_failure(
     Ok(())
 }
 
+/// The reading of a response's body ended early (`sag2.py:794`, `:799`).  A
+/// timeout is the reference's `TimeoutError`, which `sag2.py:804` catches
+/// wherever it fires.  Anything else is aiohttp's `ClientPayloadError`, which
+/// `:804` does not catch: the request ends with this attempt, counted nowhere
+/// and not delayed.
+fn body_ended(
+    failures: &mut Object,
+    failure: Failure,
+    attempt: u32,
+    limited_retries: &mut u32,
+) -> Result<(), JudgeError> {
+    match failure {
+        Failure::Timeout => transport_failure(failures, failure, attempt, limited_retries),
+        Failure::Connection => Err(JudgeError::Transport {
+            kind: TransportKind::Connection,
+            attempt,
+        }),
+    }
+}
+
 /// The body with every occurrence of the API key replaced, as the reference's
-/// journal does (`model_api.py:77`).
+/// journal does (`model_api.py:70`).
 fn redact(body: &[u8], api_key: &str) -> Vec<u8> {
     let key = api_key.as_bytes();
     if key.is_empty() {

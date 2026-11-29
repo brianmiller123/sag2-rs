@@ -10,7 +10,10 @@ use serde_json::{Map, Value};
 /// `noul`.  `usage`, when present, is an object whose `input_tokens` and
 /// `output_tokens`, when present, are non-negative integers; each is 0 when
 /// absent.  Anything else is [`FatalReason::UndecodableBody`], the reference's
-/// uncaught error from `response.json()` or `score`.
+/// uncaught error from `response.json()` or `score`.  Stricter than the
+/// reference for the two counts: where `sag2.py:904-905` carries whatever the
+/// endpoint wrote under `input_tokens` or `output_tokens` into its usage, a
+/// count here that is not a non-negative integer is `UndecodableBody` as well.
 ///
 /// `answers` is in the parsed body's key order; no consumer depends on the
 /// order.  The accounting is left to the caller: `request_attempts` is the 1

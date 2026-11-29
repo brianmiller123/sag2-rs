@@ -195,6 +195,56 @@ fn failures_are_counted_in_the_order_they_are_first_seen() {
 }
 
 #[test]
+fn a_499_is_still_retried_once_the_limited_budget_is_spent() {
+    let server = MockServer::start();
+    for _ in 0..3 {
+        server.push(Step::respond(503, "busy"));
+    }
+    for _ in 0..2 {
+        server.push(Step::respond(499, ""));
+    }
+    server.push(Step::respond(200, JUDGE_RESPONSE));
+    let delays = Delays::default();
+
+    let response = recording(&server, &delays)
+        .request(&payload())
+        .expect("the 200 on the sixth attempt ends the loop");
+
+    assert_eq!(response.http_attempts, Some(6));
+    assert_eq!(
+        counts(&response.failed_attempts),
+        [("http_503".to_owned(), 3), ("http_499".to_owned(), 2)]
+    );
+    assert_eq!(delays.take(), secs(&[1, 2, 4, 8, 16]));
+    assert_eq!(server.requests().len(), 6);
+}
+
+#[test]
+fn a_499_does_not_spend_a_limited_retry() {
+    let server = MockServer::start();
+    for _ in 0..2 {
+        server.push(Step::respond(499, ""));
+    }
+    for _ in 0..3 {
+        server.push(Step::respond(503, "busy"));
+    }
+    server.push(Step::respond(200, JUDGE_RESPONSE));
+    let delays = Delays::default();
+
+    let response = recording(&server, &delays)
+        .request(&payload())
+        .expect("the 200 on the sixth attempt ends the loop");
+
+    assert_eq!(response.http_attempts, Some(6));
+    assert_eq!(
+        counts(&response.failed_attempts),
+        [("http_499".to_owned(), 2), ("http_503".to_owned(), 3)]
+    );
+    assert_eq!(delays.take(), secs(&[1, 2, 4, 8, 16]));
+    assert_eq!(server.requests().len(), 6);
+}
+
+#[test]
 fn the_backoff_is_one_two_four_eight_sixteen_then_thirty_seconds() {
     let server = MockServer::start();
     for _ in 0..6 {
