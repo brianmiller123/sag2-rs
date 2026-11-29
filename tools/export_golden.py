@@ -64,6 +64,17 @@ Outputs (all under ``--out``, default ``golden/``):
     corpus + chunk
     parameters each case's index is built from (C0 at ``index_workers`` 1 and
     4, C4 and C3 at 1)
+``journal/jev/<digest>.json``
+    Gate C's committed journal (design §7.2): one record per payload
+    ``search.jsonl.gz`` holds, in the reference's ``RequestJournal`` record
+    shape (``endpoint``, ``request``, ``raw_response``, ``response``;
+    ``model_api.py:83-91``), named by ``sha256(compact_json([endpoint,
+    payload]))`` (``model_api.py:48``).  **The answers are oracle-derived, not
+    a provider's**: design §7.2's decision record of 2026-11-24 (P3 journal
+    source) finds no provider's record directory and keeps real provider calls
+    out of scope, so the recorded payloads are answered with ``OracleJev``.
+    ``--journal`` writes this tree and nothing else under ``--out``; ``--all``
+    writes it too.
 ``freq_keys.txt.gz``, ``freq_probes.jsonl``
     Gate D's `freq` section (design §4.1 rule 5): every short (<= 3 code point)
     positive ``TOKENIZER.FREQ`` key in UTF-8 byte order, and sampled keys with
@@ -1104,10 +1115,10 @@ def _serialise_search_trace(trace):
     return records
 
 
-def _payload_digest(payload):
+def _payload_digest(payload, endpoint=SEARCH_ENDPOINT):
     """`sha256(compact_json([endpoint, payload]))` (`model_api.py:48`)."""
     return _sha256_bytes(
-        json.dumps([SEARCH_ENDPOINT, payload], ensure_ascii=False, separators=(",", ":")).encode(
+        json.dumps([endpoint, payload], ensure_ascii=False, separators=(",", ":")).encode(
             "utf-8"
         )
     )
@@ -1291,6 +1302,77 @@ def export_search(reference, fixtures, c4, sag2, work_dir):
             f"{list(worker_counts)}"
         )
     return corpora, cases
+
+def journal_records(cases, sag2):
+    """Gate C's committed journal (design §7.2): one record per recorded payload.
+
+    **The answers are oracle-derived, not a provider's.**  Design §7.2's decision
+    record of 2026-11-24 (P3 journal source) finds no provider's record directory
+    and keeps real provider calls out of scope: the committed
+    ``journal/jev/<digest>.json`` is generated here for the payloads Gate C
+    recorded, answered with the tests' ``OracleJev``.
+
+    A record is what the reference's ``RequestJournal.post`` writes for a 2xx
+    whose body was the oracle's answer (``model_api.py:83-91``): ``endpoint``,
+    ``request``, ``raw_response`` (the body text), then ``response`` (the parsed
+    body), two-space indented with a final newline (``model_api.py:15-19``).
+    The file name is ``sha256(compact_json([endpoint, payload]))``
+    (``model_api.py:48``) under the case's own ``endpoint``; it is checked
+    against the digest the search golden recorded.
+
+    ``cases`` come in the order ``export_search`` appended them and each
+    payload in request order; the oracle's answer is a function of the payload
+    alone and nothing else enters a record, so the files do not depend on the
+    run: two runs write byte-identical files.  Returns ``digest -> file text``
+    in that order, one entry per distinct payload.
+    """
+    oracle = oracle_jev(sag2)
+    records = {}
+    for case in cases:
+        endpoint = case["endpoint"]
+        for payload_text, recorded in zip(case["payloads"], case["payloads_sha256"]):
+            payload = json.loads(payload_text)
+            digest = _payload_digest(payload, endpoint)
+            if digest != recorded:
+                raise SystemExit(
+                    f"journal: case {case['case_id']} records digest {recorded} for a "
+                    f"payload whose digest under {endpoint} is {digest}"
+                )
+            if digest in records:
+                continue
+            body = json.dumps(
+                asyncio.run(oracle.request(payload)), ensure_ascii=False, separators=(",", ":")
+            )
+            record = {
+                "endpoint": endpoint,
+                "request": payload,
+                "raw_response": body,
+                "response": json.loads(body),
+            }
+            records[digest] = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+    return records
+
+
+def write_journal(records, out_dir):
+    """Write ``records`` (``journal_records``) under ``out_dir/journal/jev`` and
+    remove every record file that is not among them, so the journal is exactly
+    the recorded payloads.  Returns ``(written, removed)``."""
+    directory = out_dir / "journal" / "jev"
+    directory.mkdir(parents=True, exist_ok=True)
+    for digest, text in records.items():
+        (directory / f"{digest}.json").write_text(text, encoding="utf-8")
+    removed = 0
+    for path in directory.glob("*.json"):
+        if path.stem not in records:
+            path.unlink()
+            removed += 1
+    return len(records), removed
+
+
+def committed_search_cases(out_dir):
+    """The cases of the committed ``out_dir/search.jsonl.gz``, in file order."""
+    with gzip.open(out_dir / "search.jsonl.gz", "rt", encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream]
 
 
 # --------------------------------------------------------------------------
@@ -2467,7 +2549,14 @@ def verify_code_suffixes(chunking):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--all", action="store_true", help="export every fixture (C0-C3, C5, C6)")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--all", action="store_true", help="export every fixture (C0-C3, C5, C6)")
+    mode.add_argument(
+        "--journal",
+        action="store_true",
+        help="export only Gate C's journal from the committed search golden: "
+        "oracle-derived answers, not a provider's",
+    )
     parser.add_argument("--out", type=Path, default=Path("golden"), help="output directory")
     parser.add_argument(
         "--reference",
@@ -2476,8 +2565,6 @@ def main(argv=None):
         help="read-only reference checkout scripts directory",
     )
     args = parser.parse_args(argv)
-    if not args.all:
-        parser.error("only '--all' is implemented in P0; pass --all")
 
     reference_dir = args.reference.resolve()
     sys.path.insert(0, str(reference_dir))
@@ -2485,6 +2572,20 @@ def main(argv=None):
     import pyuca  # noqa: E402
 
     import sag2  # noqa: E402
+
+    if args.journal:
+        cases = committed_search_cases(args.out)
+        records = journal_records(cases, sag2)
+        written, removed = write_journal(records, args.out)
+        payloads = sum(len(case["payloads"]) for case in cases)
+        print(
+            f"journal: {written} records for {len(cases)} cases ({payloads} payloads) "
+            f"under {args.out / 'journal' / 'jev'}; the answers are oracle-derived, "
+            f"not a provider's (design §7.2, decision record of 2026-11-24, "
+            f"P3 journal source)"
+            + (f"; removed {removed} stale records" if removed else "")
+        )
+        return
 
     # The reference module-level singleton (`sag2.py:50`); Gate B's goldens are
     # its output, so the exporter must use the same class the reference picks
@@ -2868,6 +2969,9 @@ def main(argv=None):
         (out_dir / "expansion.jsonl").write_text(expansion_text)
         (out_dir / "search.jsonl.gz").write_bytes(search_blob)
         (out_dir / "search_corpus.jsonl").write_text(search_corpus_text)
+        journal_written, _ = write_journal(
+            journal_records(search_cases, sag2), out_dir
+        )
         (out_dir / "freq_keys.txt.gz").write_bytes(freq_blob)
         (out_dir / "freq_probes.jsonl").write_text(freq_text)
         for entry in expansion_fixtures:
@@ -2892,6 +2996,8 @@ def main(argv=None):
             f"{sortkey_metadata['pairs']['pairs']} sort-key pairs, "
             f"{len(expansion_lines)} expansion records, "
             f"{len(search_cases)} search cases ({payload_count} payloads), "
+            f"{journal_written} journal records with oracle-derived answers "
+            f"(not a provider's; design §7.2, decision record of 2026-11-24), "
             f"{freq_metadata['keys']} short FREQ keys, "
             f"{freq_metadata['probes']} FREQ probes and "
             f"{len(fixture_stats)} indexes to {out_dir}"
