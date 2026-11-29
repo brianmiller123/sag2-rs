@@ -11,6 +11,7 @@ categories.workspace = true
 
 [dependencies]
 sag2 = { workspace = true }
+sag2-json = { workspace = true }
 serde_json = "1"
 # HTTP/1.1 over rustls (ring, the Mozilla roots): no OpenSSL, and none of
 # what the default features add (HTTP/2, charset, the system proxy).
@@ -27,3 +28,5 @@ bytes = "1"
 httpdate = "1"
 # The reference's warning before every retry (`sag2.py:810-813`).
 log = "0.4"
+# The journal key: `sha256(compact_json([endpoint, payload]))` (`model_api.py:48`).
+sha2 = "0.10"

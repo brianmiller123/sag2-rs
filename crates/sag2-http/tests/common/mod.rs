@@ -66,6 +66,69 @@ fn record(delays: &Mutex<Vec<Duration>>, delay: Duration) -> Result<(), JudgeErr
     Ok(())
 }
 
+/// A directory under the system temp dir, unique to the test that made it
+/// and removed when dropped.
+pub struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    /// Creates it, named after `tag`.
+    pub fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "sag2-http-{}-{tag}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("a scratch directory");
+        Self(path)
+    }
+
+    /// The directory itself.
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Keeps every line the test binary logs from now on.  Call it before the
+/// code under test runs; `logged_lines` reads what was kept.  The tests of a
+/// binary run in parallel, so a test picks its lines out by its own paths.
+pub fn capture_logs() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    struct Capture;
+    static CAPTURE: Capture = Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            LOGGED
+                .lock()
+                .expect("the logged lines")
+                .push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+    INSTALL.call_once(|| {
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+}
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Every line logged since the binary started keeping them, oldest first.
+pub fn logged_lines() -> Vec<String> {
+    LOGGED.lock().expect("the logged lines").clone()
+}
+
 /// The counts of a `failed_attempts` object, in order.
 pub fn counts(failures: &Object) -> Vec<(String, i64)> {
     failures

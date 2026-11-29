@@ -315,7 +315,9 @@ pub struct Payload {
 
 #[cfg(feature = "tiktoken")]
 impl Payload {
-    fn to_value(&self) -> Value {
+    /// The request as the JSON value [`Self::to_bytes`] serialises: `model`,
+    /// `state` and the ordered `questions`.
+    pub fn to_value(&self) -> Value {
         let mut questions = Object::with_capacity(self.questions.len());
         for (key, value) in &self.questions {
             questions.insert(key.clone(), value.clone());
