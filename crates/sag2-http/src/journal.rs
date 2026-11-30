@@ -131,14 +131,14 @@ impl Transport for ReplayTransport {
 /// JSON object or whose `error` is true as Python reads it leaves its record
 /// without `response` and is [`JudgeError::Fatal`] (`model_api.py:86-89`),
 /// and a 2xx other than 200 is no success (`model_api.py:82`, `:93-97`): it
-/// ends the request with `Fatal { Status }`.  A file that cannot be written
-/// ends the request at once with [`FatalReason::Journal`] naming the error
-/// and the file, as the reference's uncaught `OSError` does
+/// `Fatal { Status }`.  A directory that cannot be made or a file that cannot
+/// be written ends the request at once with [`FatalReason::Journal`] naming
+/// the error and the path, as the reference's uncaught `OSError` does
 /// (`model_api.py:73-91`): no further request is sent and no delay follows.
-/// Every other failure is the loop's error, passed on unchanged; the
-/// attempt directory, which the reference's error names (`model_api.py:94-97`),
-/// is in the crate's error log.  An attempt the cancel channel cuts short
-/// ends no attempt file and no journal record.
+/// Every other failure is the loop's error, passed on unchanged; the attempt
+/// directory, which the reference's error names (`model_api.py:94-97`), is in
+/// the crate's error log.  An attempt the cancel channel cuts short ends no
+/// attempt file and no journal record.
 ///
 /// **Where the port does not do what the reference does.**  Where the
 /// reference's `post` dies on an uncaught exception, the port ends the
@@ -156,14 +156,20 @@ impl Transport for ReplayTransport {
 ///   retried, which is further than the reference gets.  This is the one
 ///   place where the port does not copy the reference's crash into an error
 ///   of its own.
-/// - A response cut off after its status line.  The reference assigned
-///   `status` before reading the body (`model_api.py:69-70`), so it writes
-///   `"status": 200` with `"error": "ClientOSError"` and `"body": null`,
-///   then a record without `response`, and dies on `json.loads(None)` with a
-///   `TypeError`.  The port's transport reports no status for a response
-///   whose body did not arrive: the attempt file says `"status": null`, the
-///   loop retries it as a connection failure and nothing is recorded.  The
-///   port never reaches that crash.
+/// - A response whose body did not arrive intact: cut off, or not before the
+///   attempt's timeout.  The reference has two sub-cases.  A body that ends
+///   early raises `ClientPayloadError`, which its `except` (`model_api.py:71`)
+///   does not catch: `post` dies before `write_json` (`:73`), nothing is
+///   written and the next run sends the request again.  A connection reset is
+///   caught: it writes `"status": 200` with the error class and `"body":
+///   null`, then, because the status is 200, a record without `response`, and
+///   dies on `json.loads(None)` (`:82-85`) with a `TypeError`.  The port has
+///   one rule for both: the attempt file only, with the status it kept and
+///   `"body": null`; no record, so the next request for that digest is sent
+///   again.  The loop's own rule decides what follows the attempt: a body cut
+///   off ends the request with `Transport { Connection }`, a body that timed
+///   out is retried.  An attempt file where the reference's uncaught
+///   sub-case writes none is a divergence of the port.
 /// - A 2xx other than 200 whose body does not decode as a judge response
 ///   ends as the loop's `Fatal { UndecodableBody }`; only a decodable one
 ///   ends as `Fatal { Status }`, the reference's `RuntimeError`.
@@ -261,10 +267,11 @@ impl RequestJournal {
     }
 
     /// What the reference's loop does with one attempt that has ended with a
-    /// body that is UTF-8 (`model_api.py:73-91`): its file, and for a 200 the
-    /// record, completed when the body is a response.  A file that cannot be
-    /// written is the error that ends the request, as the reference's
-    /// uncaught `OSError`.
+    /// body that arrived intact and is UTF-8 (`model_api.py:73-91`): its file,
+    /// and for a 200 the record, completed when the body is a response.  An
+    /// attempt whose body did not arrive intact gets its file only.  A file
+    /// that cannot be written is the error that ends the request, as the
+    /// reference's uncaught `OSError`.
     fn attempt(
         &self,
         key: &Key,
@@ -296,11 +303,13 @@ impl RequestJournal {
                 Value::Str(String::from_utf8_lossy(&record.body).into_owned())
             },
         );
-        let attempt_file = key.attempt(number);
-        write_json(&attempt_file, &value).map_err(|error| unwritable(&attempt_file, &error))?;
+        write_json(&key.attempt(number), &value)?;
         progress.status = record.status;
         progress.failure = record.error.as_ref().map(class_name);
-        if record.status != Some(200) {
+        // The record is for a 200 whose body arrived intact, as
+        // `model_api.py:82-85` reads `raw`; an attempt that ended with an
+        // error keeps its file only.
+        if record.status != Some(200) || record.error.is_some() {
             return Ok(());
         }
         let body = String::from_utf8_lossy(&record.body);
@@ -310,11 +319,11 @@ impl RequestJournal {
         value.insert("endpoint", Value::Str(self.transport.endpoint().to_owned()));
         value.insert("request", payload.to_value());
         value.insert("raw_response", Value::Str(body.into_owned()));
-        write_json(&path, &value).map_err(|error| unwritable(&path, &error))?;
+        write_json(&path, &value)?;
         match stored {
             Some(stored) => {
                 value.insert("response", native(&stored));
-                write_json(&path, &value).map_err(|error| unwritable(&path, &error))?;
+                write_json(&path, &value)?;
                 progress.stored = Some(stored);
             }
             None => log::error!(
@@ -379,8 +388,13 @@ impl Transport for RequestJournal {
                 }))
             }
             Err(error) => {
-                // `model_api.py:93-97` follows an attempt it wrote: a 200 whose body was no response raised its `ValueError` before (`:86-89`), and a body that is not UTF-8 ended the request with nothing written.
-                if progress.status != Some(200) && !unwritten {
+                // `model_api.py:93-97` follows an attempt that failed. It is
+                // not reached for an intact 200 whose body was no response:
+                // the reference raised its `ValueError` first (`:86-89`). Nor
+                // for a body that is not UTF-8, which ended the request with
+                // nothing written.
+                let intact_200 = progress.status == Some(200) && progress.failure.is_none();
+                if !intact_200 && !unwritten {
                     log::error!(
                         "{}",
                         failure(
@@ -726,33 +740,35 @@ fn unreadable(path: &Path, class: &str) -> JudgeError {
 /// `type(exc).__name__` names it (`model_api.py:52`, `:72`).
 fn io_class(error: &io::Error) -> &'static str {
     match error.kind() {
-        io::ErrorKind::NotFound => "FileNotFoundError",
         io::ErrorKind::PermissionDenied => "PermissionError",
         io::ErrorKind::IsADirectory => "IsADirectoryError",
         _ => "OSError",
     }
 }
 
-/// A file that could not be written, as the reference's uncaught `OSError`
-/// names it (`model_api.py:73-91`): the error, and the file.
+/// A directory that could not be made or a file that could not be written, as
+/// the reference's uncaught `OSError` names it (`model_api.py:16-19`,
+/// `:73-91`): the error, and the path.
 fn unwritable(path: &Path, error: &io::Error) -> JudgeError {
     journal(format!("{error}: '{}'", path.display()))
 }
 
 /// `write_json` (`model_api.py:15-20`): the directory is created, the text
 /// goes to `<name>.tmp` beside the file and is renamed over it.  A rename
-/// that fails leaves the temporary file, as the reference does.
-fn write_json(path: &Path, object: &Object) -> io::Result<()> {
-    fs::create_dir_all(
-        path.parent()
-            .expect("a journal file is under its directory"),
-    )?;
+/// that fails leaves the temporary file, as the reference does.  A step that
+/// fails is the error that ends the request, naming the directory it could
+/// not make or the file it could not write.
+fn write_json(path: &Path, object: &Object) -> Result<(), JudgeError> {
+    let directory = path
+        .parent()
+        .expect("a journal file is under its directory");
+    fs::create_dir_all(directory).map_err(|error| unwritable(directory, &error))?;
     let mut text = String::new();
     write_object(object, 0, &mut text);
     text.push('\n');
     let temporary = path.with_extension("tmp");
-    fs::write(&temporary, text)?;
-    fs::rename(&temporary, path)
+    fs::write(&temporary, text).map_err(|error| unwritable(path, &error))?;
+    fs::rename(&temporary, path).map_err(|error| unwritable(path, &error))
 }
 
 /// `json.dumps(value, ensure_ascii=False, indent=2)` without the final

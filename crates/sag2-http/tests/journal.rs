@@ -12,7 +12,7 @@ use common::{
     capture_logs, counts, logged_lines, payload, secs, Delays, MockServer, Scratch, Step,
     JUDGE_RESPONSE, KEY, PATIENCE,
 };
-use sag2::{FatalReason, JudgeError, Object, Payload, Transport, Value};
+use sag2::{FatalReason, JudgeError, Object, Payload, Transport, TransportKind, Value};
 use sag2_http::{Cancel, HttpTransport, ReplayTransport, RequestJournal, TokenUsage};
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
@@ -798,7 +798,7 @@ fn a_200_that_is_no_object_leaves_its_record_without_a_response() {
     assert!(
         !logged_lines()
             .iter()
-            .any(|line| line.contains("jev request failed: HTTP 200")),
+            .any(|line| line.contains("jev request failed: HTTP 200, None")),
         "the reference raises its ValueError and never reaches its RuntimeError: {:?}",
         logged_lines()
     );
@@ -1026,6 +1026,72 @@ fn an_attempt_the_cancel_cuts_short_leaves_no_file_and_no_record() {
 }
 
 #[test]
+fn a_200_cut_off_before_its_body_arrives_leaves_an_attempt_file_and_no_record() {
+    capture_logs();
+    let scratch = Scratch::new("cut-off");
+    let server = MockServer::start();
+    server.push(Step::truncate(200, JUDGE_RESPONSE, 10));
+    server.push(Step::respond(200, JUDGE_RESPONSE));
+    let delays = Delays::default();
+    let journal = journal(&scratch, &server, &delays);
+    let digest = digest_of(&endpoint(&server), &payload());
+    let attempt_file = format!("{digest}.attempt-0001.json");
+
+    let error = journal
+        .request(&payload())
+        .expect_err("a cut-off body is no response");
+
+    assert!(
+        matches!(
+            error,
+            JudgeError::Transport {
+                kind: TransportKind::Connection,
+                attempt: 1
+            }
+        ),
+        "{error:?}"
+    );
+    let attempt: Json = serde_json::from_str(&read(&scratch, &attempt_file)).expect("JSON");
+    assert_eq!(
+        attempt,
+        json!({"status": 200, "error": "ClientConnectionError", "seconds": attempt["seconds"].clone(), "body": null})
+    );
+    assert!(delays.take().is_empty(), "a cut-off body is not delayed");
+
+    // Nothing of the attempt but its file is kept, so the next request for the
+    // digest is sent again.
+    let after_first = files(&scratch);
+    let second = journal.request(&payload());
+    assert!(
+        second.is_ok() && after_first == [attempt_file.as_str()],
+        "the files after the cut-off attempt were {after_first:?}; the next request returned {second:?}"
+    );
+    let response = second.expect("sent again and answered intact");
+
+    assert_eq!(response.http_attempts, Some(1));
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(
+        files(&scratch),
+        [
+            attempt_file.as_str(),
+            format!("{digest}.attempt-0002.json").as_str(),
+            format!("{digest}.json").as_str(),
+        ]
+    );
+    let records = journal.records();
+    assert_eq!(records.len(), 1, "one record, accounted once");
+    assert!(!records[0].reused);
+    assert!(
+        logged(&format!(
+            "jev request failed: HTTP 200, ClientConnectionError; see {}",
+            directory(&scratch)
+        )),
+        "{:?}",
+        logged_lines()
+    );
+}
+
+#[test]
 fn attempt_files_are_numbered_after_the_ones_already_present() {
     let scratch = Scratch::new("numbering");
     let server = MockServer::start();
@@ -1076,13 +1142,6 @@ fn a_file_that_cannot_be_written_ends_the_request_at_once() {
     }
     let delays = Delays::default();
     let journal = journal(&scratch, &server, &delays);
-    let digest = digest_of(&endpoint(&server), &payload());
-    let attempt_file = scratch
-        .path()
-        .join("jev")
-        .join(format!("{digest}.attempt-0001.json"))
-        .display()
-        .to_string();
 
     let error = journal
         .request(&payload())
@@ -1097,7 +1156,13 @@ fn a_file_that_cannot_be_written_ends_the_request_at_once() {
         ),
         "{error:?}"
     );
-    assert!(error.to_string().contains(&attempt_file), "{error}");
+    // `model_api.py:16`: the reference's `mkdir` error names the directory.
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("'{}'", directory(&scratch))),
+        "{error}"
+    );
     assert_eq!(server.requests().len(), 1, "no further request is sent");
     assert!(
         delays.take().is_empty(),
