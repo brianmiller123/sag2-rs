@@ -7,7 +7,7 @@ use serde::Deserialize;
 use super::gate_c::SearchSpec;
 
 /// Generator version this verifier understands.
-pub(super) const GENERATOR_VERSION: &str = "0.8.2";
+pub(super) const GENERATOR_VERSION: &str = "0.8.3";
 
 /// Minimum interpreter the goldens may come from (design §11 divergence D5).
 pub(super) const REQUIRED_PYTHON: (u64, u64) = (3, 12);

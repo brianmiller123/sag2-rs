@@ -1,4 +1,4 @@
-//! `sag2-cli verify --gate A|B|D`: replay the golden gate cases (design §1.1,
+//! `sag2-cli verify --gate A|B|C|D`: replay the golden gate cases (design §1.1,
 //! §4.4, §5.5, §7.3).
 //!
 //! Gate A replays the retrieved hits; Gate B compares pyuca's sort keys over
@@ -135,7 +135,7 @@ pub fn verify(args: &[String]) -> ExitCode {
 
 pub fn usage() -> &'static str {
     "usage: sag2-cli verify --gate A|B|C|D --golden golden/ \
-     [--fixtures tokenizer,chunks,index,freq|sortkeys|expansion|search] [--reference <scripts>] \
+     [--fixtures tokenizer,chunks,index,freq|sortkeys|expansion|search,journal] [--reference <scripts>] \
      [--index-cache <dir>] [--index-dir <dir>] [--filter <substring>] \
      [--report report.json]"
 }

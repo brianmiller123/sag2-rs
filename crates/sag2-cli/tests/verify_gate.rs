@@ -24,7 +24,7 @@ fn reference(digest: &str) -> Value {
 
 fn write_manifest(dir: &Path, sqlite: &str, reference: Option<Value>) {
     let mut manifest = json!({
-        "generator_version": "0.8.2",
+        "generator_version": "0.8.3",
         "python": "3.12.11",
         "sqlite": sqlite,
         "jieba": "0.42.1",
@@ -175,7 +175,7 @@ fn write_index_dir_golden(root: &Path) -> (std::path::PathBuf, std::path::PathBu
     );
     fs::write(golden.join("index_dump.jsonl"), &dump).expect("index dump");
     let manifest = json!({
-        "generator_version": "0.8.2",
+        "generator_version": "0.8.3",
         "python": "3.12.11",
         "sqlite": "3.50.4",
         "jieba": "0.42.1",
@@ -841,5 +841,397 @@ fn gate_a_beyond_the_failure_cap_counts_every_case_failed() {
     eprintln!(
         "gate_a_beyond_the_failure_cap_counts_every_case_failed: {:.2} s",
         started.elapsed().as_secs_f32()
+    );
+}
+
+/// A golden under `root`: every committed entry symlinked, `manifest.json`
+/// copied.  Returns the directory and the manifest.
+fn golden_under(root: &Path) -> (std::path::PathBuf, Value) {
+    let golden = root.join("golden");
+    fs::create_dir_all(&golden).expect("golden dir");
+    for entry in fs::read_dir(GOLDEN).expect("committed golden") {
+        let entry = entry.expect("golden entry");
+        if entry.file_name() == "manifest.json" {
+            continue;
+        }
+        std::os::unix::fs::symlink(entry.path(), golden.join(entry.file_name())).expect("symlink");
+    }
+    let manifest =
+        fs::read_to_string(Path::new(GOLDEN).join("manifest.json")).expect("manifest.json");
+    (
+        golden,
+        serde_json::from_str(&manifest).expect("manifest json"),
+    )
+}
+
+/// A writable copy of the directory `from` at `to`: every file, every
+/// subdirectory.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("directory");
+    for entry in fs::read_dir(from).expect("source directory") {
+        let entry = entry.expect("directory entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy");
+        }
+    }
+}
+
+/// The lines of the committed `search.jsonl.gz`.
+fn search_lines() -> Vec<String> {
+    let compressed = fs::read(Path::new(GOLDEN).join("search.jsonl.gz")).expect("golden");
+    String::from_utf8(gunzip(&compressed))
+        .expect("UTF-8")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The C0 case at `index_workers` 1 that `--filter` selects alone and that
+/// sends the fewest payloads: the case whose index is the quickest to build.
+/// Returns its id and the digests of its payloads, in request order.
+fn quickest_case() -> (String, Vec<String>) {
+    let lines = search_lines();
+    let case = lines
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| is_sole_case(&lines, *at))
+        .map(|(_, line)| serde_json::from_str::<Value>(line).expect("a case"))
+        .filter(|case| case["fixture"] == "C0" && case["index_workers"] == 1)
+        .min_by_key(|case| case["payloads"].as_array().expect("payloads").len())
+        .expect("a C0 case at index_workers 1");
+    let digests = case["payloads_sha256"]
+        .as_array()
+        .expect("payloads_sha256")
+        .iter()
+        .map(|digest| digest.as_str().expect("a digest").to_owned())
+        .collect();
+    (
+        case["case_id"].as_str().expect("case id").to_owned(),
+        digests,
+    )
+}
+
+/// A golden under `root` whose `journal` is a writable copy of the committed
+/// one, with `alter` applied to the copy.  Returns the golden and the manifest.
+fn journal_altered(root: &Path, alter: impl FnOnce(&Path)) -> (std::path::PathBuf, Value) {
+    let (golden, manifest) = golden_under(root);
+    let journal = golden.join("journal");
+    fs::remove_file(&journal).expect("the journal symlink");
+    copy_tree(&Path::new(GOLDEN).join("journal"), &journal);
+    alter(&journal);
+    (golden, manifest)
+}
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `--fixtures journal` alone: the case replays under the committed journal,
+/// the search pass does not run, and the report names the case with its
+/// `requests` and `hits`.
+#[test]
+fn gate_c_journal_alone_runs_only_the_replay() {
+    let started = Instant::now();
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (golden, manifest) = golden_under(temp.path());
+    let (case_id, digests) = quickest_case();
+    let requests = digests.len();
+
+    let (output, report) = run_gate(
+        temp.path(),
+        "C",
+        &golden,
+        manifest,
+        &["--fixtures", "journal", "--filter", &case_id],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout_of(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains(&format!(
+            "gate C (journal): 1 cases, {requests}/{requests} hits"
+        )),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("; C-1 "), "the search pass ran: {stdout}");
+    let gate = &report["gates"]["C"];
+    assert_eq!(
+        (
+            gate["cases"].as_u64(),
+            gate["passed"].as_u64(),
+            gate["failed"].as_u64()
+        ),
+        (Some(1), Some(1), Some(0)),
+        "{report}"
+    );
+    assert!(
+        gate["subchecks"].is_null(),
+        "the search pass is in the report: {report}"
+    );
+    let replays = gate["journal"]["replays"].as_array().expect("replays");
+    assert_eq!(replays.len(), 1, "{report}");
+    assert_eq!(
+        (
+            replays[0]["case_id"].as_str(),
+            replays[0]["requests"].as_u64(),
+            replays[0]["hits"].as_u64(),
+            replays[0]["passed"].as_bool(),
+        ),
+        (
+            Some(case_id.as_str()),
+            Some(requests as u64),
+            Some(requests as u64),
+            Some(true)
+        ),
+        "{report}"
+    );
+    eprintln!(
+        "gate_c_journal_alone_runs_only_the_replay: {:.2} s",
+        started.elapsed().as_secs_f32()
+    );
+}
+
+/// `--fixtures search,journal`: the search output is still there, the replay's
+/// summary follows it, and the report has both halves.
+#[test]
+fn gate_c_search_and_journal_runs_both_passes() {
+    let started = Instant::now();
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (golden, manifest) = golden_under(temp.path());
+    let (case_id, digests) = quickest_case();
+    let requests = digests.len();
+
+    let (output, report) = run_gate(
+        temp.path(),
+        "C",
+        &golden,
+        manifest,
+        &["--fixtures", "search,journal", "--filter", &case_id],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        stdout_of(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains(&format!(
+            "gate C: 1 cases, 1 passed, 0 failed; C-1 1/1 cases, {requests}/{requests} \
+             payload bytes, {requests}/{requests} digests; C-2 1/1 cases"
+        )),
+        "{stdout}"
+    );
+    let search_summary = stdout.find("gate C: 1 cases").expect("the search summary");
+    let replay_summary = stdout.find("gate C (journal)").expect("the replay summary");
+    assert!(search_summary < replay_summary, "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "gate C (journal): 1 cases, {requests}/{requests} hits"
+        )),
+        "{stdout}"
+    );
+    let gate = &report["gates"]["C"];
+    assert_eq!(gate["subchecks"]["c1_payloads"]["passed"].as_u64(), Some(1));
+    assert_eq!(gate["payloads"].as_u64(), Some(requests as u64));
+    assert_eq!(
+        (
+            gate["journal"]["requests"].as_u64(),
+            gate["journal"]["hits"].as_u64()
+        ),
+        (Some(requests as u64), Some(requests as u64)),
+        "{report}"
+    );
+    eprintln!(
+        "gate_c_search_and_journal_runs_both_passes: {:.2} s",
+        started.elapsed().as_secs_f32()
+    );
+}
+
+/// A record the journal does not hold: the port sends a payload the reference
+/// never answered.  That is a data gap, not a comparison - exit 3, the digest
+/// in the output and in `unsupported`.
+#[test]
+fn gate_c_journal_exits_three_naming_the_absent_digest() {
+    let started = Instant::now();
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (case_id, digests) = quickest_case();
+    let absent = format!("jev/{}.json", digests[0]);
+    let (golden, manifest) = journal_altered(temp.path(), |journal| {
+        fs::remove_file(journal.join(&absent)).expect("the record");
+    });
+
+    let (output, report) = run_gate(
+        temp.path(),
+        "C",
+        &golden,
+        manifest,
+        &["--fixtures", "journal", "--filter", &case_id],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout_of(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains("gate C (journal): 1 cases, 0/1 hits, 0 passed, 1 failed"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(&digests[0]), "{stdout}");
+    assert!(unsupported(&report).contains(&digests[0]), "{report}");
+    let replay = &report["gates"]["C"]["journal"]["replays"][0];
+    assert_eq!(
+        (
+            replay["requests"].as_u64(),
+            replay["hits"].as_u64(),
+            replay["passed"].as_bool()
+        ),
+        (Some(1), Some(0), Some(false)),
+        "{report}"
+    );
+    eprintln!(
+        "gate_c_journal_exits_three_naming_the_absent_digest: {:.2} s",
+        started.elapsed().as_secs_f32()
+    );
+}
+
+/// A record that answers differently from the oracle: every payload is found
+/// and the replayed result fails C-2, under the record's digest.
+#[test]
+fn gate_c_journal_exits_two_when_a_record_answers_differently() {
+    let started = Instant::now();
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (case_id, digests) = quickest_case();
+    // The last payload scores the final round: no later payload depends on
+    // its answers, so a change there cannot turn into a miss.
+    let record = format!("jev/{}.json", digests[digests.len() - 1]);
+    let (golden, manifest) = journal_altered(temp.path(), |journal| {
+        let path = journal.join(&record);
+        let mut record: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("record")).expect("record");
+        let answers = record["response"]["answers"]
+            .as_object_mut()
+            .expect("answers");
+        let best = answers
+            .iter()
+            .max_by(|(_, a), (_, b)| {
+                a["noul"]
+                    .as_f64()
+                    .expect("noul")
+                    .total_cmp(&b["noul"].as_f64().expect("noul"))
+            })
+            .map(|(key, _)| key.clone())
+            .expect("an answer");
+        answers[best.as_str()]["noul"] = json!(0.0);
+        // `response` is the body `raw_response` was parsed from; keep it so.
+        record["raw_response"] = json!(serde_json::to_string(&record["response"]).expect("body"));
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&record).expect("record"),
+        )
+        .expect("record");
+    });
+    let requests = digests.len();
+
+    let (output, report) = run_gate(
+        temp.path(),
+        "C",
+        &golden,
+        manifest,
+        &["--fixtures", "journal", "--filter", &case_id],
+    );
+
+    assert_exit_two(&output);
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains(&format!(
+            "gate C (journal): 1 cases, {requests}/{requests} hits, 0 passed, 1 failed"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&digests[digests.len() - 1]),
+        "the divergence line names the record: {stdout}"
+    );
+    let failures = report["failures"].as_array().expect("failures");
+    assert!(!failures.is_empty(), "{report}");
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure["case_id"] == json!(case_id)
+                && failure["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("journal:result."))),
+        "{report}"
+    );
+    eprintln!(
+        "gate_c_journal_exits_two_when_a_record_answers_differently: {:.2} s",
+        started.elapsed().as_secs_f32()
+    );
+}
+
+/// `journal` requested and nothing to replay: a data gap (exit 3) naming the
+/// directory, whether it is absent or empty, alone or after `search`.
+#[test]
+fn gate_c_journal_without_records_exits_three() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (golden, manifest) = golden_under(temp.path());
+    fs::remove_file(golden.join("journal")).expect("the journal symlink");
+    let journal = golden.join("journal").join("jev");
+    fs::create_dir_all(&journal).expect("an empty journal directory");
+    for fixtures in ["journal", "search,journal"] {
+        let (output, report) = run_gate(
+            temp.path(),
+            "C",
+            &golden,
+            manifest.clone(),
+            &["--fixtures", fixtures],
+        );
+
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "{fixtures}: stdout: {}\nstderr: {}",
+            stdout_of(&output),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            unsupported(&report).contains("journal directory"),
+            "{fixtures}: {report}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&journal.display().to_string()),
+            "{fixtures}: the directory is not named: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    fs::remove_dir(&journal).expect("the empty journal directory");
+    fs::remove_dir(golden.join("journal")).expect("the journal directory");
+    let (output, report) = run_gate(
+        temp.path(),
+        "C",
+        &golden,
+        manifest,
+        &["--fixtures", "journal"],
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", stdout_of(&output));
+    assert!(
+        unsupported(&report).contains("journal directory"),
+        "{report}"
     );
 }

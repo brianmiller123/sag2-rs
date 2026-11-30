@@ -1,15 +1,35 @@
-//! Gate C (search, design §1.3).
+//! Gate C (search, design §1.3) and its two fixtures.
+//!
+//! `search`: every case of `search.jsonl.gz` runs under `BatchedJudge<OracleJudge>`
+//! and is compared as design §1.3 requires - the request payload bytes (C-1)
+//! and the result object (C-2).
+//!
+//! `journal`: the same cases run again under `BatchedJudge<ReplayTransport>` over
+//! `golden/journal`, each under its own `endpoint`.  Every payload the port
+//! sends must find its record (`hits == requests`), its bytes must be the
+//! golden's (C-1's comparator) and the replayed result must equal the golden
+//! (C-2's comparator).  The committed journal's answers are oracle-derived,
+//! not a provider's (design §7.2, decision record of 2026-11-24).  A miss
+//! (`JudgeError::DataGap`) is a data gap - exit 3, the digest named: the port
+//! sent a payload the reference never sent.  Any other error of the replay
+//! fails the case (exit 2) with the error's text; a missing or empty journal
+//! directory is a data gap (exit 3), named in the output.  `--fixtures journal`
+//! alone runs only the replay; `--fixtures search,journal` runs both passes
+//! and leaves the search output unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 use sag2_index::{CorpusIndex, Profile};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::preflight::{preflight, verify_manifest_files, SQLITE_ALLOWLIST};
-use super::report::{failures_empty, push_gate_failure, write_report, Failure, GateFailures};
+use super::report::{
+    failures_empty, push_gate_failure, write_report, Failure, GateFailures, MAX_FAILURES,
+};
 use super::values::{compare_json_exact, display_text, gunzip, hex_bits, sha256_hex};
 use super::Options;
 
@@ -506,14 +526,7 @@ fn compare_payloads(
             );
         }
         if let Some(expected_digest) = case.payloads_sha256.get(index) {
-            let mut input = String::from("[");
-            input.push_str(&sag2_json::compact_json(&sag2_json::Value::Str(
-                case.endpoint.clone(),
-            )));
-            input.push(',');
-            input.push_str(&String::from_utf8_lossy(actual));
-            input.push(']');
-            let digest = sha256_hex(input.as_bytes());
+            let digest = payload_digest(&case.endpoint, actual);
             if &digest == expected_digest {
                 digests_equal += 1;
             } else {
@@ -529,6 +542,252 @@ fn compare_payloads(
         }
     }
     (compared, equal, digests_equal, diffs)
+}
+
+/// `sha256(compact_json([endpoint, payload]))` (`model_api.py:48`): the
+/// journal's key of `payload` posted to `endpoint`.
+fn payload_digest(endpoint: &str, payload: &[u8]) -> String {
+    let mut input = String::from("[");
+    input.push_str(&sag2_json::compact_json(&sag2_json::Value::Str(
+        endpoint.to_owned(),
+    )));
+    input.push(',');
+    input.push_str(&String::from_utf8_lossy(payload));
+    input.push(']');
+    sha256_hex(input.as_bytes())
+}
+
+/// The options a case's search runs with, in both passes.
+fn search_options(case: &SearchCase) -> sag2::SearchOptions {
+    sag2::SearchOptions {
+        candidate_k: case.options.candidate_k,
+        seed_k: case.options.seed_k,
+        max_hops: case.options.max_hops,
+        expansion_term_limit: case.options.expansion_term_limit,
+        context: case.context.as_ref().map(search_context),
+        query_mode: sag2::QueryMode::Lexical,
+    }
+}
+
+/// The golden's C-2 half of a case: everything but the payloads.
+fn expected_result(case: &SearchCase) -> serde_json::Value {
+    serde_json::json!({
+        "ranked_ids": case.ranked_ids,
+        "ranked_scores_bits": case.ranked_scores_bits,
+        "baseline_ids": case.baseline_ids,
+        "ranked_candidates": case.ranked_candidates,
+        "trace": case.trace,
+        "jev_usage": case.jev_usage,
+        "algorithm": case.algorithm,
+    })
+}
+
+/// How many record files `directory` holds; none when it does not exist.
+fn journal_record_count(directory: &Path) -> usize {
+    fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// What one case's replay came to, for the report.
+#[derive(Serialize)]
+struct Replayed {
+    case_id: String,
+    requests: usize,
+    hits: usize,
+    passed: bool,
+}
+
+/// Gate C `journal` over the selected cases: every case's counts, the totals
+/// of the summary line and the report, one line per divergence and the data
+/// gaps, which end the run with exit 3.
+#[derive(Default)]
+struct Replay {
+    cases: Vec<Replayed>,
+    requests: usize,
+    hits: usize,
+    payloads: usize,
+    bytes_equal: usize,
+    digests_equal: usize,
+    c1_passed: usize,
+    c2_passed: usize,
+    fixtures: BTreeMap<String, (usize, usize)>,
+    divergences: Vec<String>,
+    unsupported: Vec<String>,
+}
+
+impl Replay {
+    fn passed(&self) -> usize {
+        self.fixtures.values().map(|(_, passed)| passed).sum()
+    }
+
+    /// The report's `journal` section.
+    fn report(&self) -> serde_json::Value {
+        let cases = self.cases.len();
+        let passed = self.passed();
+        serde_json::json!({
+            "cases": cases,
+            "passed": passed,
+            "failed": cases - passed,
+            "requests": self.requests,
+            "hits": self.hits,
+            "payloads": self.payloads,
+            "payload_bytes_equal": self.bytes_equal,
+            "payload_digests_equal": self.digests_equal,
+            "subchecks": {
+                "c1_payloads": {"cases": cases, "passed": self.c1_passed},
+                "c2_result": {"cases": cases, "passed": self.c2_passed},
+            },
+            "fixtures": self.fixtures.iter().map(|(fixture, (total, passed))| {
+                serde_json::json!({"fixture": fixture, "cases": total, "passed": passed})
+            }).collect::<Vec<_>>(),
+            "replays": self.cases,
+        })
+    }
+}
+
+/// [`sag2_http::ReplayTransport`] counts its requests and its hits but keeps
+/// no payload.  This hands every payload on and keeps its bytes, so the
+/// replay is compared with the golden exactly as the search pass is (C-1's
+/// comparator).
+struct Recording<T> {
+    inner: T,
+    sent: Mutex<Vec<Vec<u8>>>,
+}
+
+impl<T> Recording<T> {
+    fn payloads(&self) -> Vec<Vec<u8>> {
+        self.sent
+            .lock()
+            .expect("the payload log is not poisoned")
+            .clone()
+    }
+}
+
+impl<T: sag2::Transport> sag2::Transport for Recording<T> {
+    fn request(&self, payload: &sag2::Payload) -> Result<sag2::Response, sag2::JudgeError> {
+        self.sent
+            .lock()
+            .expect("the payload log is not poisoned")
+            .push(payload.to_bytes());
+        self.inner.request(payload)
+    }
+}
+
+/// The digests of the payloads sent to `endpoint`, as a bracketed list.
+fn digest_list(endpoint: &str, sent: &[Vec<u8>]) -> String {
+    let digests: Vec<String> = sent
+        .iter()
+        .map(|payload| payload_digest(endpoint, payload))
+        .collect();
+    format!("[{}]", digests.join(", "))
+}
+
+/// Gate C `journal`: every selected case's search again, under `BatchedJudge`
+/// over the records of `directory` (`golden/journal/jev`) and the case's own
+/// `endpoint`.  A miss is a data gap for `unsupported` - the port sent a
+/// payload the reference never sent; any other error fails the case with the
+/// error's text; a replayed search is compared with C-1's and C-2's
+/// comparators, the failures' paths under `journal:`.
+fn replay_cases(
+    cases: &[&SearchCase],
+    indexes: &BTreeMap<(String, usize), CorpusIndex>,
+    directory: &Path,
+    failures: &mut Vec<Failure>,
+) -> Result<Replay, String> {
+    let mut pass = Replay::default();
+    for case in cases {
+        let index = indexes
+            .get(&(case.fixture.clone(), case.index_workers))
+            .ok_or_else(|| format!("{}: its index was not built", case.case_id))?;
+        let judge = sag2::BatchedJudge::new(Recording {
+            inner: sag2_http::ReplayTransport::new(directory, &case.endpoint),
+            sent: Mutex::new(Vec::new()),
+        });
+        let result = sag2::search(index, &judge, &case.query, &search_options(case));
+        let transport = judge.transport();
+        let (requests, hits) = (transport.inner.requests(), transport.inner.hits());
+        let sent = transport.payloads();
+        let mut divergence = None;
+        match result {
+            Ok(result) => {
+                let mut found = Vec::new();
+                let (compared, equal, digests, c1_diffs) =
+                    compare_payloads(case, &sent, &mut found);
+                pass.payloads += compared;
+                pass.bytes_equal += equal;
+                pass.digests_equal += digests;
+                pass.c1_passed += usize::from(c1_diffs == 0);
+                let mut gate = GateFailures::new(&mut found);
+                compare_json_exact(
+                    &case.case_id,
+                    "result",
+                    &expected_result(case),
+                    &search_result_value(&result),
+                    &mut gate,
+                );
+                pass.c2_passed += usize::from(gate.diffs == 0);
+                let diffs = c1_diffs + gate.diffs;
+                if diffs > 0 {
+                    divergence = Some(format!(
+                        "{}: {diffs} difference(s) from the golden under the records {}",
+                        case.case_id,
+                        digest_list(&case.endpoint, &sent)
+                    ));
+                }
+                for mut failure in found {
+                    failure.path = format!("journal:{}", failure.path);
+                    if failures.len() < MAX_FAILURES {
+                        failures.push(failure);
+                    }
+                }
+            }
+            Err(error) => match error {
+                sag2::SearchError::Judge(sag2::JudgeError::DataGap { .. }) => {
+                    pass.unsupported.push(format!("{}: {error}", case.case_id));
+                    divergence = Some(format!(
+                        "{}: {error}; the port sent a payload the reference never sent",
+                        case.case_id
+                    ));
+                }
+                error => {
+                    divergence = Some(format!(
+                        "{}: the replayed search failed: {error}",
+                        case.case_id
+                    ));
+                    push_gate_failure(
+                        failures,
+                        &case.case_id,
+                        "journal",
+                        "hits == requests, then a search equal to the golden",
+                        error.to_string(),
+                    );
+                }
+            },
+        }
+        let entry = pass
+            .fixtures
+            .entry(format!("{} w{}", case.fixture, case.index_workers))
+            .or_insert((0, 0));
+        entry.0 += 1;
+        let passed = divergence.is_none();
+        entry.1 += usize::from(passed);
+        pass.requests += requests;
+        pass.hits += hits;
+        pass.cases.push(Replayed {
+            case_id: case.case_id.clone(),
+            requests,
+            hits,
+            passed,
+        });
+        pass.divergences.extend(divergence);
+    }
+    Ok(pass)
 }
 
 /// Gate C `search`: replay `search_sag2` under `OracleJudge` and compare both
@@ -581,31 +840,51 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
         }
     }
 
+    // `journal` names the replay pass; the other fixtures select the cases the
+    // search pass runs on - all of them when `journal` is the only one named.
+    let with_replay = options
+        .fixtures
+        .as_ref()
+        .is_some_and(|fixtures| fixtures.iter().any(|fixture| fixture == "journal"));
     let selected: Vec<&SearchCase> = match &options.fixtures {
         None => cases.iter().collect(),
         Some(fixtures) => {
             for fixture in fixtures {
-                if !matches!(fixture.as_str(), "search" | "C0" | "C3" | "C4")
+                if fixture != "journal"
+                    && !matches!(fixture.as_str(), "search" | "C0" | "C3" | "C4")
                     && !fixture.starts_with("w")
                 {
                     return Err(format!(
                         "gate C fixture {fixture} is not implemented; the search section \
-                         covers C0, C3 and C4"
+                         covers search, journal, C0, C3 and C4"
                     ));
                 }
             }
-            cases
+            let selectors: Vec<&str> = fixtures
                 .iter()
-                .filter(|case| {
-                    fixtures.iter().any(|fixture| {
-                        fixture == "search"
-                            || fixture == &case.fixture
-                            || fixture == &format!("w{}", case.index_workers)
+                .map(String::as_str)
+                .filter(|fixture| *fixture != "journal")
+                .collect();
+            if selectors.is_empty() {
+                cases.iter().collect()
+            } else {
+                cases
+                    .iter()
+                    .filter(|case| {
+                        let workers = format!("w{}", case.index_workers);
+                        selectors.iter().any(|fixture| {
+                            *fixture == "search" || *fixture == case.fixture || *fixture == workers
+                        })
                     })
-                })
-                .collect()
+                    .collect()
+            }
         }
     };
+    // The search pass runs unless `journal` is the only fixture named.
+    let with_search = options
+        .fixtures
+        .as_ref()
+        .is_none_or(|fixtures| fixtures.iter().any(|fixture| fixture != "journal"));
     let selected: Vec<&SearchCase> = match &options.filter {
         None => selected,
         Some(filter) => selected
@@ -613,6 +892,16 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
             .filter(|case| case.case_id.contains(filter.as_str()))
             .collect(),
     };
+    // `ReplayTransport` reads `<journal>/jev/<digest>.json`.
+    let journal = options.golden.join("journal");
+    let journal_records = journal.join("jev");
+    if with_replay && journal_record_count(&journal_records) == 0 {
+        return Err(format!(
+            "data gap: the journal directory {} is missing or holds no record; nothing to \
+             replay",
+            journal_records.display()
+        ));
+    }
     if selected.is_empty() {
         return Err(format!(
             "no Gate C cases selected from {}",
@@ -700,19 +989,17 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
     let mut digests_equal = 0_usize;
     let mut c1_passed = 0_usize;
     let mut c2_passed = 0_usize;
-    for case in &selected {
+    let search_cases: Vec<&SearchCase> = if with_search {
+        selected.clone()
+    } else {
+        Vec::new()
+    };
+    for case in &search_cases {
         let index = indexes
             .get(&(case.fixture.clone(), case.index_workers))
             .ok_or_else(|| format!("{}: its index was not built", case.case_id))?;
         let judge = sag2::BatchedJudge::new(sag2::OracleJudge::new());
-        let options = sag2::SearchOptions {
-            candidate_k: case.options.candidate_k,
-            seed_k: case.options.seed_k,
-            max_hops: case.options.max_hops,
-            expansion_term_limit: case.options.expansion_term_limit,
-            context: case.context.as_ref().map(search_context),
-            query_mode: sag2::QueryMode::Lexical,
-        };
+        let options = search_options(case);
         let result = match sag2::search(index, &judge, &case.query, &options) {
             Ok(result) => result,
             Err(error) => {
@@ -738,15 +1025,7 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
         if c1_diffs == 0 {
             c1_passed += 1;
         }
-        let expected = serde_json::json!({
-            "ranked_ids": case.ranked_ids,
-            "ranked_scores_bits": case.ranked_scores_bits,
-            "baseline_ids": case.baseline_ids,
-            "ranked_candidates": case.ranked_candidates,
-            "trace": case.trace,
-            "jev_usage": case.jev_usage,
-            "algorithm": case.algorithm,
-        });
+        let expected = expected_result(case);
         let actual = search_result_value(&result);
         let mut gate = GateFailures::new(&mut failures);
         compare_json_exact(&case.case_id, "result", &expected, &actual, &mut gate);
@@ -764,41 +1043,98 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
     }
 
     let passed: usize = per_fixture.values().map(|(_, passed)| passed).sum();
-    println!(
-        "{:<12} {:>7} {:>7} {:>7}",
-        "fixture", "cases", "passed", "failed"
-    );
-    for (fixture, (total, passed)) in &per_fixture {
+    if with_search {
         println!(
             "{:<12} {:>7} {:>7} {:>7}",
-            fixture,
-            total,
+            "fixture", "cases", "passed", "failed"
+        );
+        for (fixture, (total, passed)) in &per_fixture {
+            println!(
+                "{:<12} {:>7} {:>7} {:>7}",
+                fixture,
+                total,
+                passed,
+                total - passed
+            );
+        }
+        println!(
+            "gate C: {} cases, {} passed, {} failed; C-1 {}/{} cases, {}/{} payload bytes, \
+             {}/{} digests; C-2 {}/{} cases",
+            selected.len(),
             passed,
-            total - passed
+            selected.len() - passed,
+            c1_passed,
+            selected.len(),
+            payloads_equal,
+            payloads_compared,
+            digests_equal,
+            payloads_compared,
+            c2_passed,
+            selected.len()
         );
     }
-    println!(
-        "gate C: {} cases, {} passed, {} failed; C-1 {}/{} cases, {}/{} payload bytes, \
-         {}/{} digests; C-2 {}/{} cases",
-        selected.len(),
-        passed,
-        selected.len() - passed,
-        c1_passed,
-        selected.len(),
-        payloads_equal,
-        payloads_compared,
-        digests_equal,
-        payloads_compared,
-        c2_passed,
-        selected.len()
-    );
     for failure in failures.iter().take(10) {
         println!(
             "  {} {}: expected {}, got {}",
             failure.case_id, failure.path, failure.expected, failure.actual
         );
     }
+    let mut replayed: Option<Replay> = None;
+    if with_replay {
+        let pass = replay_cases(&selected, &indexes, &journal, &mut failures)?;
+        println!(
+            "gate C (journal): {} cases, {}/{} hits, {} passed, {} failed",
+            pass.cases.len(),
+            pass.hits,
+            pass.requests,
+            pass.passed(),
+            pass.cases.len() - pass.passed()
+        );
+        for divergence in &pass.divergences {
+            println!("  {divergence}");
+        }
+        replayed = Some(pass);
+    }
 
+    // Only the replay ran: the gate's own counts are the replay's.
+    let (reported, reported_passed) = match &replayed {
+        Some(pass) if !with_search => (pass.cases.len(), pass.passed()),
+        _ => (selected.len(), passed),
+    };
+    let mut gate = serde_json::json!({
+        "cases": reported,
+        "passed": reported_passed,
+        "failed": reported - reported_passed,
+    });
+    if with_search {
+        gate["payloads"] = serde_json::json!(payloads_compared);
+        gate["payload_bytes_equal"] = serde_json::json!(payloads_equal);
+        gate["payload_digests_equal"] = serde_json::json!(digests_equal);
+        gate["subchecks"] = serde_json::json!({
+            "c1_payloads": {"cases": selected.len(), "passed": c1_passed},
+            "c2_result": {"cases": selected.len(), "passed": c2_passed},
+        });
+        gate["fixtures"] = serde_json::json!(per_fixture
+            .iter()
+            .map(|(fixture, (total, passed))| {
+                serde_json::json!({"fixture": fixture, "cases": total, "passed": passed})
+            })
+            .collect::<Vec<_>>());
+        gate["index_workers"] = serde_json::json!(indexes
+            .keys()
+            .map(|(fixture, workers)| {
+                serde_json::json!({"fixture": fixture, "index_workers": workers})
+            })
+            .collect::<Vec<_>>());
+    }
+    if let Some(pass) = &replayed {
+        gate["journal"] = pass.report();
+    }
+    // A miss in the journal: the data cannot be used (exit 3), not compared.
+    let unsupported: &[String] = match &replayed {
+        Some(pass) => &pass.unsupported,
+        None => &[],
+    };
     let report = serde_json::json!({
         "golden": {
             "dir": options.golden.display().to_string(),
@@ -819,33 +1155,18 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
             "tiktoken": "o200k_base",
         },
         "tolerances": {"level": "S", "f64": "bits", "ids": "exact"},
-        "gates": {"C": {
-            "cases": selected.len(),
-            "passed": passed,
-            "failed": selected.len() - passed,
-            "payloads": payloads_compared,
-            "payload_bytes_equal": payloads_equal,
-            "payload_digests_equal": digests_equal,
-            "subchecks": {
-                "c1_payloads": {"cases": selected.len(), "passed": c1_passed},
-                "c2_result": {"cases": selected.len(), "passed": c2_passed},
-            },
-            "fixtures": per_fixture.iter().map(|(fixture, (total, passed))| {
-                serde_json::json!({"fixture": fixture, "cases": total, "passed": passed})
-            }).collect::<Vec<_>>(),
-            "index_workers": indexes.keys().map(|(fixture, workers)| {
-                serde_json::json!({"fixture": fixture, "index_workers": workers})
-            }).collect::<Vec<_>>(),
-        }},
+        "gates": {"C": gate},
         "excluded_fields": ["elapsed_ms"],
         "excluded_checks": ["db_physical_bytes"],
         "failures": failures,
         "ulp_flips": [],
-        "unsupported": [],
+        "unsupported": unsupported,
     });
     write_report(&options.report, &report);
 
-    Ok(if failures_empty(&report) {
+    Ok(if !unsupported.is_empty() {
+        ExitCode::from(3)
+    } else if failures_empty(&report) {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(2)
@@ -856,7 +1177,7 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
 mod tests {
     use super::*;
     use crate::verify::support::{
-        assert_failures, committed_manifest, committed_options, recorded, Seeded,
+        assert_failures, committed_manifest, committed_options, opened, recorded, Seeded,
     };
 
     /// The first `"key":"value"` pair of a compact JSON object: the key and
@@ -1063,5 +1384,56 @@ mod tests {
             assert_failures(&failures, &wanted.failures, name);
             assert_eq!(counts, counts_wanted, "{name}: counts");
         }
+    }
+
+    /// The large-round case (audit finding 009): the reference's own search
+    /// sends two requests in one judge round, and the port sends the same two.
+    /// Pinned on the committed golden's case and on what `OracleJudge`
+    /// receives for it on the committed C3 index.
+    #[test]
+    fn the_large_round_case_sends_two_requests_in_one_round() {
+        let options = committed_options(tempfile::tempdir().expect("temp dir").path());
+        let spec = committed_manifest().search.expect("the search section");
+        let cases = read_search_cases(&options, &spec).expect("the search cases");
+        let rounds = |case: &SearchCase| {
+            case.trace
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| entry["stage"] == "jev")
+                .count()
+        };
+        let splitting: Vec<&SearchCase> = cases
+            .iter()
+            .filter(|case| case.payloads.len() > rounds(case))
+            .collect();
+        assert_eq!(
+            splitting.len(),
+            1,
+            "the golden holds {} cases with more payloads than judge rounds: {:?}",
+            splitting.len(),
+            splitting
+                .iter()
+                .map(|case| &case.case_id)
+                .collect::<Vec<_>>()
+        );
+        let case = splitting[0];
+        let rounds = rounds(case);
+        assert_eq!(case.jev_usage["requests"].as_u64(), Some(rounds as u64 + 1));
+
+        let (_directory, index) = opened(&case.fixture);
+        let judge = sag2::BatchedJudge::new(sag2::OracleJudge::new());
+        sag2::search(&index, &judge, &case.query, &search_options(case)).expect("search");
+        let sent = judge.transport().payloads();
+        assert_eq!(sent.len(), case.payloads.len(), "{}", case.case_id);
+        // Every batch of a round carries the round's state: one state per round.
+        let states: BTreeSet<String> = sent
+            .iter()
+            .map(|payload| {
+                let value: serde_json::Value = serde_json::from_slice(payload).expect("a payload");
+                value["state"].as_str().expect("the state").to_owned()
+            })
+            .collect();
+        assert_eq!(states.len(), rounds, "{}", case.case_id);
     }
 }
