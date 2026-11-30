@@ -1,4 +1,4 @@
-# Read by `cargo deny --locked check advisories licenses`, the `supply-chain` job's check.
+# Read by `cargo deny --locked check advisories licenses sources`, the `supply-chain` job's check.
 
 [graph]
 # Optional dependencies are dependencies too: check every feature a workspace crate can enable.
@@ -9,6 +9,8 @@ version = 2
 yanked = "deny"
 # An unmaintained advisory is an error only for a crate a workspace crate depends on directly.
 unmaintained = "workspace"
+# An `ignore` entry whose advisory no longer applies is an error: a stale entry fails the job instead of lingering.
+unused-ignored-advisory = "deny"
 # 2026-11-26: review when the reference moves to SQLite ≥ 3.54.
 ignore = [
     { id = "RUSTSEC-2026-0459", reason = "Bundled SQLite 3.50.2 is pinned to the reference's version for byte-certification: design §2.3 rule 4 requires crates/sag2-rank-sys/vendor/sqlite3.h to be the same version as the bundled amalgamation.  The fix needs rusqlite 0.41 and SQLite ≥ 3.54 (rusqlite 0.41 also needs Rust 1.89, above MSRV 1.88), a certification change outside this plan.  Review when the reference moves to SQLite ≥ 3.54." },
@@ -17,26 +19,24 @@ ignore = [
 [licenses]
 version = 2
 confidence-threshold = 0.8
-# Exactly the licences the dependency graph carries (`cargo deny --all-features list` on this
-# lockfile), each with a crate that carries it.
+# Exactly the licences the check needs on this lockfile, each with a crate that needs it, meaning one that
+# offers no other licence in this list (`cargo deny list` prints every licence the graph carries, the
+# branches an OR expression makes optional included).
 allow = [
-    "0BSD",                            # adler2
-    "Apache-2.0",                      # anyhow
-    "Apache-2.0 WITH LLVM-exception",  # rustix, linux-raw-sys
+    "Apache-2.0",                      # include-flate, nlpo3
     "BSD-2-Clause",                    # cedarwood, zstd-sys
-    "BSD-3-Clause",                    # zstd, zstd-safe, zstd-sys, encoding_rs
-    "BSL-1.0",                         # ryu
-    # r-efi is the only crate offering it: `MIT OR Apache-2.0 OR LGPL-2.1-or-later`.
-    "LGPL-2.1-or-later",               # r-efi
-    "MIT",                             # memchr
-    "Unicode-3.0",                     # unicode-ident, icu_normalizer
-    "Unlicense",                       # aho-corasick, byteorder, csv
-    "Zlib",                            # adler32, miniz_oxide
+    "BSD-3-Clause",                    # encoding_rs, subtle, zstd, zstd-safe, zstd-sys
+    "CDLA-Permissive-2.0",             # webpki-roots
+    "ISC",                             # ring, rustls-webpki, untrusted
+    "MIT",                             # bytes
+    "Unicode-3.0",                     # icu_normalizer, unicode-ident
+    "Zlib",                            # adler32, foldhash
 ]
 
 [sources]
 # crates.io is the only registry in Cargo.lock.  A registry configured on a developer's machine
 # replaces it locally and does not appear there.
+# No package comes from a git source, so none is allowed.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
