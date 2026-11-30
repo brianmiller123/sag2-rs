@@ -10,8 +10,10 @@
 //! rule byte for byte.
 //!
 //! Thai is the word-level profile that needs no external data; Arabic is the
-//! character-level control.  The Japanese dictionary test is `#[ignore]`d
-//! because it needs a real ipadic in `SAG2_DICT_DIR`.
+//! character-level control.  The Japanese dictionary test runs by default: it
+//! builds `sag2-core`'s tiny `ipadic-mini` at run time
+//! (`crates/sag2-core/tests/support/ipadic_mini.rs`); no dictionary is
+//! downloaded or configured.
 
 use std::collections::BTreeSet;
 
