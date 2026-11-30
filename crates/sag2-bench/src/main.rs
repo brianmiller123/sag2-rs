@@ -94,6 +94,7 @@ pub(crate) enum Failure {
 }
 
 fn main() -> ExitCode {
+    sag2::init_logging();
     match dispatch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Usage(message)) => {
