@@ -351,6 +351,6 @@ jobs:
         with:
           tool: cargo-deny@0.22.1
       # The policy is deny.toml: RustSec advisories, and the licences the graph may carry.
-      - run: cargo deny --locked check advisories licenses
+      - run: cargo deny --locked check advisories licenses sources
       # THIRD_PARTY.md is generated, so a dependency change that did not regenerate it fails here.
       - run: python3 tools/ci/third_party.py --check
