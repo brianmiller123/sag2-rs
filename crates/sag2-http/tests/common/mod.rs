@@ -66,6 +66,69 @@ fn record(delays: &Mutex<Vec<Duration>>, delay: Duration) -> Result<(), JudgeErr
     Ok(())
 }
 
+/// A directory under the system temp dir, unique to the test that made it
+/// and removed when dropped.
+pub struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    /// Creates it, named after `tag`.
+    pub fn new(tag: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "sag2-http-{}-{tag}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).expect("a scratch directory");
+        Self(path)
+    }
+
+    /// The directory itself.
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Keeps every line the test binary logs from now on.  Call it before the
+/// code under test runs; `logged_lines` reads what was kept.  The tests of a
+/// binary run in parallel, so a test picks its lines out by its own paths.
+pub fn capture_logs() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    struct Capture;
+    static CAPTURE: Capture = Capture;
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            LOGGED
+                .lock()
+                .expect("the logged lines")
+                .push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+    INSTALL.call_once(|| {
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+}
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Every line logged since the binary started keeping them, oldest first.
+pub fn logged_lines() -> Vec<String> {
+    LOGGED.lock().expect("the logged lines").clone()
+}
+
 /// The counts of a `failed_attempts` object, in order.
 pub fn counts(failures: &Object) -> Vec<(String, i64)> {
     failures
@@ -109,12 +172,12 @@ impl Request {
 /// What the server does with one connection.
 #[derive(Debug, Clone)]
 pub enum Step {
-    /// Answer with `status` and `body`, `Content-Type: application/json`
-    /// unless `headers` sets one.
+    /// Answer with `status` and the bytes `body`, `Content-Type:
+    /// application/json` unless `headers` sets one.
     Respond {
         status: u16,
         headers: Vec<(&'static str, String)>,
-        body: String,
+        body: Vec<u8>,
     },
     /// Answer with `status` and `body`, announcing `missing` body bytes more
     /// than `body` has, then close: the client gets a cut-off body.
@@ -133,6 +196,16 @@ pub enum Step {
 impl Step {
     /// A response with `status` and `body`.
     pub fn respond(status: u16, body: impl Into<String>) -> Self {
+        Self::Respond {
+            status,
+            headers: Vec::new(),
+            body: body.into().into_bytes(),
+        }
+    }
+
+    /// A response with `status` and the bytes `body`: one that is not UTF-8
+    /// text.
+    pub fn respond_bytes(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self::Respond {
             status,
             headers: Vec::new(),
@@ -284,7 +357,7 @@ fn serve(mut stream: TcpStream, state: &State) {
             body,
             missing,
         }) => {
-            let _ = write_response(&mut stream, status, &[], &body, missing);
+            let _ = write_response(&mut stream, status, &[], body.as_bytes(), missing);
         }
         Some(Step::Close) => {}
         Some(Step::Hold) => hold(&mut stream, state),
@@ -293,7 +366,7 @@ fn serve(mut stream: TcpStream, state: &State) {
                 &mut stream,
                 UNSCHEDULED,
                 &[],
-                "the script has no step left",
+                b"the script has no step left",
                 0,
             );
         }
@@ -355,7 +428,7 @@ fn write_response(
     stream: &mut TcpStream,
     status: u16,
     headers: &[(&'static str, String)],
-    body: &str,
+    body: &[u8],
     missing: usize,
 ) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -379,7 +452,7 @@ fn write_response(
     head.push_str("Connection: close\r\n\r\n");
     stream.write_all(head.as_bytes())?;
     if !bodyless {
-        stream.write_all(body.as_bytes())?;
+        stream.write_all(body)?;
     }
     stream.flush()
 }
