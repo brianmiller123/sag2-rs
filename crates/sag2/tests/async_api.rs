@@ -7,14 +7,16 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_core::future::Future;
 use sag2::{
-    AsyncError, AsyncIndex, BatchedJudge, Candidate, CorpusIndex, Document, IndexOptions, Judge,
-    JudgeError, OracleJudge, Profile, RebuildPolicy, RoundUsage, SearchContext, SearchOptions,
+    AsyncError, AsyncIndex, BatchedJudge, Canceller, Candidate, CorpusIndex, Document,
+    IndexOptions, Judge, JudgeError, OracleJudge, Profile, RebuildPolicy, RoundUsage,
+    SearchContext, SearchOptions, SearchResult,
 };
 
 fn corpus() -> [Document<'static>; 5] {
@@ -234,6 +236,10 @@ impl Judge for PanickingJudge {
     }
 }
 
+/// A judge without a [`Judge::canceller`] — [`BlockingJudge`] here — cannot
+/// be stopped, so an aborted search keeps its permit until the judge
+/// returns.  A judge that returns a handle is stopped by the drop instead
+/// (`an_aborted_search_returns_the_permit_when_the_judge_stops`).
 #[test]
 fn an_aborted_search_holds_its_permit_until_the_judge_returns() {
     let directory = tempfile::tempdir().expect("temp dir");
@@ -315,4 +321,245 @@ fn a_panicking_judge_is_cancelled_and_releases_the_permit() {
             "a cancelled search gives its permit back"
         );
     });
+}
+
+/// The two async entry points of `search`.
+#[derive(Clone, Copy)]
+enum Entry {
+    /// [`AsyncIndex::search`], under the index's permits.
+    Method,
+    /// The free [`sag2::async_index::search`].
+    Free,
+}
+
+const ENTRIES: [Entry; 2] = [Entry::Method, Entry::Free];
+
+/// `search` through `entry`, as a caller runs it.
+async fn search_via(
+    entry: Entry,
+    index: Arc<AsyncIndex>,
+    judge: Arc<dyn Judge>,
+) -> Result<SearchResult, AsyncError> {
+    match entry {
+        Entry::Method => {
+            index
+                .search(judge, "anchor birthplace depicts", SearchOptions::default())
+                .await
+        }
+        Entry::Free => {
+            sag2::async_index::search(
+                Arc::clone(index.index()),
+                judge,
+                "anchor birthplace depicts".to_owned(),
+                SearchOptions::default(),
+            )
+            .await
+        }
+    }
+}
+
+/// Aborts `search` and returns once its future is dropped, as a caller that
+/// gave up leaves it.
+async fn abort<T: std::fmt::Debug>(search: tokio::task::JoinHandle<T>) {
+    search.abort();
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    // Awaiting the aborted task guarantees that its future is dropped.
+    let aborted = search
+        .await
+        .expect_err("an abandoned search does not complete");
+    assert!(aborted.is_cancelled(), "{aborted:?}");
+}
+
+/// A judge whose round blocks until its canceller is called or the test
+/// releases it, then ends the round the way a transport whose channel was
+/// latched does: `Err(JudgeError::Cancelled)`.  Its canceller counts its
+/// calls.
+struct StoppableJudge {
+    entered: mpsc::Sender<()>,
+    stop: mpsc::Sender<()>,
+    stopped: Mutex<mpsc::Receiver<()>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Judge for StoppableJudge {
+    fn score(
+        &self,
+        _query: &str,
+        _candidates: &[Candidate],
+        _evidence: &[Candidate],
+        _context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        let _ = self.entered.send(());
+        let _ = self.stopped.lock().expect("stop receiver").recv();
+        Err(JudgeError::Cancelled)
+    }
+
+    fn canceller(&self) -> Option<Canceller> {
+        let calls = Arc::clone(&self.calls);
+        let stop = self.stop.clone();
+        Some(Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let _ = stop.send(());
+        }))
+    }
+}
+
+/// A [`StoppableJudge`] as a test holds it: the judge, its reports of
+/// entering `score`, a release for a test that ends before the canceller was
+/// called, and how often the canceller was called.
+struct Stoppable {
+    judge: Arc<dyn Judge>,
+    entries: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Stoppable {
+    fn new() -> Self {
+        let (entered, entries) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        Stoppable {
+            judge: Arc::new(StoppableJudge {
+                entered,
+                stop: stop.clone(),
+                stopped: Mutex::new(stopped),
+                calls: Arc::clone(&calls),
+            }),
+            entries,
+            release: stop,
+            calls,
+        }
+    }
+}
+
+/// A judge whose searches complete, behind a canceller that counts its
+/// calls.
+struct CountedJudge {
+    inner: BatchedJudge<OracleJudge>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Judge for CountedJudge {
+    fn score(
+        &self,
+        query: &str,
+        candidates: &[Candidate],
+        evidence: &[Candidate],
+        context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        self.inner.score(query, candidates, evidence, context)
+    }
+
+    fn canceller(&self) -> Option<Canceller> {
+        let calls = Arc::clone(&self.calls);
+        Some(Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        }))
+    }
+}
+
+#[test]
+fn an_abandoned_search_calls_the_canceller_once() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let async_index = Arc::new(AsyncIndex::new(open_index(directory.path())));
+
+    for entry in ENTRIES {
+        let stoppable = Stoppable::new();
+        let calls = Arc::clone(&stoppable.calls);
+
+        runtime().block_on(async {
+            // Dropped however the block ends, before the runtime is.
+            let _release_on_unwind = ReleaseOnDrop(stoppable.release.clone());
+            let index = Arc::clone(&async_index);
+            let judge = Arc::clone(&stoppable.judge);
+            let search = tokio::spawn(async move { search_via(entry, index, judge).await });
+
+            wait_for(WAIT, "the judge to enter `score`", || {
+                stoppable.entries.try_recv() == Ok(())
+            })
+            .await;
+            abort(search).await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "an abandoned search calls the canceller exactly once"
+            );
+        });
+        // The runtime's shutdown waited for the judge's round to end; the
+        // handle was called no second time.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "nothing after the drop calls the canceller again"
+        );
+    }
+}
+
+#[test]
+fn an_abandoned_search_returns_the_permit_when_the_judge_stops() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let async_index = Arc::new(AsyncIndex::new(open_index(directory.path())));
+    let workers = async_index.index().query_workers();
+    let stoppable = Stoppable::new();
+
+    runtime().block_on(async {
+        // Dropped however the block ends, before the runtime is.
+        let _release_on_unwind = ReleaseOnDrop(stoppable.release.clone());
+        let index = Arc::clone(&async_index);
+        let judge = Arc::clone(&stoppable.judge);
+        let search = tokio::spawn(async move { search_via(Entry::Method, index, judge).await });
+
+        wait_for(WAIT, "the judge to enter `score`", || {
+            stoppable.entries.try_recv() == Ok(())
+        })
+        .await;
+        assert_eq!(
+            async_index.available_permits(),
+            workers - 1,
+            "a running search holds one permit"
+        );
+
+        abort(search).await;
+
+        // Nothing is released here: the judge stops once its canceller is
+        // called, so the blocking task ends.  This wait's timeout pins the
+        // permit's return; a leaked permit never satisfies it.
+        wait_for(WAIT, "the abandoned search to give its permit back", || {
+            async_index.available_permits() == workers
+        })
+        .await;
+    });
+}
+
+#[test]
+fn a_completed_search_does_not_call_the_canceller() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let async_index = Arc::new(AsyncIndex::new(open_index(directory.path())));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let judge: Arc<dyn Judge> = Arc::new(CountedJudge {
+        inner: BatchedJudge::new(OracleJudge::new()),
+        calls: Arc::clone(&calls),
+    });
+
+    runtime().block_on(async {
+        for entry in ENTRIES {
+            let result = search_via(entry, Arc::clone(&async_index), Arc::clone(&judge))
+                .await
+                .expect("the search completes");
+            assert!(!result.candidates.is_empty());
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "a completed search does not call the canceller"
+            );
+        }
+    });
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "nothing after a completed search calls the canceller"
+    );
 }
