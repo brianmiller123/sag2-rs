@@ -553,7 +553,9 @@ README under "CI determinism gate".
 ## Gate A (design §1.1)
 
 ```sh
-/tmp/refenv/bin/python tools/export_golden.py --all   # CPython >= 3.12 only
+python3.12 -m venv ../sag2-export-venv && . ../sag2-export-venv/bin/activate   # CPython >= 3.12 only
+pip install regex==2026.11.9 jieba==0.42.1 pyuca aiohttp tiktoken
+python tools/export_golden.py --all --reference ../SAG-Benchmark/sag2/scripts
 cargo run -p sag2-cli -- verify --gate A --golden golden/
 ```
 
@@ -563,6 +565,13 @@ writes `golden/retrieve.jsonl` (ordered ids, document ids and the raw
 (`chunks` rows and `metadata.signature`) plus the Python-built indexes the cases
 replay against. `verify` exits `0` when every case matches, `2` on a comparison
 failure (including any `ulp_flips`), and `3` when the golden cannot be trusted.
+
+The exporter refuses an interpreter below CPython 3.12; its `regex`, `jieba` and
+`pyuca` versions are the ones `golden/manifest.json` records (its `pyuca` 9.0.0 is
+the UCA version that PyPI's `pyuca` 1.2 implements), and `aiohttp` and `tiktoken`
+are the reference's own (`../SAG-Benchmark/sag2/requirements.txt`). `--reference`
+names the reference's scripts directory when the default
+`../SAG-Benchmark/sag2/scripts` does not resolve from the checkout.
 
 ## Gate B (design §1.2, §5.5, §6.2-§6.3)
 
@@ -613,6 +622,12 @@ The indexes are built by this crate from `golden/search_corpus.jsonl`, so the
 `index_workers` dimension proves the parallel build is equivalent. The judge is
 the reference's fixed `OracleJev` (`tests/test_sag2.py:31-62`), so no network is
 involved; `tiktoken-rs`'s embedded `o200k_base` produces the token budget.
+
+`--fixtures journal` (CI runs `--fixtures search,journal`) replays every case through
+`ReplayTransport` over `golden/journal/jev/<digest>.json`; that committed journal is not a
+provider's record directory - `tools/export_golden.py --journal` generates it from the payloads
+`search.jsonl.gz` records, answered by the same fixed `OracleJev`, and the exporter-written
+`golden/journal/README.md` beside it says so.
 
 ## Gate D (design §1.4, §4.4)
 
