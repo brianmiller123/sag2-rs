@@ -8,7 +8,9 @@ use bytes::Bytes;
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use reqwest::redirect::{Attempt, Policy};
 use reqwest::{Client, StatusCode};
-use sag2::{FatalReason, JudgeError, Object, Payload, Response, Transport, TransportKind, Value};
+use sag2::{
+    Canceller, FatalReason, JudgeError, Object, Payload, Response, Transport, TransportKind, Value,
+};
 use url::Url;
 
 use crate::cancel::Cancel;
@@ -504,6 +506,13 @@ impl Engine {
 impl Transport for HttpTransport {
     fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
         self.run(payload, None)
+    }
+
+    /// One channel, two ways in: the handle latches the channel
+    /// [`with_cancel`](Self::with_cancel) installed.
+    fn canceller(&self) -> Option<Canceller> {
+        let cancel = self.cancel.clone();
+        Some(Arc::new(move || cancel.cancel()))
     }
 }
 

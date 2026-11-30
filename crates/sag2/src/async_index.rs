@@ -51,8 +51,8 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 use crate::{
-    open_existing, search as search_sync, CorpusIndex, ExpansionError, ExpansionTerm, Hit, Judge,
-    OpenError, Profile, QueryError, SearchError, SearchOptions, SearchResult, Seed,
+    open_existing, search as search_sync, Canceller, CorpusIndex, ExpansionError, ExpansionTerm,
+    Hit, Judge, OpenError, Profile, QueryError, SearchError, SearchOptions, SearchResult, Seed,
 };
 
 /// A failure of the async wrappers.
@@ -115,6 +115,26 @@ impl From<ExpansionError> for AsyncError {
 impl From<SearchError> for AsyncError {
     fn from(error: SearchError) -> Self {
         AsyncError::Search(error)
+    }
+}
+
+/// Calls a judge's [`Judge::canceller`] when dropped while the judge's
+/// blocking task is still running: the caller's future was dropped — its
+/// task aborted, or the future dropped — before the task finished, and a
+/// judge that can stop a round in flight should not keep running it for
+/// nobody.  A task that finished is left alone, so a completed search never
+/// calls the handle; a judge without one gets no guard.
+struct CancelRound {
+    canceller: Canceller,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for CancelRound {
+    fn drop(&mut self) {
+        if self.task.is_finished() {
+            return;
+        }
+        (self.canceller)();
     }
 }
 
@@ -208,6 +228,11 @@ impl AsyncIndex {
     }
 
     /// [`crate::search`] under this index's backpressure limit.
+    ///
+    /// Dropping the returned future before it completes asks the judge to
+    /// stop the round in flight ([`Judge::canceller`]); a judge that returns
+    /// no handle runs its round to the end and keeps the permit until it
+    /// does.
     pub async fn search(
         &self,
         judge: Arc<dyn Judge>,
@@ -217,12 +242,16 @@ impl AsyncIndex {
         let permit = self.permit().await?;
         let index = Arc::clone(&self.inner);
         let query = query.into();
-        Ok(tokio::task::spawn_blocking(move || {
+        let canceller = judge.canceller();
+        let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             search_sync(&index, judge.as_ref(), &query, &options)
-        })
-        .await
-        .map_err(|_| AsyncError::Cancelled)??)
+        });
+        let _cancel_round = canceller.map(|canceller| CancelRound {
+            canceller,
+            task: task.abort_handle(),
+        });
+        Ok(task.await.map_err(|_| AsyncError::Cancelled)??)
     }
 }
 
@@ -230,17 +259,22 @@ impl AsyncIndex {
 ///
 /// The [`CorpusIndex`] and the owned query/options are moved into one
 /// [`tokio::task::spawn_blocking`] task, so the caller's executor is never
-/// blocked.  This free function has no backpressure of its own: use
-/// [`AsyncIndex::search`] when many tasks share one index.
+/// blocked.  Dropping the returned future asks the judge to stop the round
+/// in flight ([`Judge::canceller`]), as [`AsyncIndex::search`] does.  This
+/// free function has no backpressure of its own: use [`AsyncIndex::search`]
+/// when many tasks share one index.
 pub async fn search(
     index: Arc<CorpusIndex>,
     judge: Arc<dyn Judge>,
     query: String,
     options: SearchOptions,
 ) -> Result<SearchResult, AsyncError> {
-    Ok(
-        tokio::task::spawn_blocking(move || search_sync(&index, judge.as_ref(), &query, &options))
-            .await
-            .map_err(|_| AsyncError::Cancelled)??,
-    )
+    let canceller = judge.canceller();
+    let task =
+        tokio::task::spawn_blocking(move || search_sync(&index, judge.as_ref(), &query, &options));
+    let _cancel_round = canceller.map(|canceller| CancelRound {
+        canceller,
+        task: task.abort_handle(),
+    });
+    Ok(task.await.map_err(|_| AsyncError::Cancelled)??)
 }

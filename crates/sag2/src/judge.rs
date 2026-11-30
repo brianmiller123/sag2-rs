@@ -64,6 +64,10 @@ pub const STATE_OVERHEAD: usize = 1024;
 #[cfg(feature = "tiktoken")]
 pub const QUESTION_OVERHEAD: usize = 64;
 
+/// The handle [`Judge::canceller`] returns: calling it asks the judge to stop
+/// the round in flight.
+pub type Canceller = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// The semantic judge `search` calls (`JevClient.score`).
 pub trait Judge: Send + Sync {
     /// Score every candidate in order and return them with `jev_score` set.
@@ -88,6 +92,23 @@ pub trait Judge: Send + Sync {
         context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
         self.score(query, &candidates, evidence, context)
+    }
+
+    /// A handle that asks the judge to stop a round in flight; `None` means
+    /// the round runs to its end.
+    ///
+    /// The async entry points of `search` (feature `async`) run the loop in
+    /// a blocking task, which cannot be interrupted.  When the caller drops
+    /// their future before that task finished — its task was aborted, or
+    /// the future dropped — the entry point calls the handle exactly once;
+    /// it never calls it on a normal return, after a completed search, or
+    /// for a judge that returns `None`.  A judge without a handle keeps the
+    /// whole round, and with it the permit of `AsyncIndex::search`, until it
+    /// returns.  `BatchedJudge` hands on its transport's handle, so a search
+    /// abandoned over a transport that can be stopped ends with
+    /// [`JudgeError::Cancelled`] as soon as the transport sees the call.
+    fn canceller(&self) -> Option<Canceller> {
+        None
     }
 }
 
@@ -386,6 +407,15 @@ pub trait Transport: Send + Sync {
     /// Send one payload and return the response; retries belong to the
     /// implementation, as in `JevClient.request`.
     fn request(&self, payload: &Payload) -> Result<Response, JudgeError>;
+
+    /// A handle that asks the transport to stop the request in flight;
+    /// `None` means the request runs to its end.  [`BatchedJudge`] returns
+    /// its transport's handle as its own [`Judge::canceller`]; a wrapper
+    /// around a transport returns the handle of what it wraps, so no layer
+    /// hides it.
+    fn canceller(&self) -> Option<Canceller> {
+        None
+    }
 }
 
 /// `sag2.py:922-927`: one batch's accounting.
@@ -644,6 +674,10 @@ impl<T: Transport> Judge for BatchedJudge<T> {
         context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
         self.score_owned(query, candidates.to_vec(), evidence, context)
+    }
+
+    fn canceller(&self) -> Option<Canceller> {
+        self.transport.canceller()
     }
 
     fn score_owned(
