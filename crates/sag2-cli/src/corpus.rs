@@ -235,8 +235,9 @@ mod tests {
     /// The order is the reference's rule for a tree walk
     /// (`build_enterprise_index.py:34`, `sorted(paths)`): `pathlib` compares
     /// paths component by component, in code-point order (`PurePath.__lt__`,
-    /// `_cparts` before 3.12 and `_parts_normcase` from 3.12 on), which is
-    /// also how `PathBuf` orders them.  So `Guide` precedes `Guide-mirror`
+    /// `_cparts` before 3.12 and `_parts_normcase` from 3.12 on) — which for
+    /// UTF-8 names, on Linux, is also how `PathBuf` orders them (the
+    /// fixture's names are all UTF-8).  So `Guide` precedes `Guide-mirror`
     /// and every `Guide/…` row comes first; sorting whole path strings
     /// instead would put `Guide-mirror/…` first, `-` being under `/`.
     /// `sag2-bench`'s `corpus.rs` tests the same tree with the same
