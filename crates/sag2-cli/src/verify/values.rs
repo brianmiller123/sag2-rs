@@ -151,8 +151,4 @@ mod tests {
         assert!(rendered.contains("500 bytes"));
         assert!(rendered.len() < text.len());
     }
-
-    // -----------------------------------------------------------------------
-    // Seeded divergences in real golden records (audit finding 008).
-    //
 }
