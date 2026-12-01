@@ -162,6 +162,28 @@ fn a_cancel_signalled_beforehand_sends_nothing() {
 }
 
 #[test]
+fn a_round_latched_before_its_first_request_ends_it_at_once() {
+    let server = MockServer::start();
+    server.push(Step::respond(200, JUDGE_RESPONSE));
+    let transport = HttpTransport::new(&server.url(), KEY, PATIENCE).expect("transport");
+    let handle = transport
+        .canceller()
+        .expect("the HTTP transport hands a handle on");
+    handle();
+
+    let error = transport
+        .request(&payload())
+        .expect_err("a round latched beforehand ends its first request");
+
+    assert!(matches!(error, JudgeError::Cancelled), "{error:?}");
+    assert!(
+        server.requests().is_empty(),
+        "the latched round sent nothing"
+    );
+    transport.end_round();
+}
+
+#[test]
 fn a_transport_without_the_channel_is_not_stopped_by_another_cancel() {
     let server = MockServer::start();
     server.push(Step::respond(499, ""));
@@ -326,7 +348,10 @@ fn two_rounds_on_one_thread_do_not_share_a_canceller() {
 
     let (first, answered) = round(&judge, &payload());
     answered.expect("the first round's answer");
-    // The first round ended: its handle reaches nothing from here on.
+    // The first round ended: its handle reaches nothing from here on.  The
+    // proof rests on a request listening to every open round on its thread,
+    // not the top of the stack: a latched round a missed `end_round` left
+    // under a later one must still end that later round's request.
     first();
     let (_, answered) = round(&judge, &other_payload());
 
@@ -337,6 +362,27 @@ fn two_rounds_on_one_thread_do_not_share_a_canceller() {
         Some(1)
     );
     assert_eq!(server.requests().len(), 2, "each round sent its request");
+}
+
+/// Rounds do not nest on a thread here: a wrapper that hands `canceller` on
+/// without `end_round` leaves its round open, and the next `canceller` on
+/// that thread refuses it in a debug build.  The stack lives on this test's
+/// own thread and dies with it.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a round is already open on this thread")]
+fn a_second_round_on_one_thread_is_refused_in_debug() {
+    let server = MockServer::start();
+    let scratch = Scratch::new("second-round");
+    let judge = judged_journal(&server, &scratch);
+    let first = judge
+        .canceller()
+        .expect("the judge and the journal pass their transport's handle on");
+    drop(first);
+
+    judge
+        .canceller()
+        .expect("a second round on one thread is refused before this line");
 }
 
 #[test]
