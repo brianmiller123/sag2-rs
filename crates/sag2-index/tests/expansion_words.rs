@@ -10,10 +10,13 @@
 //! rule byte for byte.
 //!
 //! Thai is the word-level profile that needs no external data; Arabic is the
-//! character-level control.  The Japanese dictionary test runs by default: it
-//! builds `sag2-core`'s tiny `ipadic-mini` at run time
-//! (`crates/sag2-core/tests/support/ipadic_mini.rs`); no dictionary is
-//! downloaded or configured.
+//! character-level control.  The Japanese dictionary test is no longer
+//! `#[ignore]`d, and it needs no downloaded dictionary: under the `lindera`
+//! feature it builds `sag2-core`'s tiny `ipadic-mini` at run time
+//! (`crates/sag2-core/tests/support/ipadic_mini.rs`), and CI runs it only in
+//! its `features` job; without the feature the test is compiled out.  The
+//! one `#[ignore]`d test is the full-ipadic variant at the end, which needs a
+//! real ipadic in `SAG2_DICT_DIR`.
 
 use std::collections::BTreeSet;
 
@@ -284,4 +287,53 @@ fn japanese_candidates_are_dictionary_words() {
             ("ます", ExpansionKind::Word),
         ]
     );
+}
+
+/// The same test against a real ipadic, the base's body: the full dictionary
+/// is not built in CI (above, the tiny `ipadic-mini` is), so this runs only
+/// on request — point `SAG2_DICT_DIR` at a compiled ipadic directory.
+#[cfg(feature = "lindera")]
+#[test]
+#[ignore = "needs a real ipadic directory in SAG2_DICT_DIR"]
+fn a_real_ipadic_dictionary_yields_word_candidates() {
+    let dictionary_dir: std::path::PathBuf = std::env::var_os("SAG2_DICT_DIR")
+        .map(std::path::PathBuf::from)
+        .expect("set SAG2_DICT_DIR to a compiled ipadic directory");
+    let profile = Profile::Multilingual {
+        language: Language::Ja,
+    };
+    let corpus = [
+        document("東京", "東京都に住んでいます。図書館で本を読みます。"),
+        document("図書館", "図書館には本がたくさんあります。"),
+    ];
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("index.sqlite");
+    let (index, _) = CorpusIndex::open(
+        &path,
+        &corpus,
+        "fixture",
+        IndexOptions {
+            chunk_chars: 2200,
+            index_workers: 1,
+            source_dir: None,
+            profile,
+            dictionary_dir: Some(dictionary_dir),
+            rebuild: RebuildPolicy::Always,
+            force: false,
+        },
+    )
+    .expect("build the dictionary index");
+
+    let found = terms(&index, "東京都", "東京都に住んでいます。");
+    assert!(
+        !found.iter().any(|(term, _)| term == "東京都"),
+        "the query word must be skipped: {found:?}"
+    );
+    assert!(
+        found.iter().any(|(term, _)| term.chars().count() > 1),
+        "the dictionary must yield word candidates: {found:?}"
+    );
+    for (term, _) in &found {
+        assert!(!term.contains(' '), "window candidate {term:?}");
+    }
 }
