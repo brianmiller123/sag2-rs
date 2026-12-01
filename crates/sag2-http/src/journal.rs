@@ -38,6 +38,12 @@ const SERVICE: &str = "jev";
 /// crate's error log.  No record is [`JudgeError::DataGap`] with the digest:
 /// a score is never invented.
 ///
+/// The committed `golden/journal` Gate C replays is oracle-derived, not a
+/// provider's: `tools/export_golden.py` generates it for the payloads Gate C
+/// recorded and answers them with the reference tests' `OracleJev` (design
+/// §7.2, decision record of 2026-11-24).  The key and the miss
+/// ([`JudgeError::DataGap`]) are the reference's.
+///
 /// `requests` counts the calls and `hits` those a record answered; the
 /// difference counts the data gaps and the calls that ended in
 /// [`JudgeError::Fatal`] alike.
@@ -162,11 +168,13 @@ impl Transport for ReplayTransport {
 ///   attempt's timeout.  The reference has two sub-cases.  A body that ends
 ///   early raises `ClientPayloadError`, which its `except` (`model_api.py:71`)
 ///   does not catch: `post` dies before `write_json` (`:73`), nothing is
-///   written and the next run sends the request again.  A connection reset is
-///   caught: it writes `"status": 200` with the error class and `"body":
-///   null`, then, because the status is 200, a record without `response`, and
-///   dies on `json.loads(None)` (`:82-85`) with a `TypeError`.  The port has
-///   one rule for both: the attempt file only, with the status it kept and
+///   written and the next run sends the request again.  A connection reset or
+///   a timeout while reading the body is caught — the same `except` lists
+///   `TimeoutError`: it writes `"status": 200` with the error class
+///   (`TimeoutError` for a timeout) and `"body": null`, then, because the
+///   status is 200, a record without `response`, and dies on
+///   `json.loads(None)` (`:82-85`) with a `TypeError`.  The port has one rule
+///   for all three: the attempt file only, with the status it kept and
 ///   `"body": null`; no record, so the next request for that digest is sent
 ///   again.  The loop's own rule decides what follows the attempt: a body cut
 ///   off ends the request with `Transport { Connection }`, a body that timed
@@ -766,8 +774,9 @@ fn unwritable(path: &Path, error: &io::Error) -> JudgeError {
 /// `write_json` (`model_api.py:15-20`): the directory is created, the text
 /// goes to `<name>.tmp` beside the file and is renamed over it.  A rename
 /// that fails leaves the temporary file, as the reference does.  A step that
-/// fails is the error that ends the request, naming the directory it could
-/// not make or the file it could not write.
+/// fails is the error that ends the request, naming what failed — as the
+/// reference's `OSError` does (`:16-19`): the directory it could not make,
+/// the temporary it could not write, or the file it could not rename over.
 fn write_json(path: &Path, object: &Object) -> Result<(), JudgeError> {
     let directory = path
         .parent()
@@ -777,7 +786,7 @@ fn write_json(path: &Path, object: &Object) -> Result<(), JudgeError> {
     write_object(object, 0, &mut text);
     text.push('\n');
     let temporary = path.with_extension("tmp");
-    fs::write(&temporary, text).map_err(|error| unwritable(path, &error))?;
+    fs::write(&temporary, text).map_err(|error| unwritable(&temporary, &error))?;
     fs::rename(&temporary, path).map_err(|error| unwritable(path, &error))
 }
 

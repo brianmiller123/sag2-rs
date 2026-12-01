@@ -120,11 +120,11 @@ pub struct HttpTransport {
     cancel: Cancel,
     sleeper: Option<Sleeper>,
     /// The runtime of the last request, kept while its connections stay
-    /// usable.  A request that ends cancelled, or with a connection failure
-    /// or timeout, discards it: dropping the runtime closes every connection
-    /// it held, so nothing such a request left in flight stays there.  A
-    /// response received in full leaves it, whatever its status made of the
-    /// request.
+    /// usable.  A request that ends cancelled, with a connection failure or
+    /// timeout, or with a response body that was cut off, discards it:
+    /// dropping the runtime closes every connection it held, so nothing such
+    /// a request left in flight stays there.  A response received in full
+    /// leaves it, whatever its status made of the request.
     engine: Mutex<Option<Arc<Engine>>>,
 }
 
@@ -470,8 +470,8 @@ impl HttpTransport {
     }
 
     /// Forgets `engine`, so that it is dropped with the request whose
-    /// connection failed, timed out or was cancelled, with anything that
-    /// request left in flight.
+    /// connection failed, timed out, was cancelled or got a cut-off body,
+    /// with anything that request left in flight.
     fn discard(&self, engine: &Arc<Engine>) {
         let mut kept = self
             .engine

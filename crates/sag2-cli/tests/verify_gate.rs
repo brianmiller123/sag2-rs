@@ -1110,6 +1110,78 @@ fn gate_c_journal_exits_three_naming_the_absent_digest() {
     );
 }
 
+/// A record that is present but holds no `response`: the replay ends the
+/// search with the journal's fatal error — neither a data gap (exit 3) nor a
+/// comparison.  Exit 2, the error's text naming the record on stdout and
+/// among the report's failures.
+#[test]
+fn gate_c_journal_exits_two_naming_a_record_without_a_response() {
+    let started = Instant::now();
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (case_id, digests) = quickest_case();
+    let record = format!("jev/{}.json", digests[0]);
+    let (golden, manifest) = journal_altered(temp.path(), |journal| {
+        let path = journal.join(&record);
+        let mut record: Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("record")).expect("record");
+        assert!(
+            record
+                .as_object_mut()
+                .expect("a record")
+                .remove("response")
+                .is_some(),
+            "the committed record holds a response"
+        );
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&record).expect("record"),
+        )
+        .expect("record");
+    });
+    let text = format!(
+        "judge request failed for good: Inspect the saved successful HTTP response before \
+         retrying: {}",
+        golden.join("journal").join(&record).display()
+    );
+
+    let (output, report) = run_gate(
+        temp.path(),
+        "C",
+        &golden,
+        manifest,
+        &["--fixtures", "journal", "--filter", &case_id],
+    );
+
+    assert_exit_two(&output);
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains("gate C (journal): 1 cases, 0/1 hits, 0 passed, 1 failed"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("{case_id}: the replayed search failed: {text}")),
+        "{stdout}"
+    );
+    let failure = only_failure(&report);
+    assert_eq!(
+        (
+            failure["case_id"].as_str(),
+            failure["path"].as_str(),
+            failure["actual"].as_str()
+        ),
+        (Some(case_id.as_str()), Some("journal"), Some(text.as_str())),
+        "{report}"
+    );
+    assert!(
+        report["unsupported"].as_array().is_some_and(Vec::is_empty),
+        "{report}"
+    );
+    eprintln!(
+        "gate_c_journal_exits_two_naming_a_record_without_a_response: {:.2} s",
+        started.elapsed().as_secs_f32()
+    );
+}
+
 /// A record that answers differently from the oracle: every payload is found
 /// and the replayed result fails C-2, under the record's digest.
 #[test]
