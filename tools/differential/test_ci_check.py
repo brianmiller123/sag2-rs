@@ -52,6 +52,7 @@ import ci_check  # noqa: E402  - local module after the path insert
 import compare_judge  # noqa: E402
 import compare_query  # noqa: E402
 import contexts  # noqa: E402
+import directory_corpus  # noqa: E402
 import reference  # noqa: E402
 
 GOLDEN = HERE / "golden"
@@ -1132,13 +1133,20 @@ class FileDigestBackportTest(unittest.TestCase):
 
         before = getattr(hashlib, "file_digest", None)
         try:
-            # Once from each prior state, so the restore of both is exercised
-            # on any interpreter: 3.10 starts without the function, 3.11+
-            # with the stdlib's.
+            # Once from each prior state, so the backport is exercised from
+            # "absent" and from "present" on any interpreter: 3.10 starts
+            # without the function, 3.11+ with the stdlib's.
             for state, prior in (("absent", None), ("present", object())):
                 with self.subTest(prior=state):
-                    # What was there before, then gone: the install must happen.
                     set_to(prior)
+                    # From the state it was left in: installed only where it
+                    # was lacking, and what was there stays otherwise.
+                    self.assertIs(reference.backport_file_digest(), prior is None)
+                    self.assertIs(
+                        getattr(hashlib, "file_digest", None),
+                        reference.file_digest if prior is None else prior,
+                    )
+                    # Gone since: the install happens whatever was there before.
                     set_to(None)
                     self.assertTrue(reference.backport_file_digest())
                     self.assertIs(hashlib.file_digest, reference.file_digest)
@@ -1151,6 +1159,29 @@ class FileDigestBackportTest(unittest.TestCase):
                     self.assertIs(getattr(hashlib, "file_digest", None), prior)
         finally:
             set_to(before)
+
+
+class DirectoryCorpusDivergenceTest(unittest.TestCase):
+    """`directory_corpus.divergences`, the differential's comparison of the
+    bench loader's `source_files` rows with the reference's: a row listed on
+    one side only is named once, with its side and the row."""
+
+    ROWS = [(1, "a01__one.txt", "d1"), (2, "a02__two.txt", "d2"), (3, "a03__three.txt", "d3")]
+
+    def test_a_row_on_one_side_only_is_named_with_its_side(self) -> None:
+        # Equal fingerprints: the one-sided row is the only difference.
+        formula = "0" * 64
+        # The port's last row gone: a row on the reference side only.
+        self.assertEqual(
+            directory_corpus.divergences(self.ROWS, self.ROWS[:-1], formula, formula),
+            ["source_files: a row on the reference side only: (3, 'a03__three.txt', 'd3')"],
+        )
+        # One row more on the port's side: named as the port's.
+        self.assertEqual(
+            directory_corpus.divergences(self.ROWS[:-1], self.ROWS, formula, formula),
+            ["source_files: a row on the port side only: (3, 'a03__three.txt', 'd3')"],
+        )
+        self.assertEqual(directory_corpus.divergences(self.ROWS, self.ROWS, formula, formula), [])
 
 
 SOURCE_GOLDEN = HERE / "golden-source"

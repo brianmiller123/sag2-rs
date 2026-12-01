@@ -494,8 +494,8 @@ against `sag2.CorpusIndex(db, rows, fingerprint)`.  Documented gaps:
   `sag2-cli` follows the link and loads eight rows
   (`shortcut/a04__detail.txt`, the one file under the link's target), and
   `sag2-bench` does not descend but takes the link for a file and stops with
-  "Is a directory" (exit 3); the probe asserts each of the three against its
-  documented walk.  The
+  "Is a directory" (exit 3); the probe asserts the reference's and `sag2-cli`'s
+  walks against the documented one, and `sag2-bench`'s exit status only.  The
   reference ran under Python 3.10 with the harness's stubs (`tiktoken`,
   `pyuca`) and the harness's backport of `hashlib.file_digest` (3.11+;
   `sag2.py:1048` calls it), although the reference declares
