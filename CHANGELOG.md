@@ -16,6 +16,196 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ## [Unreleased]
 
+### Added
+
+- `.github/workflows/ci.yml` — the certification workflow, ten jobs: `fmt`, `clippy`,
+  `msrv (1.88)`, `test` on Linux/macOS/Windows, the `feature matrix`, the `multilingual
+  fixture`, `gates A-D` against the committed `golden/` fixtures, `bench determinism
+  (golden)`, `differential golden (compare-only)` and `supply chain`. The gates job checks
+  the reference out, at the commit `golden/manifest.json` records, into the sibling
+  `SAG-Benchmark` that `verify` reads by default; every `uses:` is pinned to a commit SHA
+  whose comment names its ref; no checkout keeps its credentials; the interpreter is pinned
+  (`python-version: '3.10.18'`); the gates job's cache is keyed to the repository's
+  `target`; the bench self-test runs the release binary the job builds (`e688b14`,
+  `1111228`, `d078bf0`, `fb09794`, `c8f434e`, `fb17db2`) (`#fix-001 #fix-019 #fix-011`).
+- `tools/ci/compare_bench.py` and its suite `tools/ci/test_compare_bench.py` — a tested
+  comparator for the bench-determinism gate, run by the `bench-determinism` job against
+  `crates/sag2-bench/golden/synthetic-2000.tsv` (`7ddf604`, `893c145`, `99fa960`)
+  (`#fix-019`).
+- `crates/sag2-cli/tests/verify_gate.rs` — the gates' own tests: `verify` exits 2 for gates
+  A–D from a perturbed temporary golden, and every comparator's failure path is proven to
+  fail (`4111459`, `93a6f4f`, `00c1d79`) (`#fix-008`).
+- `crates/sag2/tests/judge_budget.rs` pins the judge's token budgets at their boundaries
+  (32000/32001 and 64000/64001) and over a multi-request round (`b304d5b`);
+  `BatchedJudge::with_model` lets a caller name the judge model (`f54242d`); `JudgeError`
+  carries the transport-level variants and `search`'s propagation of them is pinned
+  (`ef278bd`) (`#fix-009 #fix-006 #fix-007`).
+- `crates/sag2-http` — the judge over HTTP: `HttpTransport` implements the synchronous
+  `Transport` by blocking on its own runtime, with the reference's retry matrix, backoff and
+  in-flight cancel channel (`Cancel`, `AttemptRecord`, `request_observed`, `Sleeper`);
+  `reqwest` 0.12 with `default-features = false` and `rustls-tls`, the endpoint parsed by the
+  patched `url` 2.5.9. The library `sag2` keeps no HTTP dependency in its default build;
+  `sag2-cli` takes the crate as a plain dependency for `verify`'s journal replay (`3c299cd`,
+  `57aa491`, `2c8e8de`) (`#fix-002`).
+- `sag2-http`'s request journal, its configuration read from `JEV_*`: every attempt is written
+  under the journal directory keyed by `sha256(compact_json([endpoint, payload]))`, as the
+  reference's `model_api.py` keys it; `ReplayTransport` reads a journal back (`6bb8286`,
+  `d7f659a`, `402d917`, `c7c3f6a`, `6866611`) (`#fix-002`).
+- `verify --gate C --fixtures journal` (CI runs `--fixtures search,journal`) replays every
+  Gate C case through `ReplayTransport` over the committed `golden/journal/jev/<digest>.json`,
+  which `tools/export_golden.py --journal` generates from the recorded payloads answered by
+  the fixed oracle; a payload without a record is `DataGap`, exit 3. The golden gains the
+  large-round case, one judge round of 270 candidates split into two requests (`e765b2a`,
+  `fe10b02`, `2d16249`, `e0719b8`; `7d4bda8` the exporter-written `golden/journal/README.md`
+  and `tools/test_export_golden_journal.py`) (`#fix-002 #fix-009`).
+- `sag2::init_logging` and `SAG2_LOG` — a logger the two binaries install as their first
+  statement: `<level> <module path>: <message>` on stderr, errors and warnings unless the
+  variable names another maximum (`c99e2c1`, `ffc79da`, `de6a4ab`) (`#fix-002`).
+- Dropping the future `AsyncIndex::search` returns before it completes cancels that search's
+  judge round: the in-flight HTTP attempt ends `JudgeError::Cancelled`, the permit returns,
+  and the judge serves the next search. `Judge::canceller` and `Judge::end_round` (and
+  `Transport::end_round`) are trait methods with defaults; a judge that returns no canceller
+  runs its round to the end (`9b31ac2`, `53ac5f8`, `2d44675`, `8eacb0d`) (`#fix-018`).
+- `tools/differential/directory_corpus.py` — the directory-corpus differential: compares the
+  port's directory walk and corpus fingerprint with the reference's only tree walk
+  (`build_enterprise_index.py`); the `sag2-cli` and `sag2-bench` loaders are pinned by a unit
+  test each (`92530df`, `9cb6ab0`, `4a756a3`, `ad4b1bf`); the harness backports
+  `hashlib.file_digest` for a reference on Python 3.10 (`11c6929`) (`#fix-017`).
+- The Japanese segmentation tests run in CI: `lindera_dictionary` and `expansion_words` compile
+  the committed `ipadic-mini` source (`crates/sag2-core/tests/data/ipadic-mini/`) with
+  lindera's builder before they run (`41cbc45`, `ff247e9`, `fc1979e`) (`#fix-010`);
+  `crates/sag2-core/tests/dict_provenance.rs` pins the vendored `dict.txt` by length and
+  digest (`0e90080`) (`#fix-016`).
+- The supply chain: `deny.toml`, `THIRD_PARTY.md` generated by `tools/ci/third_party.py` from
+  `cargo metadata --locked --all-features`, `.github/dependabot.yml` (cargo and
+  github-actions, weekly) and the `supply-chain` job (`cargo deny --locked check advisories
+  licenses sources`, then `third_party.py --check`) (`b2f1a8a`, `5472705`, `dcdb3f2`,
+  `49d39ec`) (`#fix-003`).
+- `OpenError::WalBeside { path, wal }` and `OpenError::WalMode { path }` — an index with a
+  `-wal` file beside it, or a header in WAL mode, is refused before SQLite opens it, on every
+  open and in `build` (`BuildError::WalBeside`, `BuildError::WalMode`), because SQLite 3.50.2
+  can return uninitialized page-cache memory for such a pair (`CVE-2026-119375`) (`091d163`,
+  `efbade7`) (`#fix-025`).
+- `QueryError::SourcePath { path }` — a stored `source_files.path` that is empty, absolute,
+  drive-prefixed or carries `..` is refused before the filesystem is touched, and a location
+  that is not a regular file before it is opened (`0f32280`, `6b6c8b9`; see *Reference
+  divergences*) (`#fix-014`).
+- The reference behaviours that had no Rust-side check, as tests: the query cache's key
+  semantics and LRU eviction (`crates/sag2-index/src/cache.rs`, where `QueryCache` now lives)
+  and the English initials in `SENTENCES` (`crates/sag2-core/src/names.rs`) (`1a593c4`,
+  `03fe937`) (`#fix-003`).
+
+### Changed
+
+- The `async` feature no longer enables `futures-core`; `sag2` lists it as a dev-dependency
+  for `tests/async_api.rs` alone. A consumer that obtained `futures-core` through `sag2/async`
+  must depend on it directly (`5617057`) (`#fix-001`).
+- `sag2-index`'s build borrows the corpus rows and keys duplicates by digest instead of
+  cloning them: peak RSS at `docs=8000,words=400,seed=7` falls from 128,232 to 91,668 KiB
+  (−28.5 %) on one machine (`e42a83d`) (`#fix-005`).
+- `verify`'s module is split along gate boundaries — `crates/sag2-cli/src/verify.rs` keeps
+  the command and `verify/{manifest,preflight,report,gate_a,gate_b,gate_c,gate_d,values,
+  support}.rs` holds one gate each — and `sag2-index`'s `open` into
+  `open/{options,error,forensics,decide}.rs` with `QueryCache` in `cache.rs`. Every module is
+  private, so no public path changed, and the four gate reports are byte-identical (`bccebbc`,
+  `db272d5`, `ea43b1f`, `a71cec9`) (`#fix-022`).
+- `THIRD_PARTY.md` is regenerated at the final tree (260 crates), the licence allowlist in
+  `deny.toml` is narrowed to the licences the lockfile needs, `sources` is checked, and an
+  `ignore` entry whose advisory no longer applies fails the job (`unused-ignored-advisory =
+  "deny"`) (`49d39ec`) (`#fix-003`).
+
+### Fixed
+
+- The gates and `multilingual` jobs: the job names and line endings that broke them
+  (`e688b14`), the clippy 1.100 lint (`c1a43a2`), the gates job's cache path (`c8f434e`)
+  (`#fix-001`).
+- A hot rollback journal is verified on a copy beside the index — in the directory
+  `.<file name>.sag2-index-verify-<pid>-<n>`, removed when the verification ends; a process
+  killed hard during it leaves the directory, which holds only a copy and is safe to delete
+  (`977afb5`) (`#fix-013`).
+- A source row naming a FIFO, a device or a directory no longer blocks `search`: the location
+  is refused before it is opened (`6b6c8b9`) (`#fix-014`).
+- A search that overruns the judge budget fails when the refusal it expects does not come,
+  and a wait's timeout pins its permit's return (`a72fe54`, `c2a4b27`) (`#fix-009 #fix-018`).
+- A cut-off response body ends the request after one attempt with `JudgeError::Transport {
+  kind: Connection, attempt }` (`2c8e8de`); a non-UTF-8 body writes nothing for any status, a
+  200 whose body is no response logs one failure line, and a failed journal write ends the
+  request naming the directory (`402d917`, `c7c3f6a`, `6866611`) (`#fix-002`).
+- Gate A counts a case as passed by the verdict, not by the capped failure store, which is
+  trimmed on every exit (`932c478`, `374bd6f`); the test that restated two constants is gone
+  (`57b3f8e`); every code suffix and code file name is proven to reach the code branch
+  (`c71075f`) (`#fix-015 #fix-024 #fix-017`).
+
+### Reference divergences
+
+Behaviour that is deliberately not the reference's. Each entry names the reference's
+behaviour, the port's, and the reason.
+
+- **A contentless index's `source_files.path` is confined to the source tree.** `sag2.py:543`
+  joins the stored value with `Path.__truediv__`, so an absolute value replaces `source_dir`
+  and a `..` component walks out of it; the reference reads whatever file the row names —
+  serves it when its digest matches, and otherwise tells whether the file exists — and blocks
+  in `open()` on a FIFO with no writer. The port refuses such a row with `QueryError::SourcePath`:
+  an empty, absolute, drive-prefixed or `..` value before the filesystem is touched, and any
+  location that is not a regular file before it is opened; a file is read through at most its
+  announced length. The builder is unchanged and stores whatever path a row names; only
+  `search` refuses. A symlink stays readable exactly as the builder reads it at build time —
+  the check is on the stored value's components — so a link can lead out of the tree only
+  when the tree already contains one. Reason: an index from someone else must not make
+  `search` read arbitrary files. No parity fixture stores such a path; the differential's
+  absolute-path row is differential-only, and the run asserts the divergence on both sides
+  (`0f32280`, `c55f6d1`, `6b6c8b9`; `tools/differential/README.md`) (`#fix-014`).
+- **A directory symlink in a directory corpus.** The reference's tree walk does not descend
+  into a symlinked directory, `sag2-cli build --input <dir>` follows it, and `sag2-bench build
+  --input <dir>` stops with "Is a directory" (exit 3). Recorded, not changed: the differential
+  asserts the reference's and `sag2-cli`'s walks and `sag2-bench`'s exit status
+  (`tools/differential/README.md`) (`#fix-017`).
+- **The judge over HTTP departs from `model_api.py` where the reference dies or lets an error
+  escape.** A cut-off response body ends the request as `JudgeError::Transport { kind:
+  Connection, attempt }` after one attempt, where the reference's `ClientPayloadError`
+  escapes, and it leaves an attempt file where the reference leaves none; a non-UTF-8 body
+  under a retried status is retried (the reference dies at `model_api.py:70`); a record whose
+  `response` is not an object gets the "Inspect the saved …" sentence (the reference dies on
+  `AttributeError`, `model_api.py:106`); a 200 whose body read times out is retried, an
+  attempt file per attempt and no record until an intact attempt (the reference dies on that
+  file's `json.loads(None)`); an un-followed 3xx is a status error where the reference would
+  decode a JSON body under it as a success; the `usage` decode is stricter than the
+  reference's; a cancelled attempt leaves no record (`3c299cd`, `2c8e8de`, `6bb8286`,
+  `6866611`) (`#fix-002`).
+- **A panicking judge and an abandoned search surface alike, as `AsyncError::Cancelled`.** The
+  mapping predates this change; `crates/sag2/tests/async_api.rs` pins it (`059c030`)
+  (`#fix-018`).
+- **The eviction order of the query cache is unobservable.** The reference's T09 asserts the
+  `OrderedDict` order `[1, 3]`; the port documents eviction order as unobservable and pins
+  which entries survive and which call is a miss (`1a593c4`, `03fe937`) (`#fix-003`).
+- **The bundled SQLite 3.50.2 stays at the reference's version under RUSTSEC-2026-0459 /
+  CVE-2026-119375.** The advisory's fix needs `rusqlite` 0.41 and SQLite ≥ 3.54, and with
+  them Rust 1.89 — above MSRV 1.88 — and a change of the bytes the gates certify. The advisory
+  is carried by one documented `ignore` entry in `deny.toml`; the reachable path is closed by
+  refusing a `-wal` sibling or a WAL-mode index before SQLite opens it (`091d163`, `49d39ec`)
+  (`#fix-003 #fix-025`).
+- **The differential harness runs the reference under Python 3.10** — below the ≥ 3.11 the
+  reference requires — with stubs and a backport. The deviation is stated where the harness
+  is: `tools/differential/README.md`, "Reference environment" (`11c6929`) (`#fix-017`).
+
+### Compatibility decisions
+
+- **Python bindings are descoped; the CLI is the interface.** Decision D2 of the audit-fix
+  plan (`plans/fix-2026-11-24-audit.md`, outside this repository): the design's P4 made a
+  wheel and `pytest -q` against the read-only reference the acceptance; that exit criterion
+  is withdrawn. Delivered instead: `cargo deny` behind `deny.toml`, `THIRD_PARTY.md`,
+  Dependabot, and the reference test suite's behaviours that had no Rust-side check ported
+  as Rust tests — the query cache's key semantics and eviction, the English initials in
+  `SENTENCES`, the judge's token budgets (`1a593c4`, `03fe937`, `b304d5b`, `059c030`)
+  (`#fix-003`).
+- `BuildError` gains `WalBeside { path, wal }` and `WalMode { path }` and is not
+  `#[non_exhaustive]`: a downstream exhaustive `match` on it stops compiling (`091d163`)
+  (`#fix-025`). `OpenError` gains the same two variants and is already `#[non_exhaustive]`.
+- `Judge` gains the defaulted methods `canceller` and `end_round`, and `Transport` the
+  defaulted `end_round`: an implementor compiles unchanged, and a wrapper that forwards must
+  delegate both, or the cancellation of an abandoned search stops at it (`9b31ac2`, `2d44675`,
+  `8eacb0d`) (`#fix-018`).
+
 ## [0.2.0] - 2026-11-22
 
 ### Added
@@ -124,7 +314,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 - `ExistingIndex::hot_journal: Option<PathBuf>` — `inspect` reports a live
   SQLite rollback journal (classified by SQLite's own one-byte test: any
   non-zero first byte is hot, `sqlite3.c:63254-63257`; `a8054f6` used the
-  eight-byte journal magic and `073471e` widened it) instead of treating the
+  eight-byte journal magic and `b1a7e83` widened it) instead of treating the
   interrupted file as unreadable (`a8054f6`).
 - `ExistingIndex::tables: BTreeSet<String>` — every `sqlite_master` table of the
   inspected file, the evidence the positive ownership check reads. It is a field
@@ -164,7 +354,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   the identity could not be read (a `metadata` table dropped by another writer,
   an I/O error). The pool retries once, keeps the guard armed — the epoch is not
   committed — and reports this instead of a bare `Sqlite` error, so a caller can
-  tell "reopen the path" from "a statement failed" (`073471e`, audit 2026-11-21
+  tell "reopen the path" from "a statement failed" (`eed5449`, audit 2026-11-21
   F1).
 - `RebuildReason::SchemaDrift` and `OpenError::SchemaDrift { tables }` — a file
   that proves it is this build's index but whose tables are not the schema this
@@ -175,7 +365,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `open` return the error instead; `RebuildPolicy::Always` rebuilds every file
   and reports its own reason (`CompiledIn`), never `SchemaDrift`. It is not
   `OpenError::NotAnIndex`: that one means someone else's database, and only
-  `--force` overrides it (`073471e`, the ownership check audit 2026-11-21 F5
+  `--force` overrides it (`b1a7e83`, `f18cdd9`, `80d298f`; the ownership check
   added).
 
 ### Changed
@@ -505,7 +695,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `plain_text_default`), `signature`, `rust_index_metadata[.<key>]` or
   `index_statistics`; a whole-file swap that lands with an identical 16-byte
   header region is invisible to SQLite's pager epoch and is documented as
-  undetectable (`073471e`, audit 2026-11-21 F1).
+  undetectable (`b1a7e83`, `eed5449`; audit 2026-11-21 F1).
 - The identity guard costs one snapshot per query, not one per helper call.
   `frequency` and `has_match` were first wrapped in their own read snapshot,
   which added a `BEGIN` + `PRAGMA data_version` + `ROLLBACK` to every expansion
@@ -548,7 +738,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `OpenError::HotJournal` instead of failing later with a raw
   `SQLITE_READONLY_ROLLBACK`; a zero-length or zero-first-byte journal stays
   inert. The eight-byte magic was a subset of SQLite's test, which reads one
-  byte (`sqlite3.c:63254-63257`) (`073471e`, audit 2026-11-21 F4).
+  byte (`sqlite3.c:63254-63257`) (`b1a7e83`, audit 2026-11-21 F4).
 - `build --output notes.db` refuses an existing SQLite database that is not a
   sag2 index instead of creating the index inside the user's file and replacing
   a same-shaped `metadata` row; the file is left byte-identical. Ownership is
@@ -576,7 +766,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   Only the writing decisions (`Build`/`Rebuild`) are guarded, a file with no
   tables is an empty database and is accepted, and `--force` /
   `IndexOptions::force` accepts the write deliberately without switching off the
-  drift verdict (`073471e`, audit 2026-11-21 F5).
+  drift verdict (`b1a7e83`, `eed5449`, `f18cdd9`, `80d298f`; audit 2026-11-21 F5).
 - A genuine index that has been `ANALYZE`d no longer looks foreign.
   `ANALYZE` (or an external tool's `PRAGMA optimize`) writes `sqlite_stat1`, a
   `sqlite_master` table the ownership allowlist did not include, so a real index
@@ -587,11 +777,11 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   and rebuilds normally. `inspect` also tolerates a drifted provenance table
   (a renamed `metadata.signature`, or a `rust_index_metadata` without its
   `key`/`value` columns) instead of failing with a bare SQL error, so the
-  rebuild below can repair it (`073471e`, audit 2026-11-21 F5).
+  rebuild below can repair it (`f18cdd9`, audit 2026-11-21 F5).
 - A hot rollback journal is recovered instead of surfacing as a read-only pager
   failure. `inspect` reports `<index>-journal` when its first byte is non-zero —
   SQLite's own test, one byte rather than the eight-byte magic
-  (`sqlite3.c:63254-63257`; `a8054f6` started with the magic and `073471e`
+  (`sqlite3.c:63254-63257`; `a8054f6` started with the magic and `b1a7e83`
   widened it) — and a zero-length journal from a clean `TRUNCATE`-mode commit
   is not hot; `RebuildPolicy::OnCorpusChange`/`Always` rebuild and return
   `OpenOutcome.rebuilt = Some(RebuildReason::HotJournal)`, while
@@ -713,4 +903,4 @@ recorded for each public type that gained members:
 | `OpenError` (`sag2-index`, re-exported by `sag2`) | `HotJournal` was added in `a8054f6`, a breaking change for every exhaustive match, and every future variant would be another | **Marked `#[non_exhaustive]`.** One deliberate break now instead of one per future variant. No workspace crate outside `sag2-index` matches `OpenError` exhaustively (the `sag2` facade only constructs it, and `sag2-cli` handles one rebuild-refusal variant with an `Err(error)` fallback), so the cost inside the workspace is zero. Counter-evidence: callers who want the compiler to enumerate every failure lose that, and a wildcard arm can silently swallow a new variant — accepted for a pre-1.0, unpublished crate where the alternative is an unpredictable compile break on each release. |
 | `RebuildReason` | Same hazard, already realised: `HotJournal` was added in `a8054f6` | **Marked `#[non_exhaustive]`.** Its matches are usually `match reason { … }` over a small, closed set of causes; callers that intend to handle every reason must now write the wildcard arm — the one-time cost of every future reason compiling without a downstream edit. No workspace match is exhaustive, so the cost inside the workspace is zero. |
 | `ExistingIndex` | Not an enum: a `pub struct` with all-public fields. Adding `hot_journal` (`a8054f6`) breaks a full struct literal, which is the analogous break | **No attribute.** `#[non_exhaustive]` on a struct forbids literal construction *entirely*, a larger break than field addition. `inspect` is the intended producer, the struct derives `Default`, and `ExistingIndex { file_exists: true, ..Default::default() }` keeps compiling across field additions; only a caller spelling every field is affected, and that caller must be updated deliberately. |
-| `IndexOptions` (`sag2-index`) | Not an enum either: a `pub struct` with all-public fields, and `force` was added to it in this stream (`073471e`) — the same hazard as `ExistingIndex` | **No attribute.** Same reasoning: `#[non_exhaustive]` would forbid the `IndexOptions { rebuild, ..IndexOptions::default() }` construction every caller uses, while a field addition only breaks a literal that spells every field — and that literal must add `force: false` deliberately (the mechanical part of this change). |
+| `IndexOptions` (`sag2-index`) | Not an enum either: a `pub struct` with all-public fields, and `force` was added to it in this stream (`b1a7e83`) — the same hazard as `ExistingIndex` | **No attribute.** Same reasoning: `#[non_exhaustive]` would forbid the `IndexOptions { rebuild, ..IndexOptions::default() }` construction every caller uses, while a field addition only breaks a literal that spells every field — and that literal must add `force: false` deliberately (the mechanical part of this change). |
