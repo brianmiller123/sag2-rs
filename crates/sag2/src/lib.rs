@@ -61,6 +61,12 @@
 //! ([`BatchDetail`], [`RoundUsage`], [`UsageBatch`], [`Usage`]) stay available
 //! without it because [`Judge::score`] and [`SearchResult`] return them.
 //!
+//! The logger the binaries run with is [`init_logging`]: one process-wide
+//! logger, one line per record on stderr — `<level> <module path>: <message>`
+//! — at the maximum level `SAG2_LOG` names (a `log::LevelFilter`'s name,
+//! `Warn` by default).  Both binaries call it in `main`, before any library
+//! code runs; a record emitted before the call is discarded.
+//!
 //! # Three properties are contractual and gate-covered
 //!
 //! * **Compensated summation.** [`rank_dpp`] uses CPython 3.12's `sum()` in the
