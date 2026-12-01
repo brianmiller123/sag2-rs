@@ -64,6 +64,10 @@ pub const STATE_OVERHEAD: usize = 1024;
 #[cfg(feature = "tiktoken")]
 pub const QUESTION_OVERHEAD: usize = 64;
 
+/// The handle [`Judge::canceller`] returns: calling it cancels the round it
+/// was made for, and nothing else.
+pub type Canceller = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// The semantic judge `search` calls (`JevClient.score`).
 pub trait Judge: Send + Sync {
     /// Score every candidate in order and return them with `jev_score` set.
@@ -89,6 +93,34 @@ pub trait Judge: Send + Sync {
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
         self.score(query, &candidates, evidence, context)
     }
+
+    /// A handle that cancels the round this thread is about to run; `None`
+    /// means the round runs to its end.
+    ///
+    /// Called on the thread that runs the round, before the judge runs; the
+    /// caller calls [`end_round`](Self::end_round) on that thread when the
+    /// round ends, a panic included.  The async entry points of `search`
+    /// (feature `async`) keep that contract for the blocking task they run
+    /// the loop in, which cannot be interrupted: the task obtains the handle
+    /// on its own thread and hands it to the caller's side, and the side that
+    /// comes second calls it — exactly once — when the caller dropped the
+    /// future before the task finished (its task was aborted, or the future
+    /// dropped).  It is never called on a normal return, after a completed
+    /// search, or for a judge that returns `None`; such a judge keeps the
+    /// whole round, and with it the permit of `AsyncIndex::search`, until it
+    /// returns.  A cancelled round ends with [`JudgeError::Cancelled`]:
+    /// `BatchedJudge` hands on its transport's handle and round, and the HTTP
+    /// transport of `sag2-http` ends the request in flight and answers the
+    /// next request of the round that way, leaving its own channel and every
+    /// other round untouched.
+    fn canceller(&self) -> Option<Canceller> {
+        None
+    }
+
+    /// Ends the round [`canceller`](Self::canceller) opened on this thread,
+    /// however the round ended.  An implementation that hands `canceller` on
+    /// hands this on too.
+    fn end_round(&self) {}
 }
 
 /// A failure of the judge.
@@ -386,6 +418,18 @@ pub trait Transport: Send + Sync {
     /// Send one payload and return the response; retries belong to the
     /// implementation, as in `JevClient.request`.
     fn request(&self, payload: &Payload) -> Result<Response, JudgeError>;
+
+    /// A handle that cancels the round this thread is about to run; `None`
+    /// means the request runs to its end.  [`BatchedJudge`] hands it on as
+    /// its own [`Judge::canceller`] and calls [`end_round`](Self::end_round)
+    /// when the round ends; a wrapper around a transport hands both on, so
+    /// no layer hides the handle or loses the round.
+    fn canceller(&self) -> Option<Canceller> {
+        None
+    }
+
+    /// Ends the round [`canceller`](Self::canceller) opened on this thread.
+    fn end_round(&self) {}
 }
 
 /// `sag2.py:922-927`: one batch's accounting.
@@ -644,6 +688,14 @@ impl<T: Transport> Judge for BatchedJudge<T> {
         context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
         self.score_owned(query, candidates.to_vec(), evidence, context)
+    }
+
+    fn canceller(&self) -> Option<Canceller> {
+        self.transport.canceller()
+    }
+
+    fn end_round(&self) {
+        self.transport.end_round()
     }
 
     fn score_owned(

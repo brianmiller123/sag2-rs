@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use sag2::{FatalReason, JudgeError, Object, Payload, Response, Transport, TransportKind, Value};
+use sag2::{
+    Canceller, FatalReason, JudgeError, Object, Payload, Response, Transport, TransportKind, Value,
+};
 use serde_json::{Map, Value as Json};
 use sha2::{Digest, Sha256};
 
@@ -410,6 +412,14 @@ impl Transport for RequestJournal {
                 Err(error)
             }
         }
+    }
+
+    fn canceller(&self) -> Option<Canceller> {
+        self.transport.canceller()
+    }
+
+    fn end_round(&self) {
+        self.transport.end_round()
     }
 }
 

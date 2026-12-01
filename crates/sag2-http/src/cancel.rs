@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-/// A latch that stops the retries of every transport holding a clone of it
-/// ([`crate::HttpTransport::with_cancel`]).
-///
-/// `cancel` may be called from any thread, before or during a request, and
-/// more than once.  A transport built without the channel is never cancelled.
+/// A latch that stops the retries of every transport holding a clone of it:
+/// the owner's channel ([`crate::HttpTransport::with_cancel`]), which every
+/// request of the transport listens to, or a round's
+/// ([`crate::HttpTransport::canceller`]), which only the requests of that
+/// round listen to.
 #[derive(Clone)]
 pub struct Cancel {
     signalled: Arc<watch::Sender<bool>>,
@@ -28,6 +28,11 @@ impl Cancel {
     /// the request it is on, and sends nothing for the next one.
     pub fn cancel(&self) {
         self.signalled.send_replace(true);
+    }
+
+    /// Whether the channel is latched.
+    pub(crate) fn latched(&self) -> bool {
+        *self.signalled.borrow()
     }
 
     /// Resolves once the channel is latched.

@@ -30,3 +30,8 @@ httpdate = "1"
 log = "0.4"
 # The journal key: `sha256(compact_json([endpoint, payload]))` (`model_api.py:48`).
 sha2 = "0.10"
+
+# The async entry points, for the test of a search abandoned over the real
+# transport (`tests/cancel.rs`); a dev-dependency changes no other build.
+[dev-dependencies]
+sag2 = { workspace = true, features = ["async"] }

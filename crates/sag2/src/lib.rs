@@ -87,6 +87,7 @@ mod search;
 pub mod async_index;
 
 pub use dpp::{rank_dpp, DppError};
+pub use judge::Canceller;
 #[cfg(feature = "tiktoken")]
 pub use judge::{
     Answer, BatchedJudge, Criteria, Instructions, OracleJudge, Payload, Question, Response,

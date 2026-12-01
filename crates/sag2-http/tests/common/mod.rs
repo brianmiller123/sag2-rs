@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use sag2::{JudgeError, Object, Payload, Value};
 use sag2_http::Sleeper;
+use serde_json::{json, Map, Value as Json};
 
 /// The API key every test sends.
 pub const KEY: &str = "t9-secret-key";
@@ -191,6 +192,12 @@ pub enum Step {
     /// Hold the connection open without answering, until the client closes it
     /// or the server is dropped.
     Hold,
+    /// Answer 200 from the request itself, as a judge response: one `noul`
+    /// answer per key of the payload's `questions`, every answer the same
+    /// score.  Test-only: it reads no question and no state and ranks
+    /// nothing — a search through it completes, and what it selects is no
+    /// measurement.
+    Echo,
 }
 
 impl Step {
@@ -230,6 +237,11 @@ impl Step {
         };
         headers.push((name, value.into()));
         self
+    }
+
+    /// A 200 answered from the request's own question keys ([`Step::Echo`]).
+    pub fn echo() -> Self {
+        Self::Echo
     }
 }
 
@@ -343,7 +355,13 @@ fn serve(mut stream: TcpStream, state: &State) {
         return;
     };
     let step = state.script.lock().expect("script").pop_front();
-    state.requests.lock().expect("requests").push(request);
+    // An `Echo` step answers from the request, so the request is kept as a
+    // copy and the original stays for the answer.
+    state
+        .requests
+        .lock()
+        .expect("requests")
+        .push(request.clone());
     match step {
         Some(Step::Respond {
             status,
@@ -361,6 +379,10 @@ fn serve(mut stream: TcpStream, state: &State) {
         }
         Some(Step::Close) => {}
         Some(Step::Hold) => hold(&mut stream, state),
+        // Test-only: answered from the request itself.
+        Some(Step::Echo) => {
+            let _ = write_response(&mut stream, 200, &[], &echo_body(&request.body), 0);
+        }
         None => {
             let _ = write_response(
                 &mut stream,
@@ -371,6 +393,28 @@ fn serve(mut stream: TcpStream, state: &State) {
             );
         }
     }
+}
+
+/// The body of an [`Step::Echo`] response: a judge response with one `noul`
+/// answer per key of the payload's `questions`, every answer the same score,
+/// and a usage block.  A body that is no such payload yields no answer.
+fn echo_body(body: &[u8]) -> Vec<u8> {
+    let payload: Json = serde_json::from_slice(body).unwrap_or(Json::Null);
+    let answers: Map<String, Json> = payload["questions"]
+        .as_object()
+        .map(|questions| {
+            questions
+                .keys()
+                .map(|key| (key.clone(), json!({"type": "noul", "noul": 0.75})))
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::to_vec(&json!({
+        "model": "echo-jev",
+        "answers": answers,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }))
+    .expect("an object of strings and numbers serialises")
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
