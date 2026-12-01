@@ -417,6 +417,10 @@ impl Transport for RequestJournal {
     fn canceller(&self) -> Option<Canceller> {
         self.transport.canceller()
     }
+
+    fn end_round(&self) {
+        self.transport.end_round()
+    }
 }
 
 /// The token counts of one response, as the reference's `token_usage` reads

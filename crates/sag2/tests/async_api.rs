@@ -7,9 +7,10 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use futures_core::future::Future;
@@ -213,11 +214,12 @@ impl Judge for BlockingJudge {
 
 /// Releases a [`BlockingJudge`] when dropped, so that a failed assertion does
 /// not leave its blocking task running: the runtime waits for it to end.
-struct ReleaseOnDrop(mpsc::Sender<()>);
+/// [`Stoppable`]'s judge and its gate are let go the same way.
+struct ReleaseOnDrop<T: Default>(mpsc::Sender<T>);
 
-impl Drop for ReleaseOnDrop {
+impl<T: Default> Drop for ReleaseOnDrop<T> {
     fn drop(&mut self) {
-        let _ = self.0.send(());
+        let _ = self.0.send(T::default());
     }
 }
 
@@ -372,65 +374,159 @@ async fn abort<T: std::fmt::Debug>(search: tokio::task::JoinHandle<T>) {
     assert!(aborted.is_cancelled(), "{aborted:?}");
 }
 
-/// A judge whose round blocks until its canceller is called or the test
-/// releases it, then ends the round the way a transport whose channel was
-/// latched does: `Err(JudgeError::Cancelled)`.  Its canceller counts its
-/// calls.
+/// How the round of a [`StoppableJudge`] ended before it answered.
+#[derive(Default)]
+enum RoundEnd {
+    /// The round's handle was called.
+    Stopped,
+    /// The test let the round go on.
+    #[default]
+    Released,
+}
+
+/// What a [`StoppableJudge`] did, and the thread it did it on.
+type Event = (&'static str, ThreadId);
+
+/// A judge whose round blocks until its handle is called or the test
+/// releases it: a stopped round ends the way a cancelled transport does,
+/// `Err(JudgeError::Cancelled)`; a released one answers like the oracle, and
+/// so does every round after it.  Its handle counts its calls, and every
+/// `canceller`, `score` and `end_round` is recorded with its thread: what
+/// the contract of [`Judge::canceller`] names.  Behind a gate, `canceller`
+/// reports itself and waits, so the round's handle exists only once the test
+/// lets it.
 struct StoppableJudge {
+    inner: BatchedJudge<OracleJudge>,
+    /// Reports entering `score`.
     entered: mpsc::Sender<()>,
-    stop: mpsc::Sender<()>,
-    stopped: Mutex<mpsc::Receiver<()>>,
+    /// What ended the round: the handle sends `Stopped`, the test `Released`.
+    end: mpsc::Sender<RoundEnd>,
+    ended: Mutex<mpsc::Receiver<RoundEnd>>,
+    /// Set once the test released a round: from then on every round answers.
+    answering: AtomicBool,
     calls: Arc<AtomicUsize>,
+    events: Arc<Mutex<Vec<Event>>>,
+    /// Whether `score` found the round already stopped.
+    stopped_on_entry: Arc<AtomicBool>,
+    /// The gate of `canceller`: it reports itself, then waits for the test.
+    gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+}
+
+impl StoppableJudge {
+    fn record(&self, what: &'static str) {
+        self.events
+            .lock()
+            .expect("events")
+            .push((what, thread::current().id()));
+    }
 }
 
 impl Judge for StoppableJudge {
     fn score(
         &self,
-        _query: &str,
-        _candidates: &[Candidate],
-        _evidence: &[Candidate],
-        _context: Option<&SearchContext>,
+        query: &str,
+        candidates: &[Candidate],
+        evidence: &[Candidate],
+        context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        self.record("score");
         let _ = self.entered.send(());
-        let _ = self.stopped.lock().expect("stop receiver").recv();
-        Err(JudgeError::Cancelled)
+        if !self.answering.load(Ordering::SeqCst) {
+            let ended = self.ended.lock().expect("round ends");
+            let already_stopped = matches!(ended.try_recv(), Ok(RoundEnd::Stopped));
+            let end = if already_stopped {
+                RoundEnd::Stopped
+            } else {
+                ended.recv().unwrap_or_default()
+            };
+            match end {
+                RoundEnd::Stopped => {
+                    self.stopped_on_entry
+                        .store(already_stopped, Ordering::SeqCst);
+                    return Err(JudgeError::Cancelled);
+                }
+                RoundEnd::Released => self.answering.store(true, Ordering::SeqCst),
+            }
+        }
+        self.inner.score(query, candidates, evidence, context)
     }
 
     fn canceller(&self) -> Option<Canceller> {
+        self.record("canceller");
+        if let Some((obtaining, release)) = &self.gate {
+            let _ = obtaining.send(());
+            let _ = release.lock().expect("gate").recv();
+        }
         let calls = Arc::clone(&self.calls);
-        let stop = self.stop.clone();
+        let end = self.end.clone();
         Some(Arc::new(move || {
             calls.fetch_add(1, Ordering::SeqCst);
-            let _ = stop.send(());
+            let _ = end.send(RoundEnd::Stopped);
         }))
+    }
+
+    fn end_round(&self) {
+        self.record("end_round");
     }
 }
 
 /// A [`StoppableJudge`] as a test holds it: the judge, its reports of
-/// entering `score`, a release for a test that ends before the canceller was
-/// called, and how often the canceller was called.
+/// entering `score`, a release for a test that ends before the handle was
+/// called, the count of calls, and the events with their threads.  Behind a
+/// gate: the round's thread inside `canceller`, and what lets it out.
 struct Stoppable {
     judge: Arc<dyn Judge>,
     entries: mpsc::Receiver<()>,
-    release: mpsc::Sender<()>,
+    release: mpsc::Sender<RoundEnd>,
     calls: Arc<AtomicUsize>,
+    events: Arc<Mutex<Vec<Event>>>,
+    stopped_on_entry: Arc<AtomicBool>,
+    gate: Option<(mpsc::Receiver<()>, mpsc::Sender<()>)>,
 }
 
 impl Stoppable {
     fn new() -> Self {
+        Self::built(false)
+    }
+
+    /// A judge whose round's handle exists only once the test lets `canceller`
+    /// return.
+    fn gated() -> Self {
+        Self::built(true)
+    }
+
+    fn built(gated: bool) -> Self {
         let (entered, entries) = mpsc::channel();
-        let (stop, stopped) = mpsc::channel();
+        let (end, ended) = mpsc::channel();
         let calls = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stopped_on_entry = Arc::new(AtomicBool::new(false));
+        let (judge_gate, gate) = match gated {
+            false => (None, None),
+            true => {
+                let (obtaining, obtained) = mpsc::channel();
+                let (go, gone) = mpsc::channel();
+                (Some((obtaining, Mutex::new(gone))), Some((obtained, go)))
+            }
+        };
         Stoppable {
             judge: Arc::new(StoppableJudge {
+                inner: BatchedJudge::new(OracleJudge::new()),
                 entered,
-                stop: stop.clone(),
-                stopped: Mutex::new(stopped),
+                end: end.clone(),
+                ended: Mutex::new(ended),
+                answering: AtomicBool::new(false),
                 calls: Arc::clone(&calls),
+                events: Arc::clone(&events),
+                stopped_on_entry: Arc::clone(&stopped_on_entry),
+                gate: judge_gate,
             }),
             entries,
-            release: stop,
+            release: end,
             calls,
+            events,
+            stopped_on_entry,
+            gate,
         }
     }
 }
@@ -461,14 +557,21 @@ impl Judge for CountedJudge {
     }
 }
 
+/// The names in `events`, in order.
+fn whats(events: &[Event]) -> Vec<&'static str> {
+    events.iter().map(|(what, _)| *what).collect()
+}
+
 #[test]
 fn an_abandoned_search_calls_the_canceller_once() {
     let directory = tempfile::tempdir().expect("temp dir");
     let async_index = Arc::new(AsyncIndex::new(open_index(directory.path())));
+    let caller = thread::current().id();
 
     for entry in ENTRIES {
         let stoppable = Stoppable::new();
         let calls = Arc::clone(&stoppable.calls);
+        let events = Arc::clone(&stoppable.events);
 
         runtime().block_on(async {
             // Dropped however the block ends, before the runtime is.
@@ -485,7 +588,7 @@ fn an_abandoned_search_calls_the_canceller_once() {
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 1,
-                "an abandoned search calls the canceller exactly once"
+                "an abandoned search calls the handle exactly once"
             );
         });
         // The runtime's shutdown waited for the judge's round to end; the
@@ -493,7 +596,25 @@ fn an_abandoned_search_calls_the_canceller_once() {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
-            "nothing after the drop calls the canceller again"
+            "nothing after the drop calls the handle again"
+        );
+        // The contract of `Judge::canceller`: the handle is made on the
+        // thread that runs the round, before the judge runs, and the round is
+        // ended on that thread after — never on the caller's.
+        let events = events.lock().expect("events").clone();
+        let threads: Vec<ThreadId> = events.iter().map(|(_, thread)| *thread).collect();
+        assert_eq!(
+            whats(&events),
+            ["canceller", "score", "end_round"],
+            "{events:?}"
+        );
+        assert!(
+            threads.iter().all(|thread| *thread == threads[0]),
+            "the round ran on one thread: {events:?}"
+        );
+        assert_ne!(
+            threads[0], caller,
+            "the handle is not made on the caller's thread"
         );
     }
 }
@@ -524,13 +645,135 @@ fn an_abandoned_search_returns_the_permit_when_the_judge_stops() {
 
         abort(search).await;
 
-        // Nothing is released here: the judge stops once its canceller is
+        // Nothing is released here: the judge stops once its handle is
         // called, so the blocking task ends.  This wait's timeout pins the
         // permit's return; a leaked permit never satisfies it.
         wait_for(WAIT, "the abandoned search to give its permit back", || {
             async_index.available_permits() == workers
         })
         .await;
+    });
+}
+
+#[test]
+fn a_round_starting_after_its_search_was_abandoned_is_cancelled_at_once() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let async_index = Arc::new(AsyncIndex::new(open_index(directory.path())));
+    let workers = async_index.index().query_workers();
+    let mut stoppable = Stoppable::gated();
+    let calls = Arc::clone(&stoppable.calls);
+    let (obtained, go) = stoppable.gate.take().expect("the gate");
+
+    runtime().block_on(async {
+        // Dropped however the block ends: neither the round nor its gate
+        // outlives the block.
+        let _release_on_unwind = (
+            ReleaseOnDrop(stoppable.release.clone()),
+            ReleaseOnDrop(go.clone()),
+        );
+        let index = Arc::clone(&async_index);
+        let judge = Arc::clone(&stoppable.judge);
+        let search = tokio::spawn(async move { search_via(Entry::Method, index, judge).await });
+
+        // The round's thread is inside `canceller`: no handle exists yet.
+        wait_for(WAIT, "the round's thread to reach `canceller`", || {
+            obtained.try_recv() == Ok(())
+        })
+        .await;
+        abort(search).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no handle exists yet, so nothing was called"
+        );
+
+        // The handle comes to exist after the caller gave up.
+        go.send(())
+            .expect("the round's thread still waits for the gate");
+        wait_for(WAIT, "the judge to enter `score`", || {
+            stoppable.entries.try_recv() == Ok(())
+        })
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the handle is called once, the moment it exists"
+        );
+        // Nothing keeps the round: the judge found it cancelled and ended
+        // it at once.
+        wait_for(WAIT, "the abandoned search to give its permit back", || {
+            async_index.available_permits() == workers
+        })
+        .await;
+        assert!(
+            stoppable.stopped_on_entry.load(Ordering::SeqCst),
+            "the judge found its round cancelled: it ends at once with `Cancelled`"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "nothing after the drop calls the handle again"
+        );
+    });
+}
+
+#[test]
+fn an_abandoned_search_leaves_the_judge_usable() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let async_index = Arc::new(AsyncIndex::new(open_index(directory.path())));
+    let workers = async_index.index().query_workers();
+    let stoppable = Stoppable::new();
+    let calls = Arc::clone(&stoppable.calls);
+
+    runtime().block_on(async {
+        let _release_on_unwind = ReleaseOnDrop(stoppable.release.clone());
+        let index = Arc::clone(&async_index);
+        let judge = Arc::clone(&stoppable.judge);
+        let first = tokio::spawn(async move { search_via(Entry::Method, index, judge).await });
+        wait_for(WAIT, "the judge to enter `score`", || {
+            stoppable.entries.try_recv() == Ok(())
+        })
+        .await;
+        abort(first).await;
+        wait_for(WAIT, "the abandoned search to give its permit back", || {
+            async_index.available_permits() == workers
+        })
+        .await;
+
+        // The same judge, a new round: nobody cancels it, and the test lets
+        // it go.
+        let index = Arc::clone(&async_index);
+        let judge = Arc::clone(&stoppable.judge);
+        let second = tokio::spawn(async move { search_via(Entry::Method, index, judge).await });
+        wait_for(WAIT, "the second search's judge to enter `score`", || {
+            stoppable.entries.try_recv() == Ok(())
+        })
+        .await;
+        stoppable
+            .release
+            .send(RoundEnd::Released)
+            .expect("the second round waits for the test");
+        let result = second
+            .await
+            .expect("the second search's task")
+            .expect("the same judge serves the next search");
+        assert!(!result.candidates.is_empty());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only the abandoned round's handle was called"
+        );
+        // Each search opened its own round and ended it.
+        let events = stoppable.events.lock().expect("events");
+        let names = whats(&events);
+        assert_eq!(
+            &names[..3],
+            ["canceller", "score", "end_round"],
+            "{events:?}"
+        );
+        assert_eq!(names.last(), Some(&"end_round"), "{events:?}");
+        assert_eq!(names.iter().filter(|name| **name == "canceller").count(), 2);
+        assert_eq!(names.iter().filter(|name| **name == "end_round").count(), 2);
     });
 }
 
@@ -553,13 +796,13 @@ fn a_completed_search_does_not_call_the_canceller() {
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 0,
-                "a completed search does not call the canceller"
+                "a completed search does not call the handle"
             );
         }
     });
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
-        "nothing after a completed search calls the canceller"
+        "nothing after a completed search calls the handle"
     );
 }

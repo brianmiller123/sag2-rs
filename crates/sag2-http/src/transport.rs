@@ -1,5 +1,6 @@
 //! [`HttpTransport`]: the reference's retry loop over HTTP.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -11,14 +12,15 @@ use reqwest::{Client, StatusCode};
 use sag2::{
     Canceller, FatalReason, JudgeError, Object, Payload, Response, Transport, TransportKind, Value,
 };
+use tokio::sync::watch;
 use url::Url;
 
 use crate::cancel::Cancel;
 use crate::decode::decode_response;
 
 /// Sleeps for one backoff delay.  `Err` ends the request at once; the default
-/// sleeper's only error is [`JudgeError::Cancelled`], when the cancel channel
-/// was latched during the wait.
+/// sleeper's only error is [`JudgeError::Cancelled`], when the owner's channel
+/// or a round open on the thread was latched during the wait.
 pub type Sleeper = Arc<dyn Fn(Duration) -> Result<(), JudgeError> + Send + Sync>;
 
 /// The statuses retried against the limited budget (`sag2.py:790-791`); 499 is
@@ -132,6 +134,47 @@ struct Engine {
     runtime: Arc<tokio::runtime::Runtime>,
     client: Client,
     default_sleeper: Sleeper,
+}
+
+thread_local! {
+    /// The rounds open on this thread, innermost last: [`HttpTransport::canceller`]
+    /// pushes one, [`HttpTransport::end_round`] pops it, and a request listens
+    /// to every round on the stack — its own and the ones enclosing it.
+    static ROUNDS: RefCell<Rounds> = RefCell::new(Rounds::new());
+}
+
+/// The rounds open on one thread and the channel every round's handle signals
+/// when it is latched, so that a request waits for "any of them latched" with
+/// one subscription.
+struct Rounds {
+    open: Vec<Cancel>,
+    latched: watch::Sender<()>,
+}
+
+impl Rounds {
+    fn new() -> Self {
+        Rounds {
+            open: Vec::new(),
+            latched: watch::channel(()).0,
+        }
+    }
+}
+
+/// A subscription to the latching of any round open on this thread.
+fn round_latches() -> watch::Receiver<()> {
+    ROUNDS.with(|rounds| rounds.borrow().latched.subscribe())
+}
+
+/// Resolves once any round open on this thread is latched: the request's own
+/// or one enclosing it.
+async fn round_cancelled(latched: &mut watch::Receiver<()>) {
+    let any_latched =
+        |_: &()| ROUNDS.with(|rounds| rounds.borrow().open.iter().any(Cancel::latched));
+    // The sender is this thread's own state, which outlives every request
+    // the thread runs; the wait has no other end.
+    if latched.wait_for(any_latched).await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// What one attempt ended with.
@@ -323,12 +366,14 @@ impl HttpTransport {
         let sleeper = self.sleeper.as_ref().unwrap_or(&engine.default_sleeper);
         let mut failures = Object::new();
         let (mut attempt, mut limited_retries) = (0, 0);
+        let mut round = round_latches();
         loop {
             attempt += 1;
             let started = Instant::now();
-            let reply = engine
-                .runtime
-                .block_on(self.send(&engine.client, body.clone()))?;
+            let reply =
+                engine
+                    .runtime
+                    .block_on(self.send(&engine.client, body.clone(), &mut round))?;
             if let Some(observer) = observer.as_mut() {
                 observer(AttemptRecord {
                     attempt,
@@ -442,8 +487,15 @@ impl HttpTransport {
 
     /// One attempt: the request and its response body, or the failure that
     /// ended either.  `Err` is [`JudgeError::Cancelled`] once the in-flight
-    /// request was dropped, or the fatal end of a request out of redirects.
-    async fn send(&self, client: &Client, body: Bytes) -> Result<Reply, JudgeError> {
+    /// request was dropped — the owner's channel or a round on this thread
+    /// ([`round_latches`]) was latched — or the fatal end of a request out of
+    /// redirects.
+    async fn send(
+        &self,
+        client: &Client,
+        body: Bytes,
+        round: &mut watch::Receiver<()>,
+    ) -> Result<Reply, JudgeError> {
         let request = client
             .post(&self.endpoint)
             .header(CONTENT_TYPE, "application/json")
@@ -454,6 +506,7 @@ impl HttpTransport {
         let response = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Err(JudgeError::Cancelled),
+            _ = round_cancelled(round) => return Err(JudgeError::Cancelled),
             result = client.execute(request) => match result {
                 Ok(response) => response,
                 Err(error) => return outcome(&error).map(|failure| Reply::Failed { failure }),
@@ -465,6 +518,7 @@ impl HttpTransport {
         let body = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => return Err(JudgeError::Cancelled),
+            _ = round_cancelled(round) => return Err(JudgeError::Cancelled),
             result = response.bytes() => {
                 result.map(|body| body.to_vec()).map_err(|error| Failure::of(&error))
             }
@@ -493,7 +547,10 @@ impl Engine {
         let default_sleeper: Sleeper = {
             let runtime = Arc::clone(&runtime);
             let cancel = cancel.clone();
-            Arc::new(move |delay| runtime.block_on(sleep_or_cancel(delay, &cancel)))
+            Arc::new(move |delay| {
+                let mut round = round_latches();
+                runtime.block_on(sleep_or_cancel(delay, &cancel, &mut round))
+            })
         };
         Ok(Self {
             runtime,
@@ -508,11 +565,33 @@ impl Transport for HttpTransport {
         self.run(payload, None)
     }
 
-    /// One channel, two ways in: the handle latches the channel
-    /// [`with_cancel`](Self::with_cancel) installed.
+    /// A handle bound to the calling thread's next round.  It latches a fresh
+    /// channel that only this transport's requests made on that thread before
+    /// [`end_round`](Self::end_round) pops the round listen to — the next
+    /// request of the round, the one in flight and the delay before it — and
+    /// nothing else: the owner's channel ([`with_cancel`](Self::with_cancel))
+    /// is untouched, and so is every other round.  The handle may be called
+    /// from any thread, before or during the round; a round latched before it
+    /// starts ends at its first request.
     fn canceller(&self) -> Option<Canceller> {
-        let cancel = self.cancel.clone();
-        Some(Arc::new(move || cancel.cancel()))
+        let (cancel, latched) = ROUNDS.with(|rounds| {
+            let mut rounds = rounds.borrow_mut();
+            let cancel = Cancel::new();
+            rounds.open.push(cancel.clone());
+            (cancel, rounds.latched.clone())
+        });
+        Some(Arc::new(move || {
+            cancel.cancel();
+            latched.send_replace(());
+        }))
+    }
+
+    /// Ends the round [`canceller`](Self::canceller) opened last on the
+    /// calling thread: its handle reaches no request from here on.
+    fn end_round(&self) {
+        ROUNDS.with(|rounds| {
+            rounds.borrow_mut().open.pop();
+        });
     }
 }
 
@@ -684,11 +763,17 @@ fn redact(body: &[u8], api_key: &str) -> Vec<u8> {
     redacted
 }
 
-/// The default sleeper's wait: the delay, or the latch.
-async fn sleep_or_cancel(delay: Duration, cancel: &Cancel) -> Result<(), JudgeError> {
+/// The default sleeper's wait: the delay, or the latch of the owner's channel
+/// or of a round open on this thread.
+async fn sleep_or_cancel(
+    delay: Duration,
+    cancel: &Cancel,
+    round: &mut watch::Receiver<()>,
+) -> Result<(), JudgeError> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(JudgeError::Cancelled),
+        _ = round_cancelled(round) => Err(JudgeError::Cancelled),
         _ = tokio::time::sleep(delay) => Ok(()),
     }
 }
