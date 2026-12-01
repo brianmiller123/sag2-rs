@@ -280,7 +280,7 @@ impl QueryCache {
     /// A test that inspects the cache between two calls must not make the
     /// entry it finds young again: the eviction it is about to observe would
     /// no longer fall on the least recently used entry.
-    pub(crate) fn peek(&self, key: &RankKey) -> Option<&Arc<Ranked>> {
+    fn peek(&self, key: &RankKey) -> Option<&Arc<Ranked>> {
         self.entries.get(key).map(|entry| &entry.value)
     }
 }
