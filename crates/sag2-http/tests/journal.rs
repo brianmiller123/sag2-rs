@@ -169,11 +169,8 @@ fn a_record_whose_response_and_raw_response_disagree_is_refused() {
     let mut record: Json =
         serde_json::from_str(&fs::read_to_string(&path).expect("the record")).expect("JSON");
     record["raw_response"] = json!(r#"{"model":"jev-2","answers":{}}"#);
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&record).expect("JSON"),
-    )
-    .expect("rewrite the record");
+    fs::write(&path, serde_json::to_string_pretty(&record).expect("JSON"))
+        .expect("rewrite the record");
 
     let transport = ReplayTransport::new(scratch.path(), &server.url());
     let error = transport

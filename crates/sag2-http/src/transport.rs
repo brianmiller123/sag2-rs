@@ -483,15 +483,15 @@ impl HttpTransport {
         if let Some(engine) = engine.as_ref() {
             return Ok(Arc::clone(engine));
         }
-        let built = Arc::new(
-            Engine::new(self.timeout, Arc::clone(&self.cancel)).map_err(|reason| {
+        let built = Arc::new(Engine::new(self.timeout, Arc::clone(&self.cancel)).map_err(
+            |reason| {
                 log::error!("the judge transport could not start: {reason}");
                 JudgeError::Transport {
                     kind: TransportKind::Connection,
                     attempt: 1,
                 }
-            })?,
-        );
+            },
+        )?);
         *engine = Some(Arc::clone(&built));
         Ok(built)
     }
