@@ -169,9 +169,10 @@ behaviour, the port's, and the reason.
   `AttributeError`, `model_api.py:106`); a 200 whose body read times out is retried, an
   attempt file per attempt and no record until an intact attempt (the reference dies on that
   file's `json.loads(None)`); an un-followed 3xx is a status error where the reference would
-  decode a JSON body under it as a success; a cancelled attempt leaves no record (`3c299cd`,
-  `2c8e8de`, `6bb8286`, `6866611`; the cancelled-attempt ruling is recorded in the plan's
-  `task-9-report.md`, "Fix round", outside this repository) (`#fix-002`).
+  decode a JSON body under it as a success; the `usage` decode is stricter than
+  `sag2.py:904-905`, and a cancelled attempt leaves no record (`3c299cd`, `2c8e8de`,
+  `6bb8286`, `6866611`; both rulings are recorded in the plan's `task-9-report.md`, "Fix
+  round", WARN 6 and WARN 5, outside this repository) (`#fix-002`).
 - **A panicking judge and an abandoned search surface alike, as `AsyncError::Cancelled`.** The
   reference gathers its judge rounds with `asyncio.gather` (`sag2.py:909` over `score_batch`,
   `:881-883`): cancelling the task ends the coroutines, and an exception raised inside the
