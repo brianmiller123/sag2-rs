@@ -662,7 +662,7 @@ cargo run -p sag2-cli -- verify --gate B --fixtures sortkeys,expansion --golden 
 ## Gate C (design §1.3, §8, §9 R5)
 
 ```sh
-cargo run -p sag2-cli -- verify --gate C --fixtures search --golden golden/
+cargo run -p sag2-cli -- verify --gate C --fixtures search,journal --golden golden/
 ```
 
 `golden/search.jsonl.gz` holds one case per `search_sag2` run: C0's four frozen
