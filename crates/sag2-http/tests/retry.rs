@@ -151,6 +151,40 @@ fn an_unanswered_connection_times_out_on_every_attempt() {
 }
 
 #[test]
+fn a_body_that_stalls_past_the_timeout_is_counted_and_retried_as_a_timeout() {
+    let server = MockServer::start();
+    // The head and the first bytes of the body arrive; the rest is held back
+    // for longer than the attempt's timeout.
+    server.push(Step::stall(
+        200,
+        JUDGE_RESPONSE,
+        24,
+        Duration::from_millis(500),
+    ));
+    server.push(Step::respond(200, JUDGE_RESPONSE));
+    let delays = Delays::default();
+    let transport = HttpTransport::new(&server.url(), KEY, Duration::from_millis(200))
+        .expect("transport")
+        .with_sleeper(delays.sleeper());
+
+    let response = transport
+        .request(&payload())
+        .expect("the 200 ends the loop");
+
+    assert_eq!(response.http_attempts, Some(2));
+    assert_eq!(
+        counts(&response.failed_attempts),
+        [("timeout".to_owned(), 1)]
+    );
+    assert_eq!(delays.take(), secs(&[1]));
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "the stalled attempt was retried"
+    );
+}
+
+#[test]
 fn the_limited_budget_is_shared_by_statuses_and_connection_failures() {
     let server = MockServer::start();
     server.push(Step::respond(503, "busy"));

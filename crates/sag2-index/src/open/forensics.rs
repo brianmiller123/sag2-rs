@@ -507,8 +507,8 @@ pub(crate) fn wal_mode_message(path: &Path) -> String {
 /// [`open`](crate::open), [`CorpusIndex::open`](crate::CorpusIndex::open),
 /// [`open_readonly`](crate::open_readonly), [`open_recorded`](crate::open_recorded),
 /// the ownership check, and the gate tool's own read-only connection — so it is
-/// where [`refuse_wal`] runs: a write-ahead-log file is refused here, before
-/// SQLite opens it and before a hot-journal verdict copies anything.
+/// where a write-ahead-log file is refused: before SQLite opens it and before
+/// a hot-journal verdict copies anything.
 pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
     if path.is_dir() {
         return Err(OpenError::Directory(path.to_owned()));

@@ -120,11 +120,11 @@ pub struct HttpTransport {
     cancel: Cancel,
     sleeper: Option<Sleeper>,
     /// The runtime of the last request, kept while its connections stay
-    /// usable.  A request that ends cancelled, or with a connection failure
-    /// or timeout, discards it: dropping the runtime closes every connection
-    /// it held, so nothing such a request left in flight stays there.  A
-    /// response received in full leaves it, whatever its status made of the
-    /// request.
+    /// usable.  A request that ends cancelled, with a connection failure or
+    /// timeout, or with a response body that was cut off, discards it:
+    /// dropping the runtime closes every connection it held, so nothing such
+    /// a request left in flight stays there.  A response received in full
+    /// leaves it, whatever its status made of the request.
     engine: Mutex<Option<Arc<Engine>>>,
 }
 
@@ -139,7 +139,9 @@ struct Engine {
 thread_local! {
     /// The rounds open on this thread, innermost last: [`HttpTransport::canceller`]
     /// pushes one, [`HttpTransport::end_round`] pops it, and a request listens
-    /// to every round on the stack — its own and the ones enclosing it.
+    /// to every round on the stack — its own and the ones enclosing it.  Rounds
+    /// do not nest in this workspace, and debug builds assert it: `canceller`
+    /// refuses to open a round over an open one.
     static ROUNDS: RefCell<Rounds> = RefCell::new(Rounds::new());
 }
 
@@ -470,8 +472,8 @@ impl HttpTransport {
     }
 
     /// Forgets `engine`, so that it is dropped with the request whose
-    /// connection failed, timed out or was cancelled, with anything that
-    /// request left in flight.
+    /// connection failed, timed out, was cancelled or got a cut-off body,
+    /// with anything that request left in flight.
     fn discard(&self, engine: &Arc<Engine>) {
         let mut kept = self
             .engine
@@ -565,8 +567,8 @@ impl Transport for HttpTransport {
         self.run(payload, None)
     }
 
-    /// A handle bound to the calling thread's next round.  It latches a fresh
-    /// channel that only this transport's requests made on that thread before
+    /// A handle bound to the round this call opens on the calling thread.  It
+    /// latches a fresh channel that the requests made on that thread before
     /// [`end_round`](Self::end_round) pops the round listen to — the next
     /// request of the round, the one in flight and the delay before it — and
     /// nothing else: the owner's channel ([`with_cancel`](Self::with_cancel))
@@ -574,6 +576,11 @@ impl Transport for HttpTransport {
     /// from any thread, before or during the round; a round latched before it
     /// starts ends at its first request.
     fn canceller(&self) -> Option<Canceller> {
+        debug_assert!(
+            ROUNDS.with(|rounds| rounds.borrow().open.is_empty()),
+            "a round is already open on this thread — a wrapper handed `canceller` on \
+             without `end_round`, or rounds nest"
+        );
         let (cancel, latched) = ROUNDS.with(|rounds| {
             let mut rounds = rounds.borrow_mut();
             let cancel = Cancel::new();

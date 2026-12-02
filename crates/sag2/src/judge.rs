@@ -152,6 +152,8 @@ pub enum JudgeError {
         retry_after: Option<Duration>,
     },
     /// Connection failure or timeout: at most three retries (`sag2.py:804-808`).
+    /// With [`TransportKind::Connection`] it also ends, after that one
+    /// attempt, a request whose response body was cut off.
     Transport {
         /// Which of the two ended the attempt.
         kind: TransportKind,
@@ -179,13 +181,17 @@ pub enum JudgeError {
 }
 
 /// Which failure ended the attempt at the connection level: the two the
-/// reference's retry loop catches (`sag2.py:804-805`).
+/// reference's retry loop catches (`sag2.py:804-805`); [`TransportKind::Connection`]
+/// also reports a response body that arrived cut off.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TransportKind {
     /// `TimeoutError` (`failures["timeout"]`).
     Timeout,
-    /// `aiohttp.ClientConnectionError` (`failures["connection"]`).
+    /// `aiohttp.ClientConnectionError` (`failures["connection"]`), or a
+    /// response body that was cut off: aiohttp's `ClientPayloadError`, which
+    /// the reference's loop does not catch, so the port ends the request
+    /// there, uncounted.
     Connection,
 }
 

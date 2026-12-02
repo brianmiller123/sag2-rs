@@ -192,6 +192,15 @@ pub enum Step {
     /// Hold the connection open without answering, until the client closes it
     /// or the server is dropped.
     Hold,
+    /// Answer with `status` and the first `sent` bytes of `body` under a
+    /// `Content-Length` of all of it, then keep the rest back for `pause`
+    /// before sending it: a client reading the body waits.
+    Stall {
+        status: u16,
+        body: String,
+        sent: usize,
+        pause: Duration,
+    },
     /// Answer 200 from the request itself, as a judge response: one `noul`
     /// answer per key of the payload's `questions`, every answer the same
     /// score.  Test-only: it reads no question and no state and ranks
@@ -227,6 +236,17 @@ impl Step {
             status,
             body: body.into(),
             missing,
+        }
+    }
+
+    /// A response whose body arrives in two parts: the first `sent` bytes at
+    /// once, the rest after `pause`.
+    pub fn stall(status: u16, body: impl Into<String>, sent: usize, pause: Duration) -> Self {
+        Self::Stall {
+            status,
+            body: body.into(),
+            sent,
+            pause,
         }
     }
 
@@ -379,6 +399,17 @@ fn serve(mut stream: TcpStream, state: &State) {
         }
         Some(Step::Close) => {}
         Some(Step::Hold) => hold(&mut stream, state),
+        Some(Step::Stall {
+            status,
+            body,
+            sent,
+            pause,
+        }) => {
+            let bytes = body.as_bytes();
+            let _ = write_response(&mut stream, status, &[], &bytes[..sent], bytes.len() - sent);
+            std::thread::sleep(pause);
+            let _ = stream.write_all(&bytes[sent..]);
+        }
         // Test-only: answered from the request itself.
         Some(Step::Echo) => {
             let _ = write_response(&mut stream, 200, &[], &echo_body(&request.body), 0);

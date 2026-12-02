@@ -21,8 +21,12 @@
 //! [`RequestJournal`] keeps what every attempt and every successful response
 //! of a judge request looked like, under the digest of that request, as the
 //! reference's journal does, and [`ReplayTransport`] answers from such a
-//! journal without sending anything.  [`JudgeConfig`] reads the `JEV_*`
-//! variables the reference's benchmark reads.
+//! journal without sending anything.  The committed `golden/journal` Gate C
+//! replays is not a provider's record directory: the exporter generates it
+//! for the payloads the gate recorded and answers them with the reference
+//! tests' `OracleJev`, so every answer replayed from it is oracle-derived.
+//! [`JudgeConfig`] reads the `JEV_*` variables the reference's benchmark
+//! reads.
 
 #![deny(missing_docs)]
 

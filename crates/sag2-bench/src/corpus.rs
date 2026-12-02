@@ -691,8 +691,9 @@ mod tests {
         /// order: the reference's rule for a tree walk
         /// (`build_enterprise_index.py:34`, `sorted(paths)`).  `pathlib`
         /// compares paths component by component, in code-point order
-        /// (`PurePath.__lt__`), which is also how `PathBuf` orders them, so
-        /// `Guide` precedes `Guide-mirror`; whole-string order would not.
+        /// (`PurePath.__lt__`) — which for UTF-8 names, on Linux, is also
+        /// how `PathBuf` orders them — so `Guide` precedes `Guide-mirror`;
+        /// whole-string order would not.
         const ROWS: [(&str, &str, bool); 7] = [
             (
                 "Guide/a02__readme.txt",

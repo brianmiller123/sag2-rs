@@ -1,11 +1,13 @@
 //! `sag2-cli verify --gate A|B|C|D`: replay the golden gate cases (design §1.1,
-//! §4.4, §5.5, §7.3).
+//! §1.3, §4.4, §5.5, §7.2-§7.3).
 //!
 //! Gate A replays the retrieved hits; Gate B compares pyuca's sort keys over
-//! the vocabulary, every code point and 200,000 comparison pairs; Gate D
-//! compares the tokenizer against the frozen reference lines, every corpus
-//! segment, the ASCII cross product and the exhaustive per-code-point Unicode
-//! tables.
+//! the vocabulary, every code point and 200,000 comparison pairs; Gate C
+//! (`--fixtures search,journal`) compares every search case's request payload
+//! bytes and result, under the oracle judge and again replayed from the
+//! committed journal; Gate D compares the tokenizer against the frozen
+//! reference lines, every corpus segment, the ASCII cross product and the
+//! exhaustive per-code-point Unicode tables.
 //!
 //! Gate D `index` implements design §1.4's sub-checks: D1 (`sqlite_master`
 //! name/type/sql, whitespace-normalised), D2 (signature and statistics), D3

@@ -336,7 +336,7 @@ jobs:
           if-no-files-found: warn
 
   supply-chain:
-    name: supply chain (advisories, licences, third-party notice)
+    name: supply chain (sources, advisories, licences, third-party notice)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -350,7 +350,7 @@ jobs:
       - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
         with:
           tool: cargo-deny@0.22.1
-      # The policy is deny.toml: RustSec advisories, and the licences the graph may carry.
+      # The policy is deny.toml: RustSec advisories, the licences the graph may carry, and the sources crates may come from.
       - run: cargo deny --locked check advisories licenses sources
       # THIRD_PARTY.md is generated, so a dependency change that did not regenerate it fails here.
       - run: python3 tools/ci/third_party.py --check

@@ -5,7 +5,8 @@ Run from the repository root with
 
     python3.12 -m unittest discover -s tools -p 'test_*.py' -v
 
-The exporter's interpreter gate (`export_golden.py:90`) is CPython >= 3.12, so this
+The exporter's interpreter gate (the `sys.version_info` check that opens
+`export_golden.py`) is CPython >= 3.12, so this
 file is skipped below it.  Standard library only: neither the reference checkout nor
 `aiohttp` is imported - the exporter takes `sag2` inside `main()` and the oracle is
 stood in by a fixed answer - and the exporter's one import that is not standard
@@ -42,7 +43,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-if sys.version_info < (3, 12):  # the exporter's own gate, `export_golden.py:90`
+if sys.version_info < (3, 12):  # the exporter's own interpreter gate
     raise unittest.SkipTest("export_golden.py requires CPython >= 3.12")
 
 TOOLS = Path(__file__).resolve().parent

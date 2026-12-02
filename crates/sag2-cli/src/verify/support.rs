@@ -10,7 +10,7 @@ use sag2_index::{open_readonly, CorpusIndex, Hit, Profile, QueryOptions};
 use super::gate_d::{read_chunk_goldens, IndexGolden};
 use super::manifest::{Case, HitGolden, Manifest};
 use super::report::Failure;
-use super::values::{bits_to_f64, gunzip, hex_bits, sha256_hex};
+use super::values::{gunzip, sha256_hex};
 use super::Options;
 
 pub(super) fn hit() -> Hit {
@@ -198,52 +198,11 @@ pub(super) fn assert_failures(failures: &[Failure], wanted: &[Recorded], case: &
     assert_entries(&shown, wanted, case);
 }
 
-/// `bits`, the golden's little-endian `struct.pack('<d')` hex, as the
-/// integer bit pattern a report's `actual` column shows.
-fn bit_pattern(bits: &str) -> String {
-    format!(
-        "{:016x}",
-        bits_to_f64(bits).expect("16 hex digits").to_bits()
-    )
-}
-
-/// `bits` with its sign flipped: a difference far outside `eq_f64`.
-fn sign_flipped(bits: &str) -> String {
-    hex_bits(-bits_to_f64(bits).expect("16 hex digits"))
-}
-
-/// `bits` one unit in the last place up: inside `eq_f64`, an ulp flip.
-fn next_ulp(bits: &str) -> String {
-    hex_bits(bits_to_f64(bits).expect("16 hex digits").next_up())
-}
-
 pub(super) fn gzip(data: &[u8]) -> Vec<u8> {
     use std::io::Write as _;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(data).expect("gzip");
     encoder.finish().expect("gzip")
-}
-
-/// The value at a record path such as `queries[0].selected[1].bm25_rank`.
-pub(super) fn at<'value>(
-    value: &'value mut serde_json::Value,
-    path: &str,
-) -> &'value mut serde_json::Value {
-    let mut current = value;
-    for step in path.split('.') {
-        let (name, indices) = step
-            .split_once('[')
-            .map_or((step, ""), |(name, rest)| (name, rest));
-        current = &mut current[name];
-        for index in indices
-            .trim_end_matches(']')
-            .split("][")
-            .filter(|index| !index.is_empty())
-        {
-            current = &mut current[index.parse::<usize>().expect("an array index")];
-        }
-    }
-    current
 }
 
 /// `text` with its first character replaced, for a byte-for-byte comparison.
@@ -252,98 +211,6 @@ pub(super) fn first_char_replaced(text: &str) -> String {
     let mut rest = text.chars();
     rest.next();
     format!("{replacement}{}", rest.as_str())
-}
-
-/// How a test changes one field of a golden record.
-#[derive(Clone, Copy)]
-pub(super) enum Change {
-    /// An id, a rank or a count, moved by this much.
-    Count(i64),
-    /// A string compared byte for byte: its first character replaced.
-    FirstChar,
-    /// `kind`, set to the other expansion kind.
-    Kind,
-    /// An `f64`'s 16 hex digits with the sign flipped: outside `eq_f64`.
-    SignFlip,
-    /// An `f64`'s 16 hex digits one unit in the last place away: inside `eq_f64`.
-    NextUlp,
-    /// A record list without its last record.
-    Missing,
-    /// A record list with its last record twice.
-    Extra,
-}
-
-/// Change the field of `record` at `path` (a record path such as
-/// `term_scores[0].term_frequency`) and return the failure the comparator
-/// must record for it: the field's `path` (a `*_bits` field is reported
-/// without its suffix), `expected` showing the golden's new value and
-/// `actual` the value the index still produces.
-pub(super) fn altered(record: &mut serde_json::Value, path: &str, change: Change) -> Recorded {
-    let shown = |text: &str| text.chars().take(7).collect::<String>();
-    let (path, expected, actual) = {
-        let field = at(record, path);
-        match change {
-            Change::Count(by) => {
-                let committed = field.as_i64().expect("an integer");
-                *field = serde_json::json!(committed + by);
-                (
-                    path.to_owned(),
-                    (committed + by).to_string(),
-                    committed.to_string(),
-                )
-            }
-            Change::FirstChar => {
-                let committed = field.as_str().expect("a string").to_owned();
-                let changed = first_char_replaced(&committed);
-                *field = serde_json::json!(changed);
-                (path.to_owned(), shown(&changed), shown(&committed))
-            }
-            Change::Kind => {
-                let committed = field.as_str().expect("a kind").to_owned();
-                let other = if committed == "word" {
-                    "name_phrase"
-                } else {
-                    "word"
-                };
-                *field = serde_json::json!(other);
-                (path.to_owned(), other.to_owned(), committed)
-            }
-            Change::SignFlip | Change::NextUlp => {
-                let committed = field.as_str().expect("16 hex digits").to_owned();
-                let changed = match change {
-                    Change::SignFlip => sign_flipped(&committed),
-                    _ => next_ulp(&committed),
-                };
-                *field = serde_json::json!(changed);
-                (
-                    path.strip_suffix("_bits").unwrap_or(path).to_owned(),
-                    changed,
-                    bit_pattern(&committed),
-                )
-            }
-            Change::Missing | Change::Extra => {
-                let list = field.as_array_mut().expect("a record list");
-                let committed = list.len();
-                if matches!(change, Change::Missing) {
-                    list.pop();
-                } else {
-                    let last = list.last().cloned().expect("a record");
-                    list.push(last);
-                }
-                (
-                    format!("{path}.len"),
-                    list.len().to_string(),
-                    committed.to_string(),
-                )
-            }
-        }
-    };
-    recorded(
-        record["case_id"].as_str().expect("a case id"),
-        path,
-        expected,
-        actual,
-    )
 }
 
 /// What a seeded divergence must produce.
