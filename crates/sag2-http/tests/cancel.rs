@@ -110,6 +110,43 @@ fn a_cancel_during_a_delay_returns_before_the_delay_ends() {
 }
 
 #[test]
+fn a_cancel_set_after_the_engine_is_built_cuts_the_next_delay() {
+    let server = Arc::new(MockServer::start());
+    // The first request builds the transport's engine; `with_cancel` comes
+    // afterwards, so the engine already holds the sleeper.
+    server.push(Step::respond(200, JUDGE_RESPONSE));
+    let transport = HttpTransport::new(&server.url(), KEY, PATIENCE).expect("transport");
+    transport.request(&payload()).expect("the warm-up request");
+
+    let cancel = Cancel::new();
+    let transport = transport.with_cancel(cancel.clone());
+    // Two 429s: the real backoffs after them are 1 s and 2 s.
+    server.push(Step::respond(429, "later"));
+    server.push(Step::respond(429, "later"));
+    server.push(Step::respond(200, JUDGE_RESPONSE));
+    let cancelling = cancel_after(
+        Arc::clone(&server),
+        3,
+        Duration::from_millis(100),
+        move || cancel.cancel(),
+    );
+
+    let started = Instant::now();
+    let error = transport
+        .request(&payload())
+        .expect_err("the channel set after the engine was built was ignored");
+    let elapsed = started.elapsed();
+
+    cancelling.join().expect("the cancelling thread");
+    assert!(matches!(error, JudgeError::Cancelled), "{error:?}");
+    assert_eq!(server.requests().len(), 3, "no third attempt was sent");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the 2 s delay after the second 429 was not cut: {elapsed:?}"
+    );
+}
+
+#[test]
 fn a_cancel_while_a_request_is_in_flight_leaves_nothing_in_flight() {
     let server = Arc::new(MockServer::start());
     server.push(Step::Hold);
