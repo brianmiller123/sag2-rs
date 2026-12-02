@@ -105,10 +105,10 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   (−28.5 %) on one machine (`e42a83d`) (`#fix-005`).
 - `verify`'s module is split along gate boundaries — `crates/sag2-cli/src/verify.rs` keeps
   the command and `verify/{manifest,preflight,report,gate_a,gate_b,gate_c,gate_d,values,
-  support}.rs` holds one gate each — and `sag2-index`'s `open` into
-  `open/{options,error,forensics,decide}.rs` with `QueryCache` in `cache.rs`. Every module is
-  private, so no public path changed, and the four gate reports are byte-identical (`bccebbc`,
-  `db272d5`, `ea43b1f`, `a71cec9`) (`#fix-022`).
+  support}.rs` holds one module per concern, the four gates apart — and `sag2-index`'s `open`
+  into `open/{options,error,forensics,decide}.rs` with `QueryCache` in `cache.rs`.  Every
+  module is private, so no public path changed, and the four gate reports are byte-identical
+  (`bccebbc`, `db272d5`, `ea43b1f`, `a71cec9`) (`#fix-022`).
 - `THIRD_PARTY.md` is regenerated at the final tree (260 crates), the licence allowlist in
   `deny.toml` is narrowed to the licences the lockfile needs, `sources` is checked, and an
   `ignore` entry whose advisory no longer applies fails the job (`unused-ignored-advisory =
@@ -141,7 +141,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 Behaviour that is deliberately not the reference's. Each entry names the reference's
 behaviour, the port's, and the reason.
 
-- **A contentless index's `source_files.path` is confined to the source tree.** `sag2.py:543`
+- **A contentless index's `source_files.path` is confined to the source tree.** `sag2.py:541`
   joins the stored value with `Path.__truediv__`, so an absolute value replaces `source_dir`
   and a `..` component walks out of it; the reference reads whatever file the row names —
   serves it when its digest matches, and otherwise tells whether the file exists — and blocks
@@ -169,11 +169,14 @@ behaviour, the port's, and the reason.
   `AttributeError`, `model_api.py:106`); a 200 whose body read times out is retried, an
   attempt file per attempt and no record until an intact attempt (the reference dies on that
   file's `json.loads(None)`); an un-followed 3xx is a status error where the reference would
-  decode a JSON body under it as a success; the `usage` decode is stricter than the
-  reference's; a cancelled attempt leaves no record (`3c299cd`, `2c8e8de`, `6bb8286`,
-  `6866611`) (`#fix-002`).
+  decode a JSON body under it as a success; a cancelled attempt leaves no record (`3c299cd`,
+  `2c8e8de`, `6bb8286`, `6866611`; the cancelled-attempt ruling is recorded in the plan's
+  `task-9-report.md`, "Fix round", outside this repository) (`#fix-002`).
 - **A panicking judge and an abandoned search surface alike, as `AsyncError::Cancelled`.** The
-  mapping predates this change; `crates/sag2/tests/async_api.rs` pins it (`059c030`)
+  reference gathers its judge rounds with `asyncio.gather` (`sag2.py:909` over `score_batch`,
+  `:881-883`): cancelling the task ends the coroutines, and an exception raised inside the
+  judge propagates as that exception.  The port reports both outcomes as the one variant — the
+  mapping predates this change, and `crates/sag2/tests/async_api.rs` pins it (`059c030`)
   (`#fix-018`).
 - **The eviction order of the query cache is unobservable.** The reference's T09 asserts the
   `OrderedDict` order `[1, 3]`; the port documents eviction order as unobservable and pins
@@ -184,9 +187,15 @@ behaviour, the port's, and the reason.
   is carried by one documented `ignore` entry in `deny.toml`; the reachable path is closed by
   refusing a `-wal` sibling or a WAL-mode index before SQLite opens it (`091d163`, `49d39ec`)
   (`#fix-003 #fix-025`).
-- **The differential harness runs the reference under Python 3.10** — below the ≥ 3.11 the
-  reference requires — with stubs and a backport. The deviation is stated where the harness
-  is: `tools/differential/README.md`, "Reference environment" (`11c6929`) (`#fix-017`).
+
+### Certification instrument
+
+- **The differential harness runs the reference under Python 3.10** — the certification host's
+  interpreter (CPython 3.10.18) with the reference's packages, although the reference declares
+  `requires-python = ">=3.11"`: with stubs (`tiktoken`, `pyuca`) and a backport of
+  `hashlib.file_digest`, a documented deviation of the certification instrument.  It is stated
+  where the harness is: `tools/differential/README.md`, "Coverage boundary" (`11c6929`)
+  (`#fix-017`).
 
 ### Compatibility decisions
 
@@ -194,10 +203,10 @@ behaviour, the port's, and the reason.
   plan (`plans/fix-2026-11-24-audit.md`, outside this repository): the design's P4 made a
   wheel and `pytest -q` against the read-only reference the acceptance; that exit criterion
   is withdrawn. Delivered instead: `cargo deny` behind `deny.toml`, `THIRD_PARTY.md`,
-  Dependabot, and the reference test suite's behaviours that had no Rust-side check ported
   as Rust tests — the query cache's key semantics and eviction, the English initials in
-  `SENTENCES`, the judge's token budgets (`1a593c4`, `03fe937`, `b304d5b`, `059c030`)
-  (`#fix-003`).
+  `SENTENCES`, the judge's token budgets (`b304d5b`) and the async cancellation contract, the
+  permit held until the blocking task ends and a panic reported as `Cancelled` (`059c030`)
+  (`1a593c4`, `03fe937`) (`#fix-003`).
 - `BuildError` gains `WalBeside { path, wal }` and `WalMode { path }` and is not
   `#[non_exhaustive]`: a downstream exhaustive `match` on it stops compiling (`091d163`)
   (`#fix-025`). `OpenError` gains the same two variants and is already `#[non_exhaustive]`.
@@ -322,7 +331,7 @@ behaviour, the port's, and the reason.
   (`..Default::default()` keeps compiling). It is empty when a hot journal
   short-circuits `inspect` — the file is mid-write and cannot be read without
   writing — and ownership for that case is decided on a recovered copy instead
-  (`073471e`, the accepting behaviour audit 2026-11-21 F5 found).
+  (`073471e`, the pre-fix state: the accepting behaviour audit 2026-11-21 F5 found).
 - `RebuildReason::HotJournal` and `OpenError::HotJournal { journal }` — the
   §3.4 decision table names the interrupted transaction instead of leaving the
   cause implicit in a generic read failure (`a8054f6`).
