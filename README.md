@@ -46,7 +46,7 @@ cargo run --example bm25_only
 Add a judge. `BatchedJudge<T: Transport>` builds the byte-exact payloads and
 applies the 32000/64000-token budget; `OracleJudge` is the deterministic
 fixture transport the gates replay (a real deployment implements `Judge` or
-`Transport`; HTTP arrives in P3):
+`Transport`; `sag2-http` carries the judge over HTTP):
 
 ```rust
 let index = sag2::open_existing("index.sqlite", sag2::Profile::Sag2ZhV1)?;
@@ -80,12 +80,18 @@ await (an HTTP provider, say) wraps itself — `tokio::task::block_in_place` plu
 `Handle::block_on` on a multi-thread runtime, or its own runtime. That keeps the
 async decision in the layer that performs I/O.
 
+Dropping the future `AsyncIndex::search` returns before it completes cancels that search's
+judge round: the in-flight HTTP attempt ends `Cancelled`, the permit returns, and the judge
+stays usable for the next search.  The cancellation reaches only requests made on the thread
+that runs the round; a judge that returns no canceller runs its round to the end and keeps the
+permit until it does.
+
 ### Feature matrix
 
 | feature | default | enabled by it | without it |
 |---|---|---|---|
 | `tiktoken` | on | `BatchedJudge`, `Payload`, `Question`, `Instructions`, `Criteria`, `Answer`, `Transport`, `Response`, `OracleJudge`, the token-budget constants (`CONTEXT_BUDGET`, `BATCH_BUDGET`, `STATE_OVERHEAD`, `QUESTION_OVERHEAD` and the prompt notes) | only a custom `Judge` can score; `search`, retrieval and expansion still work. The accounting types (`BatchDetail`, `RoundUsage`, `UsageBatch`, `Usage`) stay: `Judge::score` and `SearchResult` return them |
-| `async` | off | `AsyncIndex`, `AsyncError`, `async_index::search`; pulls in tokio (`rt`, `sync`) and futures-core | no tokio, no futures-core, no async code is compiled |
+| `async` | off | `AsyncIndex`, `AsyncError`, `async_index::search`; pulls in tokio (`rt`, `sync`) | no tokio, no async code is compiled |
 | `lindera` | off | `multilingual-v1-ja` segmentation over a runtime dictionary directory (`sag2_core::DictionaryAnalysis`, `sag2_core::analysis::segment::lindera_seg::LinderaSegmenter`); pulls in `lindera` 6.2 with its bundled dictionary and mmap features off | the Japanese profile fails closed with `AnalysisError::DictionaryUnsupported`; every other profile is unaffected |
 
 ```sh
@@ -94,6 +100,9 @@ cargo build -p sag2 --no-default-features  # BM25 only
 cargo build -p sag2 --features async       # + async wrappers
 cargo build -p sag2 --features lindera     # + the Japanese dictionary
 ```
+
+`futures-core` is a dev-dependency of `sag2`, used by `tests/async_api.rs` alone; the `async`
+feature does not enable it, so a consumer that needs it depends on it directly.
 
 ### MSRV
 
@@ -168,13 +177,20 @@ The dictionary is provenance, not a hint:
   `sag2-zh-v1` build.  An explicit `--dict-dir` is an instruction about the
   build in hand and still errors on a dictionary-free profile.
 
-The offline end-to-end test loads a real dictionary only when
-`SAG2_DICT_DIR` points at one (it is `#[ignore]`d in CI):
+Two tests of `lindera_dictionary`, `a_real_dictionary_segments_into_words` and
+`a_real_dictionary_drives_the_profile_pipeline`, load a real dictionary only when
+`SAG2_DICT_DIR` points at one; they are `#[ignore]`d and run on request:
 
 ```sh
 SAG2_DICT_DIR=/path/to/ipadic \
   cargo test --offline -p sag2-core --features lindera --test lindera_dictionary -- --ignored
 ```
+
+The target's other tests compile the committed `ipadic-mini` source
+(`crates/sag2-core/tests/data/ipadic-mini/`) with lindera's builder before they run, so
+`cargo test -p sag2-core --features lindera --test lindera_dictionary` needs no dictionary;
+CI's `multilingual` job runs it, and `expansion_words`, that way.  The `#[ignore]` convention
+is in [`CONTRIBUTING.md`](CONTRIBUTING.md#the-ignore-convention).
 
 ## Languages
 
@@ -310,9 +326,10 @@ The `state` column is what the fixture asserts:
   for ru/el, an Arabic stemmer, Vietnamese word boundaries).  A whole word is
   one token for them, but an inflected form is still a different term, which is
   what the stemmer has to fix.  The word rate is reported but **not** asserted,
-  because a target would only restate the gap.
+  because a target would only restate the gap.  Batch 2 is not scheduled: it reopens when a
+  language outside the shipped profiles is needed (the design document's record of 2026-11-24).
 * **dictionary required** - `ja` cannot tokenise without a runtime dictionary
-  and CI has none, so there is nothing to measure offline.  It returns
+  and its CI job sets no `SAG2_DICT_DIR`, so there is nothing to measure offline.  It returns
   `AnalysisError::DictionaryMissing` instead of a character-level stream, which
   is asserted for every content word.
 * **no fixture pack** - `he` has a registered profile
@@ -338,8 +355,9 @@ French, Korean and Polish all reach 1.00 (from 0.50, n/a and 0.58), and no R@10
 number drops.  Hindi reaches 1.00 as well: nukta (ccc 7) and virama (ccc 9) are
 joiners, so `सड़क` and `ट्रेन` are one token each and the word rate moved from
 0.42 to 1.00.  Vietnamese stays at 0.17 because its words are space-separated
-syllables that need their own word boundary, not a character class; that
-remains §5 batch 2 work.
+syllables that need their own word boundary, not a character class; that is §5 batch 2
+work, which is not scheduled; it reopens when a language outside the shipped profiles is
+needed.
 
 ## Query modes
 
@@ -411,12 +429,23 @@ sag2-cli search --index <path> --query <text> \
 index stores character spans instead of chunk text, so every read rebuilds the
 body from the file and verifies it against `source_files.sha256`
 (`tools/differential/README.md`, "Contentless (`source_dir`) read path").  A
-materialised index ignores the flag.
+materialised index ignores the flag.  A stored `source_files.path` must be relative, without
+`..` or a drive prefix, and must name a regular file: an empty, absolute, drive-prefixed or
+`..` value is refused with `QueryError::SourcePath` before the filesystem is touched, and a
+directory, a device or a FIFO — opening a FIFO with no writer blocks — is refused before it
+is opened.  The builder is unchanged and stores whatever path a JSONL row names; only
+`search` refuses, where the reference reads any file the row names.  A symlink is followed
+exactly as at build time: the check is on the stored value's components, so a link can lead
+out of the tree only when the tree already contains one (`CHANGELOG.md`, "Reference
+divergences").
 
 `build` takes either a JSONL file (one `{"title", "text", "path"?, "idx"?}`
 object per line) or a directory of UTF-8 files (title = file stem, `path` =
 relative path), and fingerprints the corpus: `sha256` of the file, or of the
-sorted `relpath\0sha256` list for a directory.  `--profile` defaults to
+sorted `relpath\0sha256` list for a directory, ordered as the reference's tree walk orders
+it — by path component, in code-point order; `tools/differential/directory_corpus.py`
+compares the port's walk and fingerprint with that walk, and a directory build stores no
+per-file path.  `--profile` defaults to
 `sag2-zh-v1`; the identifier is recorded in the index.  `--chunk-chars <n>` must
 be at least 2: the reference raises `ValueError` below that (`chunking.py:66`),
 so the CLI rejects it with a usage failure instead of reaching a panic, and the
@@ -438,7 +467,9 @@ shape *and* the four core tables (`metadata`, `chunks`, `chunk_fts`,
 `index_statistics`), or this build's `rust_index_metadata.format_version` when a
 core table is missing.  A user file whose only table happens to be called
 `metadata` passes neither proof and is refused, and a file with a hot journal is
-judged on a private recovered copy so it is refused with its bytes untouched.  A
+judged on a copy in `.<file name>.sag2-index-verify-<pid>-<n>` beside the index, so it is
+refused with its bytes untouched; the directory is removed when the verification ends, and a
+process killed hard during it leaves it behind — it holds only a copy and is safe to delete.  A
 proven index whose tables drifted from this build's schema (a renamed or dropped
 column, or a missing core table on a file that still records `format_version`)
 is *rebuilt* rather than refused: it is this build's data, and the rebuild
@@ -451,6 +482,22 @@ pipeline.  `--limit` is accepted up to `i64::MAX`: SQLite binds a signed 64-bit
 `LIMIT`, and a larger value would wrap negative ("no limit"), so it is a usage
 failure instead.  Exit codes: `0` success, `3` a usage, build or open failure
 (the message is the typed error, never a panic).
+
+An index is refused before SQLite opens it — on every open, `build` and `search` included —
+because SQLite 3.50.2 reads a database with a `-wal` beside it, or a header in WAL mode, as a
+WAL database and can return uninitialized page-cache memory (`CVE-2026-119375`); this port
+writes rollback-journal indexes, never a `-wal` and never a WAL-mode file.  One clause per
+refusal.  `OpenError::WalBeside { path, wal }`: a `-wal` sits beside the index and came from
+another tool — `wal` names the entry to delete; delete it and open the index again.
+`OpenError::WalMode { path }`: the header declares WAL mode, so the file is another tool's WAL
+database — do not delete its `-wal`, which may hold committed transactions; build the index
+again at another path, or delete this file and build again.  When both hold, `WalMode` is
+reported first, for that reason.
+
+`sag2-cli` and `sag2-bench` install a logger before any library call: the errors and warnings
+libraries emit print on stderr as `<level> <module path>: <message>`, and `SAG2_LOG` names
+another maximum for the run — one of `off`, `error`, `warn`, `info`, `debug`, `trace`;
+unset or misspelt, it means `warn`.
 
 ```
 $ cargo run --offline -q -p sag2-cli -- build \
@@ -515,18 +562,22 @@ it look as though a morphological one had been used.
 | `sag2` | library facade: `rank_dpp` (§9 R5 compensated sums), the judge payload builder, `search_sag2` (§1.3, §8) and the optional async wrappers |
 | `sag2-cli` | `verify --gate A\|B\|C\|D` (replay of the golden retrieve/search cases and the tokenizer/chunk/index gates), `build` (corpus to index) and `search` (query one index) |
 | `sag2-unicode-tool` | unpublished generator: rewrites `crates/sag2-core/data/unicode/*.bin` from the exporter's `golden/unicode_*.bin.gz`. `sag2-core` ships that output, so a `cargo package`d crate builds without `golden/` |
+| `sag2-http` | the judge over HTTP: `HttpTransport` implements `Transport` with the reference's retry matrix, backoff and cancel channel, and reads the endpoint and key from `JEV_*`; `ReplayTransport` replays the request journal that `golden/journal/` holds and `verify --gate C --fixtures journal` certifies |
 
 `sag2-json`, `sag2-rank-sys`, `sag2-core`, `sag2-index`, `sag2` and `sag2-cli`
 are publishable: their edges go through `[workspace.dependencies]` (path plus
 `version`), the shared metadata lives in `[workspace.package]`, and each crate
-carries its own `README.md` and `LICENSE`.  `sag2-linktest` and
-`sag2-unicode-tool` are `publish = false`.
+carries its own `README.md` and `LICENSE`.  `sag2-http` has the same edges and metadata
+but no `README.md` or `LICENSE` of its own; `sag2-linktest` and `sag2-unicode-tool` are
+`publish = false`.
 
 The `sag2` examples (`examples/bm25_only.rs`, `examples/oracle_search.rs`) and
 `sag2-cli verify` **are** part of the published crates; it is their *data* that
 is not. Both read the repository's `golden/` tree, `verify` additionally needs
 a separate `SAG-Benchmark` checkout for the reference scripts (`--reference`,
-default `../SAG-Benchmark/sag2/scripts`), and `verify`'s default `--golden`
+default `../SAG-Benchmark/sag2/scripts`), at the commit `golden/manifest.json` records
+(`.reference.commit`; CI's `gates` job checks out exactly that beside the repository), and
+`verify`'s default `--golden`
 path is relative to the working directory — so run it from the repository root
 or pass `--golden`. Tests that read `golden/` **fail** when it is absent;
 `SAG2_SKIP_GOLDEN=1` is the documented opt-in for an unpacked crate, and the
@@ -538,23 +589,40 @@ cargo test --workspace
 cargo run -p sag2-linktest
 ```
 
-CI (`.github/workflows/ci.yml`) runs `fmt --check`, `clippy -D warnings`, the
-test suite on Linux/macOS/Windows, the `--no-default-features` build of every
-crate, the `multilingual` job (the fixture above plus the `lindera` build), all
-four gates against the committed `golden/` fixtures, and `bench-determinism`,
-which rebuilds the synthetic 2000×400 corpus three times and compares the
-deterministic rows against `crates/sag2-bench/golden/synthetic-2000.tsv`. A
-change that moves those rows owns the golden change in the same commit; the
-refresh command and the machine-dependent lines that must never enter the
-golden (`# index_workers`, `wall_ms` samples, `rss_*`) are in the crate's
-README under "CI determinism gate".
+CI (`.github/workflows/ci.yml`) runs ten jobs: `fmt` (`fmt --all --check`), `clippy`
+(`clippy -D warnings` over the workspace and over `sag2` with `async` and with no default
+features), `msrv (1.88)`, the test suite on Linux/macOS/Windows (plus `sag2` with `async`),
+the `feature matrix` (the `--no-default-features` build of seven crates — every member but
+`sag2-http`, `sag2-bench` and `sag2-unicode-tool` — and the `sag2` feature combinations), the
+`multilingual fixture` job (the fixture above, the `lindera` build through every crate that
+forwards it, and the two lindera test targets on `ipadic-mini`), `gates A-D`
+(all four gates against the committed `golden/` fixtures; the job checks the reference out at
+the commit `golden/manifest.json` records, into the sibling `SAG-Benchmark`),
+`bench-determinism`, which rebuilds the synthetic 2000×400 corpus three times and compares the
+deterministic rows against `crates/sag2-bench/golden/synthetic-2000.tsv` through
+`tools/ci/compare_bench.py`, `differential-golden` (the Python suites and the two golden
+comparisons, under CPython 3.10.18), and `supply-chain`, which runs `cargo deny --locked check
+advisories licenses sources` against `deny.toml` and then `python3 tools/ci/third_party.py
+--check`.  Every job but `msrv` builds with Rust 1.100.0, every `uses:` is pinned to a commit
+SHA whose comment names its ref, and the workflow's token is read-only (`permissions:
+contents: read`).  A change that moves those rows owns the golden change in the same commit;
+the refresh command and the machine-dependent lines that must never enter the golden
+(`# index_workers`, `wall_ms` samples, `rss_*`) are in the crate's README under "CI
+determinism gate", and the refresh rule itself is in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+A dependency change carries its records: when `Cargo.lock` moves, `THIRD_PARTY.md` is
+regenerated (`python3 tools/ci/third_party.py`) and committed, or `supply-chain` fails; a new
+licence needs its entry in `deny.toml`'s `[licenses].allow`; a crate under a RustSec advisory
+fails the `cargo deny` step, and the policy is no new `ignore` entry — an `ignore` entry whose
+advisory no longer applies is itself an error.  [`CONTRIBUTING.md`](CONTRIBUTING.md#supply-chain)
+has the rules.
 
 
 ## Gate A (design §1.1)
 
 ```sh
 python3.12 -m venv ../sag2-export-venv && . ../sag2-export-venv/bin/activate   # CPython >= 3.12 only
-pip install regex==2026.11.9 jieba==0.42.1 pyuca aiohttp tiktoken
+pip install regex==2026.11.9 jieba==0.42.1 pyuca==1.2 aiohttp==3.14.5 tiktoken==0.14.0
 python tools/export_golden.py --all --reference ../SAG-Benchmark/sag2/scripts
 cargo run -p sag2-cli -- verify --gate A --golden golden/
 ```
@@ -602,7 +670,8 @@ queries and options at `index_workers` 1 **and** 4, C4's twenty heading queries
 and C3's fifty generated queries at 1, plus C0 variants that cover the gate's
 blind spots - `max_hops` 0 and 1 (the zero-hop case must still score once) and
 one multi-turn `context` (evidence + `search_history` + `previous_decisions`,
-which turns on the judge's history state). Each case carries both halves §1.3
+which turns on the judge's history state), and one C3 case at `candidate_k` 250 whose round
+of 270 candidates splits into two requests.  Each case carries both halves §1.3
 compares:
 
 * **C-1** every request payload as the exact `compact_json` string plus the
@@ -681,3 +750,7 @@ CPython 3.12 with `python3.12 crates/sag2-json/tests/fixtures/generate.py`.
 MIT — see [`LICENSE`](LICENSE). The port tracks the MIT-licensed
 `SAG-Benchmark` reference (`sag2/pyproject.toml`: `license = { text = "MIT" }`);
 every crate in this workspace declares `license = "MIT"`.
+
+[`THIRD_PARTY.md`](THIRD_PARTY.md) is the notice of what the crates in this workspace ship,
+generated from the lockfile by `python3 tools/ci/third_party.py` and checked by the
+`supply-chain` job.
