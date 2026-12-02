@@ -155,6 +155,49 @@ fn a_record_with_a_response_is_replayed_without_a_connection() {
 }
 
 #[test]
+fn a_record_whose_response_and_raw_response_disagree_is_refused() {
+    let scratch = Scratch::new("replay-disagree");
+    let server = MockServer::start();
+    let path = write_record(
+        &scratch,
+        &endpoint(&server),
+        &payload(),
+        Some(JUDGE_RESPONSE),
+    );
+    // Hand-edit one field only, as a corrupted journal would: the saved
+    // response and the raw body no longer say the same thing.
+    let mut record: Json =
+        serde_json::from_str(&fs::read_to_string(&path).expect("the record")).expect("JSON");
+    record["raw_response"] = json!(r#"{"model":"jev-2","answers":{}}"#);
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&record).expect("JSON"),
+    )
+    .expect("rewrite the record");
+
+    let transport = ReplayTransport::new(scratch.path(), &server.url());
+    let error = transport
+        .request(&payload())
+        .expect_err("the two fields disagree");
+
+    let shown = path.display().to_string();
+    assert!(
+        matches!(
+            &error,
+            JudgeError::Fatal {
+                reason: FatalReason::Journal { detail }
+            } if detail.contains(&shown)
+        ),
+        "{error:?}"
+    );
+    assert_eq!((transport.requests(), transport.hits()), (1, 0));
+    assert!(
+        server.requests().is_empty(),
+        "a record that exists is not sent again"
+    );
+}
+
+#[test]
 fn a_stored_response_keeps_the_counts_the_reference_reads_back() {
     let scratch = Scratch::new("replay-counts");
     let server = MockServer::start();

@@ -35,8 +35,11 @@ const SERVICE: &str = "jev";
 /// record's path: the saved response must be inspected before the request
 /// is made again (`model_api.py:52-56`).  A stored response that is not a
 /// judge response is [`FatalReason::UndecodableBody`]; its path is in the
-/// crate's error log.  No record is [`JudgeError::DataGap`] with the digest:
-/// a score is never invented.
+/// crate's error log.  A record whose `response` does not equal the parse of
+/// its `raw_response` is [`FatalReason::Journal`] naming the record: the two
+/// fields must corroborate each other, or the record may be corrupted.  No
+/// record is [`JudgeError::DataGap`] with the digest: a score is never
+/// invented.
 ///
 /// The committed `golden/journal` Gate C replays is oracle-derived, not a
 /// provider's: `tools/export_golden.py` generates it for the payloads Gate C
@@ -588,6 +591,24 @@ impl Key {
         let Some(stored) = record.remove("response") else {
             return Err(inspect(&path));
         };
+        // The certification instrument's two fields must corroborate each
+        // other: a corrupted or hand-edited record usually leaves one of them
+        // stale, and replaying the decoded object alone would hide that.
+        if let Some(raw_response) = record.get("raw_response") {
+            let parsed = raw_response
+                .as_str()
+                .and_then(|raw_response| serde_json::from_str::<Json>(raw_response).ok());
+            if parsed.as_ref() != Some(&stored) {
+                log::error!(
+                    "the saved response does not agree with raw_response: {}",
+                    path.display()
+                );
+                return Err(journal(format!(
+                    "the saved response does not match raw_response; inspect the record: {}",
+                    path.display()
+                )));
+            }
+        }
         let Json::Object(object) = stored else {
             return Err(inspect(&path));
         };
