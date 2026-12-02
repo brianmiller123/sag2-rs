@@ -496,14 +496,12 @@ against `sag2.CorpusIndex(db, rows, fingerprint)`.  Documented gaps:
   `sag2-bench` does not descend but takes the link for a file and stops with
   "Is a directory" (exit 3); the probe asserts the reference's and `sag2-cli`'s
   walks against the documented one, and `sag2-bench`'s exit status only.  The
-  reference ran under Python 3.10 with the harness's stubs (`tiktoken`,
-  `pyuca`) and the harness's backport of `hashlib.file_digest` (3.11+;
-  `sag2.py:1048` calls it), although the reference declares
-  `requires-python = ">=3.11"`.  The same tree and order are pinned
-  in-process by one unit test per loader (`corpus::tests` in both
-  `corpus.rs`), and so is the directory symlink (`shortcut -> Guide/nested`:
-  followed by `sag2-cli`, "Is a directory" for `sag2-bench`); the chunking
-  the loader feeds is compared by the seeds (same row shape).
+  reference ran in the harness's environment ("Reference environment" below).
+  The same tree and order are pinned in-process by one unit test per loader
+  (`corpus::tests` in both `corpus.rs`), and so is the directory symlink
+  (`shortcut -> Guide/nested`: followed by `sag2-cli`, "Is a directory" for
+  `sag2-bench`); the chunking the loader feeds is compared by the seeds (same
+  row shape).
 * **Loader errors and cache reuse.** Malformed JSON, non-string fields, and
   rebuilding/reusing an existing index are outside the comparison; every case
   builds into a fresh directory.
@@ -647,7 +645,10 @@ Procedure:
    ```
 3. Run the checker and its suite against the regenerated golden; both must
    pass, and `ci_check.py` errors on any file in `golden/` the manifest does not
-   list (a stale leftover reference file is a failure, not ignored).
+   list (a stale leftover reference file is a failure, not ignored).  Run the
+   suite of `tools/ci/compare_bench.py` alongside them: the `differential-golden`
+   job runs it as its own step (`bench comparator tests`), and it needs no
+   binary.
 4. Commit the golden and the manifest together.  Never edit a reference dump by
    hand, and never relax a selector to make a run green: a dropped stage is
    exit 3.
@@ -655,6 +656,8 @@ Procedure:
 ```sh
 python3 tools/differential/export_golden.py
 python3 tools/differential/test_ci_check.py
+# the suite of tools/ci/compare_bench.py, the bench-determinism gate's comparator
+python3 tools/ci/test_compare_bench.py
 python3 tools/differential/ci_check.py --golden tools/differential/golden
 ```
 
@@ -665,11 +668,19 @@ rejection exits and messages, the coverage guards, the vacuity guard and the
 binding guard.  It needs no binary and no reference.
 
 The `differential-golden` CI job builds both release binaries on
-`ubuntu-latest`, runs `test_ci_check.py`, then the checker command above with
-`--work "$RUNNER_TEMP/differential-golden"`, and uploads that directory
+`ubuntu-latest`, runs `test_ci_check.py`, the suites of the comparators the
+checker replays (`test_query_comparator.py`, `test_judge_comparator.py`) and of
+the `bench-determinism` gate's comparator — `tools/ci/test_compare_bench.py`,
+the suite of `tools/ci/compare_bench.py` (`crates/sag2-bench/README.md`, "CI
+determinism gate") — and the PUD recall harness's self-test,
+`python3 tools/recall/test_pud.py`, then the checker command above with
+`--work "$RUNNER_TEMP/differential-golden"`, then the same checker once more
+on the contentless golden — `python3 tools/differential/ci_check.py
+--source-golden --bench target/release/sag2-bench`, with `--work
+"$RUNNER_TEMP/differential-source-golden"` — and uploads both directories
 (index, port dumps, `report.txt`) with `if: always()` so a red run is
-diagnosable.  It asserts no timing value.  Total golden size and the checker's
-runtime are bounded by the plan (500 KB / 5 minutes).
+diagnosable.  It asserts no timing value.  Total golden size and the
+checker's runtime are bounded by the plan (500 KB / 5 minutes).
 
 ## Contentless (`source_dir`) read path
 
@@ -706,7 +717,7 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
   working-directory change.
 * `source_files.path` is confined to the source tree — a deliberate divergence
   from the reference (audit finding 014).  The reference joins the value with
-  Python `Path.__truediv__` semantics (`sag2.py:543`): an absolute path
+  Python `Path.__truediv__` semantics (`sag2.py:541`): an absolute path
   replaces the source directory and `..` walks out of it, so an index can name
   any readable file, a special file included.  The port refuses such a value
   with `QueryError::SourcePath` (`source_path`) before any filesystem access,
@@ -798,6 +809,18 @@ document cache).  The public `retrieve_expansion` path reads each document once
 per query; only that per-query probe is a contract.
 
 ## Reference environment
+
+The harness runs the reference under **CPython 3.10.18**, the certification
+host's interpreter, although the reference declares `requires-python = ">=3.11"`
+(`../SAG-Benchmark/sag2/pyproject.toml`): a documented deviation of the
+certification instrument.  `jieba` and `regex` are installed (the versions
+every run's `environment` records) and `pyuca` and `tiktoken` are stubbed, as
+the next paragraph says.  `hashlib.file_digest` (3.11+), which `sag2.py:1048`
+calls, is therefore backported: `reference.py` carries CPython's function
+verbatim in algorithm (3.12.3), and an interpreter that has its own keeps it.
+The first import prints what it made — `reference environment: python 3.10.18;
+hashlib.file_digest backported by the harness; tiktoken and pyuca stubbed by
+the harness` — so a run is never mistaken for a native 3.11 one.
 
 For the build stage `pyuca` and `tiktoken` are stubbed in `sys.modules` and
 `load_rank_extension` is a no-op: nothing it compares uses them, and the C

@@ -39,7 +39,7 @@ sections and collects the exact commands.
    interpreter, carrying the reference's packages although the reference declares
    `requires-python = ">=3.11"`: the harness runs the reference with stubs (`tiktoken`, `pyuca`)
    and a backport of `hashlib.file_digest`, a documented deviation of the certification
-   instrument (`tools/differential/README.md`, "Coverage boundary"). For the exporter, the pins
+   instrument (`tools/differential/README.md`, "Reference environment"). For the exporter, the pins
    the README's "Gate A" section lists, under CPython 3.12 or newer.
 
 ## Build
