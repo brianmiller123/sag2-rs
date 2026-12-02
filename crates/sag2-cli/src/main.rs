@@ -26,12 +26,12 @@ fn usage() -> String {
 }
 
 fn main() -> ExitCode {
+    sag2::init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first() else {
         eprintln!("{}", usage());
         return ExitCode::from(3);
     };
-    sag2::init_logging();
     let result = match command.as_str() {
         "verify" => return verify::verify(&args[1..]),
         "build" => build::run(&args[1..]),

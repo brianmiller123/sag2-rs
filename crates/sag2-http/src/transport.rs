@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -117,7 +117,10 @@ pub struct HttpTransport {
     api_key: String,
     authorization: HeaderValue,
     timeout: Duration,
-    cancel: Cancel,
+    /// The channel requests listen to, read afresh at every attempt and
+    /// delay: [`HttpTransport::with_cancel`] may replace it after an engine
+    /// was already built with the previous one.
+    cancel: Arc<RwLock<Cancel>>,
     sleeper: Option<Sleeper>,
     /// The runtime of the last request, kept while its connections stay
     /// usable.  A request that ends cancelled, with a connection failure or
@@ -137,8 +140,8 @@ struct Engine {
 }
 
 thread_local! {
-    /// The rounds open on this thread, innermost last: [`HttpTransport::canceller`]
-    /// pushes one, [`HttpTransport::end_round`] pops it, and a request listens
+    /// The rounds open on this thread, innermost last: [`sag2::Transport::canceller`]
+    /// pushes one, [`sag2::Transport::end_round`] pops it, and a request listens
     /// to every round on the stack — its own and the ones enclosing it.  Rounds
     /// do not nest in this workspace, and debug builds assert it: `canceller`
     /// refuses to open a round over an open one.
@@ -301,15 +304,29 @@ impl HttpTransport {
             api_key: api_key.to_owned(),
             authorization,
             timeout,
-            cancel: Cancel::new(),
+            cancel: Arc::new(RwLock::new(Cancel::new())),
             sleeper: None,
             engine: Mutex::new(None),
         })
     }
 
-    /// Lets `cancel` stop this transport's requests.
+    /// Lets `cancel` stop this transport's requests, including one already in
+    /// flight and the delay between attempts: the request paths read the
+    /// channel afresh, so applying it after the engine exists still works.
     pub fn with_cancel(self, cancel: Cancel) -> Self {
-        Self { cancel, ..self }
+        *self
+            .cancel
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cancel;
+        self
+    }
+
+    /// The channel the transport listens to now.
+    fn current_cancel(&self) -> Cancel {
+        self.cancel
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Replaces the wait between attempts.  The default sleeps on the
@@ -324,6 +341,12 @@ impl HttpTransport {
     /// The endpoint requests are posted to, normalised as the reference does.
     pub(crate) fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    /// The key requests are authorized with; the journal redacts it from a
+    /// decoded response as well as from the received bytes.
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
     }
 
     /// Sends `payload` with the reference's retry loop, handing `observer`
@@ -460,13 +483,15 @@ impl HttpTransport {
         if let Some(engine) = engine.as_ref() {
             return Ok(Arc::clone(engine));
         }
-        let built = Arc::new(Engine::new(self.timeout, &self.cancel).map_err(|reason| {
-            log::error!("the judge transport could not start: {reason}");
-            JudgeError::Transport {
-                kind: TransportKind::Connection,
-                attempt: 1,
-            }
-        })?);
+        let built = Arc::new(Engine::new(self.timeout, Arc::clone(&self.cancel)).map_err(
+            |reason| {
+                log::error!("the judge transport could not start: {reason}");
+                JudgeError::Transport {
+                    kind: TransportKind::Connection,
+                    attempt: 1,
+                }
+            },
+        )?);
         *engine = Some(Arc::clone(&built));
         Ok(built)
     }
@@ -505,9 +530,10 @@ impl HttpTransport {
             .body(body)
             .build()
             .expect("`new` validated the endpoint and the API key");
+        let cancel = self.current_cancel();
         let response = tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => return Err(JudgeError::Cancelled),
+            _ = cancel.cancelled() => return Err(JudgeError::Cancelled),
             _ = round_cancelled(round) => return Err(JudgeError::Cancelled),
             result = client.execute(request) => match result {
                 Ok(response) => response,
@@ -519,7 +545,7 @@ impl HttpTransport {
         let json = is_json(response.headers().get(CONTENT_TYPE));
         let body = tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => return Err(JudgeError::Cancelled),
+            _ = cancel.cancelled() => return Err(JudgeError::Cancelled),
             _ = round_cancelled(round) => return Err(JudgeError::Cancelled),
             result = response.bytes() => {
                 result.map(|body| body.to_vec()).map_err(|error| Failure::of(&error))
@@ -535,7 +561,7 @@ impl HttpTransport {
 }
 
 impl Engine {
-    fn new(timeout: Duration, cancel: &Cancel) -> Result<Self, String> {
+    fn new(timeout: Duration, cancel: Arc<RwLock<Cancel>>) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -548,8 +574,13 @@ impl Engine {
             .map_err(|error| format!("the HTTP client could not be built: {error}"))?;
         let default_sleeper: Sleeper = {
             let runtime = Arc::clone(&runtime);
-            let cancel = cancel.clone();
             Arc::new(move |delay| {
+                // Read afresh: the transport may have replaced the channel
+                // after this engine was built.
+                let cancel = cancel
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
                 let mut round = round_latches();
                 runtime.block_on(sleep_or_cancel(delay, &cancel, &mut round))
             })
@@ -610,7 +641,7 @@ impl fmt::Debug for HttpTransport {
             .field("endpoint", &self.endpoint)
             .field("api_key", &"<REDACTED>")
             .field("timeout", &self.timeout)
-            .field("cancel", &self.cancel)
+            .field("cancel", &self.current_cancel())
             .field(
                 "sleeper",
                 &if self.sleeper.is_some() {

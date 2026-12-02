@@ -435,12 +435,12 @@ fn is_hot_journal(journal: &Path) -> bool {
 /// `mode` and `beside` build the caller's error for the two cases, so the
 /// builder reports the same refusal as its own error without a conversion
 /// that could fail.  Everything else is `Ok`: a path that is not a regular
-/// file (left to the existing error path, and never opened — a FIFO would
-/// block), a file shorter than the 100-byte header or without the SQLite
-/// magic (SQLite reports both as it always did), and a header the call could
-/// not read (SQLite cannot open the file either).  At most 100 bytes are read
-/// and the sibling is looked up with one [`symlink_metadata`](std::fs::symlink_metadata)
-/// call; nothing is written.
+/// file was refused by [`inspect`] before the decision table ran, so it is
+/// never opened here; a file shorter than the 100-byte header or without the
+/// SQLite magic (SQLite reports both as it always did), and a header the call
+/// could not read (SQLite cannot open the file either).  At most 100 bytes are
+/// read and the sibling is looked up with one
+/// [`symlink_metadata`](std::fs::symlink_metadata) call; nothing is written.
 pub(crate) fn refuse_wal<E>(
     path: &Path,
     beside: fn(PathBuf, PathBuf) -> E,
@@ -501,6 +501,29 @@ pub(crate) fn wal_mode_message(path: &Path) -> String {
     )
 }
 
+/// Refuse an existing path that is neither a regular file nor a directory,
+/// before SQLite opens it: a FIFO with no writer blocks in `open`, and a
+/// socket or device is no database.  The entry itself is read
+/// ([`symlink_metadata`](std::fs::symlink_metadata)), so a symbolic link is
+/// refused whatever it points at, and the check names what it saw rather than
+/// following it.  An absent path, or one the metadata call cannot find (an
+/// unsearchable directory, a parent that is not a directory), passes: the
+/// caller's open reports it as it always did.  A directory passes too;
+/// [`inspect`] names that condition itself.
+pub(crate) fn refuse_non_regular<E>(path: &Path, refused: fn(PathBuf) -> E) -> Result<(), E> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let kind = metadata.file_type();
+            if kind.is_file() || kind.is_dir() {
+                Ok(())
+            } else {
+                Err(refused(path.to_owned()))
+            }
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 /// Read the open-relevant facts about `path` without writing anything.
 ///
 /// This is the choke point every open of an index goes through first —
@@ -508,11 +531,14 @@ pub(crate) fn wal_mode_message(path: &Path) -> String {
 /// [`open_readonly`](crate::open_readonly), [`open_recorded`](crate::open_recorded),
 /// the ownership check, and the gate tool's own read-only connection — so it is
 /// where a write-ahead-log file is refused: before SQLite opens it and before
-/// a hot-journal verdict copies anything.
+/// a hot-journal verdict copies anything; and where a path that is not a
+/// regular file is refused, because a FIFO would block in `open` and a socket
+/// or device is no database.
 pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
     if path.is_dir() {
         return Err(OpenError::Directory(path.to_owned()));
     }
+    refuse_non_regular(path, OpenError::NotARegularFile)?;
     if !path.exists() {
         return Ok(ExistingIndex::default());
     }

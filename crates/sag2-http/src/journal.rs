@@ -22,6 +22,9 @@ use crate::transport::{normalize_endpoint, AttemptRecord, HttpTransport};
 /// The service the journal keeps, as `RecordedJev` names it (`model_api.py:134`).
 const SERVICE: &str = "jev";
 
+/// What replaces the API key in a decoded response.
+const REDACTED: &str = "<REDACTED>";
+
 /// A [`Transport`] that answers from a journal and never sends anything: the
 /// replay half of the reference's `RequestJournal.post` (`model_api.py:50-57`).
 ///
@@ -35,8 +38,11 @@ const SERVICE: &str = "jev";
 /// record's path: the saved response must be inspected before the request
 /// is made again (`model_api.py:52-56`).  A stored response that is not a
 /// judge response is [`FatalReason::UndecodableBody`]; its path is in the
-/// crate's error log.  No record is [`JudgeError::DataGap`] with the digest:
-/// a score is never invented.
+/// crate's error log.  A record whose `response` does not equal the parse of
+/// its `raw_response` is [`FatalReason::Journal`] naming the record: the two
+/// fields must corroborate each other, or the record may be corrupted.  No
+/// record is [`JudgeError::DataGap`] with the digest: a score is never
+/// invented.
 ///
 /// The committed `golden/journal` Gate C replays is oracle-derived, not a
 /// provider's: `tools/export_golden.py` generates it for the payloads Gate C
@@ -130,7 +136,9 @@ impl Transport for ReplayTransport {
 /// here is read by the reference.
 ///
 /// **Never the key on disk.**  Neither file holds the API key: the body is
-/// redacted before it is kept, and headers are never written.
+/// redacted before it is kept, and the decoded `response`'s strings are
+/// redacted as well, so an escaped echo (`\u0074…`) the byte-level pass cannot
+/// see does not survive in the parsed object.  Headers are never written.
 ///
 /// **Who decides what.**  The retry loop is the transport's
 /// ([`HttpTransport::request_observed`]); the journal writes and accounts
@@ -323,7 +331,10 @@ impl RequestJournal {
             return Ok(());
         }
         let body = String::from_utf8_lossy(&record.body);
-        let stored = response_object(&body);
+        let stored = response_object(&body).map(|mut stored| {
+            redact_strings(&mut stored, self.transport.api_key());
+            stored
+        });
         let path = key.record();
         let mut value = Object::with_capacity(4);
         value.insert("endpoint", Value::Str(self.transport.endpoint().to_owned()));
@@ -588,6 +599,24 @@ impl Key {
         let Some(stored) = record.remove("response") else {
             return Err(inspect(&path));
         };
+        // The certification instrument's two fields must corroborate each
+        // other: a corrupted or hand-edited record usually leaves one of them
+        // stale, and replaying the decoded object alone would hide that.
+        if let Some(raw_response) = record.get("raw_response") {
+            let parsed = raw_response
+                .as_str()
+                .and_then(|raw_response| serde_json::from_str::<Json>(raw_response).ok());
+            if parsed.as_ref() != Some(&stored) {
+                log::error!(
+                    "the saved response does not agree with raw_response: {}",
+                    path.display()
+                );
+                return Err(journal(format!(
+                    "the saved response does not match raw_response; inspect the record: {}",
+                    path.display()
+                )));
+            }
+        }
         let Json::Object(object) = stored else {
             return Err(inspect(&path));
         };
@@ -677,6 +706,44 @@ fn response_object(body: &str) -> Option<Json> {
         _ => return None,
     }
     Some(parsed)
+}
+
+/// Replace the API key with `<REDACTED>` in every string of a parsed body,
+/// object keys included.
+///
+/// The transport redacts the received bytes, which cannot see an escaped echo
+/// (`\u0074…`) that JSON parsing turns back into the key; the journal promises
+/// neither file holds the key, so the decoded `response` is redacted too.
+fn redact_strings(value: &mut Json, api_key: &str) {
+    if api_key.is_empty() {
+        return;
+    }
+    match value {
+        Json::String(text) => {
+            if text.contains(api_key) {
+                *text = text.replace(api_key, REDACTED);
+            }
+        }
+        Json::Array(items) => {
+            for item in items.iter_mut() {
+                redact_strings(item, api_key);
+            }
+        }
+        Json::Object(object) => {
+            let mut renamed = Map::with_capacity(object.len());
+            for (key, mut value) in std::mem::take(object) {
+                redact_strings(&mut value, api_key);
+                let key = if key.contains(api_key) {
+                    key.replace(api_key, REDACTED)
+                } else {
+                    key
+                };
+                renamed.insert(key, value);
+            }
+            *object = renamed;
+        }
+        Json::Null | Json::Bool(_) | Json::Number(_) => {}
+    }
 }
 
 /// `bool(value)` of a JSON value: false for `null`, `false`, every zero,
