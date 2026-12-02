@@ -192,7 +192,7 @@ pub enum QueryError {
     /// The ranked id has no `chunks` row (Python would raise `KeyError`).
     MissingChunk(i64),
     /// A contentless index has no `source_files` row for a document
-    /// (`sag2.py:543-545`); the reference would raise `TypeError` on `None`.
+    /// (`sag2.py:541`); the reference would raise `TypeError` on `None`.
     SourceMissing {
         /// The document the retrieval asked for.
         document_id: i64,
@@ -201,7 +201,7 @@ pub enum QueryError {
     ///
     /// `source_files.path` is confined to the source tree: the value must be
     /// relative, without a `..` component, and it must name a regular file.
-    /// The reference joins the value with `Path.__truediv__` (`sag2.py:543`),
+    /// The reference joins the value with `Path.__truediv__` (`sag2.py:541`),
     /// so an absolute value replaces the tree and a `..` walks out of it: an
     /// index from someone else could make `search` read any file, serve one
     /// whose digest it records, or tell whether another exists and what it
@@ -218,7 +218,7 @@ pub enum QueryError {
         path: PathBuf,
     },
     /// A contentless index's source file could not be read — deleted, moved, or
-    /// unreadable (`path.read_bytes()`, `sag2.py:544`).
+    /// unreadable (`path.read_bytes()`, `sag2.py:542`).
     SourceIo {
         /// The path the reader resolved (`source_dir / source_files.path`).
         path: PathBuf,
@@ -228,7 +228,7 @@ pub enum QueryError {
     /// A source file no longer hashes to the digest `source_files` recorded.
     ///
     /// The reference raises `ValueError("Source changed since indexing; rebuild
-    /// the index: <path>")` (`sag2.py:546-549`); the message is the reference's,
+    /// the index: <path>")` (`sag2.py:544-546`); the message is the reference's,
     /// so the two implementations name the same remedy.
     SourceChanged {
         /// The path the reader resolved.
@@ -664,7 +664,7 @@ impl<'a> Materializer<'a> {
         Ok(ordered)
     }
 
-    /// Read and verify one document's source file (`sag2.py:543-549`), leaving
+    /// Read and verify one document's source file (`sag2.py:541-547`), leaving
     /// its code points in `self.characters`.
     fn read_document(&mut self, db: &Connection, document_id: i64) -> Result<(), QueryError> {
         let row: Option<(String, String)> = db

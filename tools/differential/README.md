@@ -712,7 +712,7 @@ chunk from the file (`sag2.py:533-558`), and the port now does the same:
   working-directory change.
 * `source_files.path` is confined to the source tree — a deliberate divergence
   from the reference (audit finding 014).  The reference joins the value with
-  Python `Path.__truediv__` semantics (`sag2.py:543`): an absolute path
+  Python `Path.__truediv__` semantics (`sag2.py:541`): an absolute path
   replaces the source directory and `..` walks out of it, so an index can name
   any readable file, a special file included.  The port refuses such a value
   with `QueryError::SourcePath` (`source_path`) before any filesystem access,
