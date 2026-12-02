@@ -622,6 +622,38 @@ fn the_api_key_never_reaches_a_file() {
 }
 
 #[test]
+fn an_escaped_echo_of_the_key_is_redacted_in_the_decoded_response() {
+    let scratch = Scratch::new("escaped-key");
+    let server = MockServer::start();
+    // `\u0074` is `t`: the byte-level redaction sees no `t9-secret-key`, but
+    // parsing the body turns the escape back into the key.
+    let body = r#"{"model":"jev-1","answers":{},"echo":"\u00749-secret-key"}"#;
+    server.push(Step::respond(200, body));
+    let journal = journal(&scratch, &server, &Delays::default());
+    journal.request(&payload()).expect("a judge response");
+
+    let record = files(&scratch)
+        .into_iter()
+        .find(|name| !name.contains(".attempt-"))
+        .expect("the record file");
+    let parsed: Json = serde_json::from_str(&read(&scratch, &record)).expect("JSON");
+    assert_eq!(
+        parsed["response"]["echo"],
+        json!("<REDACTED>"),
+        "the decoded echo holds the key: {parsed}"
+    );
+    assert!(
+        parsed["raw_response"]
+            .as_str()
+            .is_some_and(|raw| raw.contains(r"\u00749-secret-key")),
+        "the raw body still holds the escaped form: {parsed}"
+    );
+    for name in files(&scratch) {
+        assert!(!read(&scratch, &name).contains(KEY), "{name} holds the key");
+    }
+}
+
+#[test]
 fn usage_and_cost_are_accounted_per_service() {
     let scratch = Scratch::new("usage");
     let server = MockServer::start();

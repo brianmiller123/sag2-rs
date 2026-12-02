@@ -326,6 +326,12 @@ impl HttpTransport {
         &self.endpoint
     }
 
+    /// The key requests are authorized with; the journal redacts it from a
+    /// decoded response as well as from the received bytes.
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
     /// Sends `payload` with the reference's retry loop, handing `observer`
     /// one record per attempt that ended, before deciding what follows it.
     /// An attempt the cancel channel cuts short ends no record: the call
