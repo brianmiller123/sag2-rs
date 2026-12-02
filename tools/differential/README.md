@@ -671,11 +671,12 @@ The `differential-golden` CI job builds both release binaries on
 checker replays (`test_query_comparator.py`, `test_judge_comparator.py`) and of
 the `bench-determinism` gate's comparator — `tools/ci/test_compare_bench.py`,
 the suite of `tools/ci/compare_bench.py` (`crates/sag2-bench/README.md`, "CI
-determinism gate") — then the checker command above with
+determinism gate") — and the PUD recall harness's self-test,
+`python3 tools/recall/test_pud.py`, then the checker command above with
 `--work "$RUNNER_TEMP/differential-golden"`, and uploads that directory
 (index, port dumps, `report.txt`) with `if: always()` so a red run is
-diagnosable.  It asserts no timing value.  Total golden size and the checker's
-runtime are bounded by the plan (500 KB / 5 minutes).
+diagnosable.  It asserts no timing value.  Total golden size and the
+checker's runtime are bounded by the plan (500 KB / 5 minutes).
 
 ## Contentless (`source_dir`) read path
 

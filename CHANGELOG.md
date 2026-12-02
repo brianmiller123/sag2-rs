@@ -195,7 +195,7 @@ behaviour, the port's, and the reason.
   interpreter (CPython 3.10.18) with the reference's packages, although the reference declares
   `requires-python = ">=3.11"`: with stubs (`tiktoken`, `pyuca`) and a backport of
   `hashlib.file_digest`, a documented deviation of the certification instrument.  It is stated
-  where the harness is: `tools/differential/README.md`, "Coverage boundary" (`11c6929`)
+  where the harness is: `tools/differential/README.md`, "Reference environment" (`11c6929`)
   (`#fix-017`).
 
 ### Compatibility decisions
