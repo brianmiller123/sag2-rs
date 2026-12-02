@@ -655,7 +655,9 @@ fn open_index(path: &Path) -> Result<Connection, String> {
     if let Err(error) = sag2_index::inspect(path) {
         if matches!(
             error,
-            sag2_index::OpenError::WalBeside { .. } | sag2_index::OpenError::WalMode { .. }
+            sag2_index::OpenError::WalBeside { .. }
+                | sag2_index::OpenError::WalMode { .. }
+                | sag2_index::OpenError::NotARegularFile(_)
         ) {
             return Err(error.to_string());
         }

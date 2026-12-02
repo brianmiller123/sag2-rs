@@ -24,6 +24,15 @@ pub enum OpenError {
     /// is the opaque `disk I/O error`.  The path is kept so a library caller
     /// can name it; [`Display`](std::fmt::Display) reports the OS cause.
     Directory(PathBuf),
+    /// The path exists but is neither a regular file nor a directory: a FIFO,
+    /// a socket, or a device.
+    ///
+    /// Diagnosed before SQLite sees the path, from the entry itself
+    /// ([`symlink_metadata`](std::fs::symlink_metadata)), so a symbolic link
+    /// is refused too.  A FIFO with no writer blocks an `open` for ever, and
+    /// the others are no database; the path is kept so a library caller can
+    /// name it.
+    NotARegularFile(PathBuf),
     /// The database has no `metadata` row, so its provenance is unknown.
     MissingSignature,
     /// The stored signature is not the one this corpus produces.
@@ -232,6 +241,12 @@ impl std::fmt::Display for OpenError {
                 write!(formatter, "index not found: {}", path.display())
             }
             OpenError::Directory(_) => write!(formatter, "is a directory"),
+            OpenError::NotARegularFile(path) => write!(
+                formatter,
+                "the index {} is not a regular file (a FIFO, socket or device); \
+                 refusing to open it: opening it can block or is not a database",
+                path.display()
+            ),
             OpenError::MissingSignature => {
                 write!(
                     formatter,
