@@ -646,8 +646,9 @@ Procedure:
 3. Run the checker and its suite against the regenerated golden; both must
    pass, and `ci_check.py` errors on any file in `golden/` the manifest does not
    list (a stale leftover reference file is a failure, not ignored).  Run the
-   suite of `tools/ci/compare_bench.py` with them: the `differential-golden` job
-   runs it in the same step, and it needs no binary.
+   suite of `tools/ci/compare_bench.py` alongside them: the `differential-golden`
+   job runs it as its own step (`bench comparator tests`), and it needs no
+   binary.
 4. Commit the golden and the manifest together.  Never edit a reference dump by
    hand, and never relax a selector to make a run green: a dropped stage is
    exit 3.
@@ -673,7 +674,10 @@ the `bench-determinism` gate's comparator — `tools/ci/test_compare_bench.py`,
 the suite of `tools/ci/compare_bench.py` (`crates/sag2-bench/README.md`, "CI
 determinism gate") — and the PUD recall harness's self-test,
 `python3 tools/recall/test_pud.py`, then the checker command above with
-`--work "$RUNNER_TEMP/differential-golden"`, and uploads that directory
+`--work "$RUNNER_TEMP/differential-golden"`, then the same checker once more
+on the contentless golden — `python3 tools/differential/ci_check.py
+--source-golden --bench target/release/sag2-bench`, with `--work
+"$RUNNER_TEMP/differential-source-golden"` — and uploads both directories
 (index, port dumps, `report.txt`) with `if: always()` so a red run is
 diagnosable.  It asserts no timing value.  Total golden size and the
 checker's runtime are bounded by the plan (500 KB / 5 minutes).
