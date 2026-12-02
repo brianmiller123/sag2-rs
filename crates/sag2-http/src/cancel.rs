@@ -9,7 +9,7 @@ use tokio::sync::watch;
 /// A latch that stops the retries of every transport holding a clone of it:
 /// the owner's channel ([`crate::HttpTransport::with_cancel`]), which every
 /// request of the transport listens to, or a round's
-/// ([`crate::HttpTransport::canceller`]), which only the requests of that
+/// ([`sag2::Transport::canceller`]), which only the requests of that
 /// round listen to.
 #[derive(Clone)]
 pub struct Cancel {

@@ -137,8 +137,8 @@ struct Engine {
 }
 
 thread_local! {
-    /// The rounds open on this thread, innermost last: [`HttpTransport::canceller`]
-    /// pushes one, [`HttpTransport::end_round`] pops it, and a request listens
+    /// The rounds open on this thread, innermost last: [`sag2::Transport::canceller`]
+    /// pushes one, [`sag2::Transport::end_round`] pops it, and a request listens
     /// to every round on the stack — its own and the ones enclosing it.  Rounds
     /// do not nest in this workspace, and debug builds assert it: `canceller`
     /// refuses to open a round over an open one.
