@@ -20,9 +20,10 @@ Gates A–D byte-certify the default pipeline against the Python reference on th
   the code; a golden moves only under
   [the golden refresh rule](CONTRIBUTING.md#the-golden-refresh-rule).
 - **Never weaken a gate to make it green**: no hand-edited reference dump, no relaxed selector,
-  no "print only" in place of an assertion (`tools/differential/README.md`, "Refresh protocol";
-  `crates/sag2-bench/README.md`, "CI determinism gate").
-- **Never write to the reference checkout.** Any other revision of it is a different contract.
+  no "print only" in place of an assertion — the weakenings `tools/differential/README.md`,
+  "Refresh protocol", and `crates/sag2-bench/README.md`, "CI determinism gate", name.
+- **The reference checkout** — the rule that protects it, and the revision it must be at, are in
+  [Setup](CONTRIBUTING.md#setup).
 
 An agent session does not decide that a byte-moving change is intended. It records the
 divergence it observes, with the command and the output that show it, and leaves the decision
@@ -53,9 +54,8 @@ cannot be trusted; run it from the repository root, because `--golden` is relati
 working directory. [CONTRIBUTING.md](CONTRIBUTING.md#the-gates) has the rest of the matrix —
 the feature builds, the lindera targets, the Python suites, the supply-chain commands.
 
-Verify a change with the suites and gates it touches, and keep each command's output with its
-exit status as evidence; the repository's full matrix is the workflow's job, not a prerequisite
-for a pull request ([what a pull request must show](CONTRIBUTING.md#what-a-pull-request-must-show)).
+What a change's verification must show, and the evidence it keeps, is [what a pull request must
+show](CONTRIBUTING.md#what-a-pull-request-must-show).
 
 ## Rules by topic
 
@@ -76,9 +76,8 @@ Each lives in `CONTRIBUTING.md`; none is restated here.
 
 The [checkout discipline](CONTRIBUTING.md#checkout-discipline) is the same for an agent; a
 session adds two checks of its own. Before the first write, confirm the checkout with
-`git rev-parse --show-toplevel` and never fall back to the integration checkout. Commit with the
-configured identity — `git config user.name` and `user.email` are set; never override them and
-never synthesize one.
+`git rev-parse --show-toplevel` against that discipline. Commit with the configured identity —
+`git config user.name` and `user.email` are set; never override them and never synthesize one.
 
 ## Records outside the repository
 
