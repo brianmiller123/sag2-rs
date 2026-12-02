@@ -208,7 +208,8 @@ Every dependency change carries its records; the `supply-chain` job checks them 
 - **A `CHANGELOG.md` entry** under `[Unreleased]`, under the existing heading (`Added`, `Changed`,
   `Fixed`), ending with the same tag and naming the commit that carries the change, in the terms
   the file's preamble sets. A behaviour that is deliberately not the reference's goes under
-  `### Reference divergences`; a public type that gained members, under `### Compatibility
+  `### Reference divergences`; a deviation of the differential harness itself, under
+  `### Certification instrument`; a public type that gained members, under `### Compatibility
   decisions`.
 - **The golden with its format change**: when a deliberate change moves a golden, the
   regenerated golden is in the same commit, under the rule above.

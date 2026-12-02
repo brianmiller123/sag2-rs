@@ -54,8 +54,8 @@ cannot be trusted; run it from the repository root, because `--golden` is relati
 working directory. [CONTRIBUTING.md](CONTRIBUTING.md#the-gates) has the rest of the matrix —
 the feature builds, the lindera targets, the Python suites, the supply-chain commands.
 
-What a change's verification must show, and the evidence it keeps, is [what a pull request must
-show](CONTRIBUTING.md#what-a-pull-request-must-show).
+The verification and the evidence a change carries are set by
+[what a pull request must show](CONTRIBUTING.md#what-a-pull-request-must-show).
 
 ## Rules by topic
 

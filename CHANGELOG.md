@@ -170,11 +170,11 @@ behaviour, the port's, and the reason.
   attempt file per attempt and no record until an intact attempt (the reference dies on that
   file's `json.loads(None)`); an un-followed 3xx is a status error where the reference would
   decode a JSON body under it as a success; the `usage` decode is stricter than
-  `sag2.py:904-905`, and a cancelled attempt leaves no record (`3c299cd`, `2c8e8de`,
-  `6bb8286`, `6866611`; both rulings are recorded in the plan's `task-9-report.md`, "Fix
-  round", WARN 6 and WARN 5, outside this repository) (`#fix-002`).
+  `sag2.py:904-905` (`decode`'s doc, `crates/sag2-http/src/decode.rs`), and a cancelled attempt
+  leaves no record (`AttemptRecord`'s doc, `crates/sag2-http/src/transport.rs`) (`3c299cd`,
+  `2c8e8de`, `6bb8286`, `6866611`) (`#fix-002`).
 - **A panicking judge and an abandoned search surface alike, as `AsyncError::Cancelled`.** The
-  reference gathers its judge rounds with `asyncio.gather` (`sag2.py:909` over `score_batch`,
+  reference gathers a round's batches with `asyncio.gather` (`sag2.py:909` over `score_batch`,
   `:881-883`): cancelling the task ends the coroutines, and an exception raised inside the
   judge propagates as that exception.  The port reports both outcomes as the one variant — the
   mapping predates this change, and `crates/sag2/tests/async_api.rs` pins it (`059c030`)
@@ -204,6 +204,7 @@ behaviour, the port's, and the reason.
   plan (`plans/fix-2026-11-24-audit.md`, outside this repository): the design's P4 made a
   wheel and `pytest -q` against the read-only reference the acceptance; that exit criterion
   is withdrawn. Delivered instead: `cargo deny` behind `deny.toml`, `THIRD_PARTY.md`,
+  Dependabot, and the reference test suite's behaviours that had no Rust-side check ported
   as Rust tests — the query cache's key semantics and eviction, the English initials in
   `SENTENCES`, the judge's token budgets (`b304d5b`) and the async cancellation contract, the
   permit held until the blocking task ends and a panic reported as `Cancelled` (`059c030`)

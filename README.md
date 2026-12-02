@@ -326,8 +326,8 @@ The `state` column is what the fixture asserts:
   for ru/el, an Arabic stemmer, Vietnamese word boundaries).  A whole word is
   one token for them, but an inflected form is still a different term, which is
   what the stemmer has to fix.  The word rate is reported but **not** asserted,
-  because a target would only restate the gap.  Batch 2 is not scheduled: it waits on the
-  dataset (the design document's P5 record).
+  because a target would only restate the gap.  Batch 2 is not scheduled: it reopens when a
+  language outside the shipped profiles is needed (the design document's record of 2026-11-24).
 * **dictionary required** - `ja` cannot tokenise without a runtime dictionary
   and its CI job sets no `SAG2_DICT_DIR`, so there is nothing to measure offline.  It returns
   `AnalysisError::DictionaryMissing` instead of a character-level stream, which
@@ -355,8 +355,9 @@ French, Korean and Polish all reach 1.00 (from 0.50, n/a and 0.58), and no R@10
 number drops.  Hindi reaches 1.00 as well: nukta (ccc 7) and virama (ccc 9) are
 joiners, so `सड़क` and `ट्रेन` are one token each and the word rate moved from
 0.42 to 1.00.  Vietnamese stays at 0.17 because its words are space-separated
-syllables that need their own word boundary, not a character class; that
-is §5 batch 2 work, which is not scheduled: it waits on the dataset.
+syllables that need their own word boundary, not a character class; that is §5 batch 2
+work, which is not scheduled; it reopens when a language outside the shipped profiles is
+needed.
 
 ## Query modes
 
