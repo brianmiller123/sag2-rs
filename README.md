@@ -326,10 +326,10 @@ The `state` column is what the fixture asserts:
   for ru/el, an Arabic stemmer, Vietnamese word boundaries).  A whole word is
   one token for them, but an inflected form is still a different term, which is
   what the stemmer has to fix.  The word rate is reported but **not** asserted,
-  because a target would only restate the gap.
+  because a target would only restate the gap.  Batch 2 is not scheduled: it waits on the
+  dataset (the design document's P5 record).
 * **dictionary required** - `ja` cannot tokenise without a runtime dictionary
-  and its CI job sets no `SAG2_DICT_DIR`, so there is nothing to measure offline.  It
-  returns
+  and its CI job sets no `SAG2_DICT_DIR`, so there is nothing to measure offline.  It returns
   `AnalysisError::DictionaryMissing` instead of a character-level stream, which
   is asserted for every content word.
 * **no fixture pack** - `he` has a registered profile
@@ -356,7 +356,7 @@ number drops.  Hindi reaches 1.00 as well: nukta (ccc 7) and virama (ccc 9) are
 joiners, so `सड़क` and `ट्रेन` are one token each and the word rate moved from
 0.42 to 1.00.  Vietnamese stays at 0.17 because its words are space-separated
 syllables that need their own word boundary, not a character class; that
-remains §5 batch 2 work.
+is §5 batch 2 work, which is not scheduled: it waits on the dataset.
 
 ## Query modes
 
@@ -468,8 +468,7 @@ core table is missing.  A user file whose only table happens to be called
 `metadata` passes neither proof and is refused, and a file with a hot journal is
 judged on a copy in `.<file name>.sag2-index-verify-<pid>-<n>` beside the index, so it is
 refused with its bytes untouched; the directory is removed when the verification ends, and a
-process killed hard during it leaves it behind — it holds only a copy and is safe to delete.
- A
+process killed hard during it leaves it behind — it holds only a copy and is safe to delete.  A
 proven index whose tables drifted from this build's schema (a renamed or dropped
 column, or a missing core table on a file that still records `format_version`)
 is *rebuilt* rather than refused: it is this build's data, and the rebuild
@@ -483,14 +482,18 @@ pipeline.  `--limit` is accepted up to `i64::MAX`: SQLite binds a signed 64-bit
 failure instead.  Exit codes: `0` success, `3` a usage, build or open failure
 (the message is the typed error, never a panic).
 
-An index whose header declares WAL mode, or that has a `-wal` file beside it, is refused
-before SQLite opens it — `OpenError::WalMode` or `OpenError::WalBeside`, on every open,
-`build` and `search` included — because SQLite 3.50.2 reads such a pair as a WAL database and
-can return uninitialized page-cache memory (`CVE-2026-119375`).  This port writes
-rollback-journal indexes only, so such a file came from another tool: delete the `-wal`, or
-build the index again.
+An index is refused before SQLite opens it — on every open, `build` and `search` included —
+because SQLite 3.50.2 reads a database with a `-wal` beside it, or a header in WAL mode, as a
+WAL database and can return uninitialized page-cache memory (`CVE-2026-119375`); this port
+writes rollback-journal indexes, never a `-wal` and never a WAL-mode file.  One clause per
+refusal.  `OpenError::WalBeside { path, wal }`: a `-wal` sits beside the index and came from
+another tool — `wal` names the entry to delete; delete it and open the index again.
+`OpenError::WalMode { path }`: the header declares WAL mode, so the file is another tool's WAL
+database — do not delete its `-wal`, which may hold committed transactions; build the index
+again at another path, or delete this file and build again.  When both hold, `WalMode` is
+reported first, for that reason.
 
-Both binaries install a logger before any library call: the errors and warnings the
+`sag2-cli` and `sag2-bench` install a logger before any library call: the errors and warnings
 libraries emit print on stderr as `<level> <module path>: <message>`, and `SAG2_LOG` names
 another maximum for the run — one of `off`, `error`, `warn`, `info`, `debug`, `trace`;
 unset or misspelt, it means `warn`.
@@ -588,9 +591,10 @@ cargo run -p sag2-linktest
 CI (`.github/workflows/ci.yml`) runs ten jobs: `fmt` (`fmt --all --check`), `clippy`
 (`clippy -D warnings` over the workspace and over `sag2` with `async` and with no default
 features), `msrv (1.88)`, the test suite on Linux/macOS/Windows (plus `sag2` with `async`),
-the `feature matrix` (the `--no-default-features` build of every crate and the `sag2` feature
-combinations), the `multilingual fixture` job (the fixture above, the `lindera` build through
-every crate that forwards it, and the two lindera test targets on `ipadic-mini`), `gates A-D`
+the `feature matrix` (the `--no-default-features` build of seven crates — every member but
+`sag2-http`, `sag2-bench` and `sag2-unicode-tool` — and the `sag2` feature combinations), the
+`multilingual fixture` job (the fixture above, the `lindera` build through every crate that
+forwards it, and the two lindera test targets on `ipadic-mini`), `gates A-D`
 (all four gates against the committed `golden/` fixtures; the job checks the reference out at
 the commit `golden/manifest.json` records, into the sibling `SAG-Benchmark`),
 `bench-determinism`, which rebuilds the synthetic 2000×400 corpus three times and compares the
