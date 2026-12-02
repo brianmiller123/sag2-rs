@@ -51,6 +51,25 @@ fn run_in(test: &str, variables: &[(&str, &str)]) {
     );
 }
 
+/// Runs the test named `test` in a child process whose environment is exactly
+/// `variables`; unlike [`run_in`], a value may be any `OsString`, so a
+/// non-UTF-8 one can be set.
+#[cfg(unix)]
+fn run_in_os(test: &str, variables: &[(&str, std::ffi::OsString)]) {
+    let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+    command.args(["--exact", test]).env_clear().env(CHILD, "1");
+    for (name, value) in variables {
+        command.env(name, value);
+    }
+    let output = command.output().expect("the child run");
+    assert!(
+        output.status.success(),
+        "`{test}` in a child process failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The test's child branch, when this is the child: what it was given.
 fn child_file() -> Option<PathBuf> {
     std::env::var_os(CHILD).map(|_| PathBuf::from(std::env::var_os(FILE).expect("the file")))
@@ -279,5 +298,41 @@ fn an_empty_variable_in_the_environment_still_wins_over_the_file() {
     run_in(
         "an_empty_variable_in_the_environment_still_wins_over_the_file",
         &[(FILE, &path.display().to_string()), ("JEV_API_KEY", "")],
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn a_non_utf8_environment_value_is_not_taken_from_the_file() {
+    // python-dotenv's `load_dotenv` tests presence, not decodability: the
+    // environment's value is never replaced by the file's.
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    if let Some(path) = child_file() {
+        assert_eq!(
+            JudgeConfig::from_env_file(&path, TIMEOUT)
+                .expect_err("the environment's JEV_MODEL cannot be carried as UTF-8"),
+            ConfigError::Missing {
+                name: "JEV_MODEL".to_owned()
+            }
+        );
+        return;
+    }
+    let scratch = Scratch::new("non-utf8-env");
+    let path = scratch.path().join(".env");
+    std::fs::write(
+        &path,
+        "JEV_BASE_URL=http://127.0.0.1:9/\nJEV_MODEL=from-file\nJEV_API_KEY=from-file\n",
+    )
+    .expect("the env file");
+    run_in_os(
+        "a_non_utf8_environment_value_is_not_taken_from_the_file",
+        &[
+            (FILE, path.display().to_string().into()),
+            ("JEV_BASE_URL", "http://127.0.0.1:9/".into()),
+            ("JEV_API_KEY", "from-env".into()),
+            ("JEV_MODEL", OsString::from_vec(vec![b'x', 0xff, b'y'])),
+        ],
     );
 }

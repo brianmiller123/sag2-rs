@@ -76,6 +76,9 @@ impl JudgeConfig {
     /// [`Self::from_lookup`] over the process environment and the env file at
     /// `path`, as `load_dotenv` loads it (`run_sag2_benchmark.py:536`): a
     /// variable the environment has, empty or not, is not taken from the file.
+    /// Presence is the variable name, not a decodable value: a non-UTF-8 value
+    /// cannot become a `String`, so it reads as missing rather than letting the
+    /// file supply the name's value.
     ///
     /// The file holds `KEY=VALUE` lines.  A blank line or one starting with
     /// `#` is skipped; the key and the value are trimmed; a matching pair of
@@ -85,7 +88,13 @@ impl JudgeConfig {
     pub fn from_env_file(path: &Path, timeout: Duration) -> Result<Self, ConfigError> {
         let file = read_env_file(path)?;
         Self::from_lookup(
-            |name| std::env::var(name).ok().or_else(|| file.get(name).cloned()),
+            |name| {
+                if std::env::var_os(name).is_some() {
+                    std::env::var(name).ok()
+                } else {
+                    file.get(name).cloned()
+                }
+            },
             timeout,
         )
     }
