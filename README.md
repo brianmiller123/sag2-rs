@@ -564,11 +564,11 @@ it look as though a morphological one had been used.
 | `sag2-unicode-tool` | unpublished generator: rewrites `crates/sag2-core/data/unicode/*.bin` from the exporter's `golden/unicode_*.bin.gz`. `sag2-core` ships that output, so a `cargo package`d crate builds without `golden/` |
 | `sag2-http` | the judge over HTTP: `HttpTransport` implements `Transport` with the reference's retry matrix, backoff and cancel channel, and reads the endpoint and key from `JEV_*`; `ReplayTransport` replays the request journal that `golden/journal/` holds and `verify --gate C --fixtures journal` certifies |
 
-`sag2-json`, `sag2-rank-sys`, `sag2-core`, `sag2-index`, `sag2` and `sag2-cli`
-are publishable: their edges go through `[workspace.dependencies]` (path plus
-`version`), the shared metadata lives in `[workspace.package]`, and each crate
-carries its own `README.md` and `LICENSE`.  `sag2-http` has the same edges and metadata
-but no `README.md` or `LICENSE` of its own; `sag2-linktest` and `sag2-unicode-tool` are
+`sag2-json`, `sag2-rank-sys`, `sag2-core`, `sag2-index`, `sag2`, `sag2-cli` and
+`sag2-http` are publishable: their edges go through `[workspace.dependencies]`
+(path plus `version`), the shared metadata lives in `[workspace.package]`, and
+each crate carries its own `README.md` and `LICENSE` (`cargo package --list -p
+sag2-http` lists both).  `sag2-linktest` and `sag2-unicode-tool` are
 `publish = false`.
 
 The `sag2` examples (`examples/bm25_only.rs`, `examples/oracle_search.rs`) and
