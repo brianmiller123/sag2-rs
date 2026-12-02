@@ -366,8 +366,9 @@ fn two_rounds_on_one_thread_do_not_share_a_canceller() {
 
 /// Rounds do not nest on a thread here: a wrapper that hands `canceller` on
 /// without `end_round` leaves its round open, and the next `canceller` on
-/// that thread refuses it in a debug build.  The stack lives on this test's
-/// own thread and dies with it.
+/// that thread refuses it in a debug build.  The refusal is caught, the open
+/// round ended and the panic resumed, so nothing stays on the thread for a
+/// later test that shares it.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "a round is already open on this thread")]
@@ -380,9 +381,15 @@ fn a_second_round_on_one_thread_is_refused_in_debug() {
         .expect("the judge and the journal pass their transport's handle on");
     drop(first);
 
-    judge
-        .canceller()
-        .expect("a second round on one thread is refused before this line");
+    let Err(refusal) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        judge
+            .canceller()
+            .expect("a second round on one thread is refused before this line");
+    })) else {
+        unreachable!("a second round on one thread is refused in a debug build");
+    };
+    judge.end_round();
+    std::panic::resume_unwind(refusal);
 }
 
 #[test]
