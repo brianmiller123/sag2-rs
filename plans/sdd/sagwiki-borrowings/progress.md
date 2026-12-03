@@ -7,4 +7,8 @@ Plan: `plans/2026-12-03-sagwiki-borrowings.md`
   `main` @ `92bfdcd` untouched. No `mstar` engine/store. Warm worktree targets reused.
 - Branches: `feat/sagwiki-borrowings` (integration) from `680eece`;
   `feat/sagwiki-a` (track A, `fix-audit-t3`), `feat/sagwiki-b` (track B, `fix-audit-t2`).
-- Plan written; Batch 1 = A1, A2, A3, A5 (track A) and A7, A4 (track B); docs A6/A8/A9 next.
+- Plan written and committed (`8db1e03`).
+- Batch 1 dispatched (2 implementers, disjoint files):
+  - `IndexHardening` on `feat/sagwiki-a`: A1 busy_timeout, A4 build control, A2 bm25 canary, A3 token-cache bound, A5 native-endian stats.
+  - `CoreSurfaces` on `feat/sagwiki-b`: A7 cancellation+generation pin, A9 request contract, A6 docs, A8 agent skill.
+- Next: merge both tracks into `feat/sagwiki-borrowings`, one QC review, PM acceptance.
