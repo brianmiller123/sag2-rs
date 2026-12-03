@@ -873,6 +873,11 @@ mod tests {
 
     #[test]
     fn idfs_skip_the_leading_double() {
+        // The round-trip is order-agnostic on a little-endian host: the same
+        // fixture passes with the old `from_le_bytes`, so this test does not
+        // pin the native-order decision there.  The contract is documented at
+        // the writer (`vendor/sag_rank.c`) and the reference reader
+        // (`W/core/src/store.rs`), not enforced by this assertion.
         let mut blob = Vec::new();
         for value in [7.5_f64, 1.0, 2.0] {
             // Native order, as `sag_stats` writes the C `double`s.
