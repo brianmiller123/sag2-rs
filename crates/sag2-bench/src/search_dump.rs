@@ -1191,6 +1191,8 @@ fn search_class(error: &SearchError) -> &'static str {
         SearchError::Judge(JudgeError::Fatal { .. }) => "judge_fatal",
         SearchError::Judge(JudgeError::Cancelled) => "judge_cancelled",
         SearchError::Dpp(_) => "dpp",
+        SearchError::Cancelled => "cancelled",
+        SearchError::IndexChanged => "index_changed",
         _ => "other",
     }
 }
