@@ -555,7 +555,11 @@ path's FTS rows first (through its `chunks.id` rows, then `chunks` and
 allocates a new file's id above the current maximum (and its chunk ids above
 `max(chunks.id)`), skips a file whose digest still matches, then recomputes
 `index_statistics` and the corpus signature in one transaction; a failed update
-rolls back and leaves the previous artifact byte-identical and searchable.  A
+rolls back and leaves the previous artifact byte-identical and searchable.
+`--chunk-chars`, `--profile` and `--chunk-profile` must reproduce the build's
+analysis; the profile and chunk profile default to the values the index
+records, and a different explicit value is refused, naming the stored and
+requested policy.  A
 `contentless_delete=1` delete writes a tombstone and leaves FTS5's persisted
 BM25 averages record counting the removed documents, so the update restores
 that record from the live `%_docsize` rows (`N` and the per-column token

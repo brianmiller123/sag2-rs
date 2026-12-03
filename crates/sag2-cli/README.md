@@ -19,7 +19,10 @@ statistics and the corpus signature.  An unchanged tree is a no-op that writes
 nothing.  Reads of such an index need `--source-dir`.  The mode is opt-in: a
 plain `build` still writes the materialised index byte for byte as before, and
 an index built with `--walk-policy` or `--skip-invalid` must be rebuilt rather
-than updated.
+than updated.  `--incremental` takes its source tree from `--input`; an
+explicit `--source-dir` is refused rather than ignored.  `update` reuses the
+profile and chunk layout the index's signature records, so the build's
+`--chunk-profile` does not have to be repeated.
 
 Part of <https://github.com/brianmiller123/sag2-rs>. MIT licensed.
 

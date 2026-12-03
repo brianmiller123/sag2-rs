@@ -2036,4 +2036,33 @@ fn update_refuses_a_non_incremental_index_and_a_file_input() {
         "{}",
         stderr(&refused)
     );
+
+    // `--incremental` reads the tree from `--input`; an explicit `--source-dir`
+    // must be refused, not silently ignored.
+    let conflict = directory.path().join("conflict.sqlite");
+    let refused = run(&[
+        "build",
+        "--incremental",
+        "--source-dir",
+        tree_path,
+        "--input",
+        tree_path,
+        "--output",
+        conflict.to_str().expect("path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stdout(&refused));
+    let message = stderr(&refused);
+    assert!(
+        message.contains("--incremental and --source-dir cannot be combined"),
+        "{}",
+        message
+    );
+    assert!(
+        message.contains("from --input"),
+        "the refusal must say where the tree comes from:\n{message}"
+    );
+    assert!(
+        !conflict.exists(),
+        "a refused build must not create the output"
+    );
 }

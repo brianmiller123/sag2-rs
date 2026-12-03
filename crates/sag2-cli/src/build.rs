@@ -56,15 +56,19 @@ directory: each corpus row's path is read from it instead of storing the text, a
 source_files records the relative path and sha256, so read, grep, list, search \
 and the MCP server can address the files (pass the same tree with their \
 --source-dir).  A JSONL row must then name a path, and a directory --input uses \
-the relative paths below it.  Without the flag the index is materialised exactly \
-as before.  --incremental builds the opt-in incremental layout for a directory \
---input: the contentless `source_files` path map plus `chunk_fts` with \
+the relative paths below it.  It cannot be combined with --incremental, which \
+supplies --input as the tree itself.  Without the flag the index is materialised \
+exactly as before.  --incremental builds the opt-in incremental layout for a \
+directory --input: the contentless `source_files` path map plus `chunk_fts` with \
 `contentless_delete=1`, which `sag2-cli update` can then patch document by \
 document.  It is refused for a JSONL input and cannot be combined with \
---walk-policy or --skip-invalid (the update re-walks the tree unfiltered and \
-needs every file readable).  The artifact's metadata.signature is the same one a \
-default build of the same tree writes, so the two layouts read back identically; \
-reads of this contentless index need --source-dir.";
+--source-dir (the tree is --input), --walk-policy or --skip-invalid (the update \
+re-walks the tree unfiltered and needs every file readable).  The artifact's \
+metadata.signature is the same one a default build of the same tree writes, so \
+the two layouts read back identically; an existing contentless index whose \
+`chunk_fts` lacks `contentless_delete=1` is rebuilt in place and reported as \
+`rebuilt: IncrementalSchema`, so this flag is also how an older artifact becomes \
+updatable.  Reads of this contentless index need --source-dir.";
 
 /// Parse `--chunk-profile`'s comma-separated spec.
 ///
@@ -74,7 +78,7 @@ reads of this contentless index need --source-dir.";
 /// all-whitespace value is [`ChunkProfile::DEFAULT`](sag2::ChunkProfile::DEFAULT),
 /// so the flag cannot change the default layout by accident.  An unknown token
 /// is a usage error naming the accepted values.
-fn parse_chunk_profile(spec: &str) -> Result<sag2::ChunkProfile, String> {
+pub(crate) fn parse_chunk_profile(spec: &str) -> Result<sag2::ChunkProfile, String> {
     const ACCEPTED: &str = "tables, formulas, bounded, resources, structured, all";
     let mut profile = sag2::ChunkProfile::DEFAULT;
     if spec.trim().is_empty() {
@@ -197,6 +201,13 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     }
     let input = input.ok_or_else(|| format!("--input is required\n{USAGE}"))?;
     let output = output.ok_or_else(|| format!("--output is required\n{USAGE}"))?;
+    if incremental && source_dir.is_some() {
+        return Err(format!(
+            "--incremental and --source-dir cannot be combined: --incremental reads the source \
+             tree from --input itself, so an explicit --source-dir would be silently ignored.  \
+             Pass the tree as --input (or drop --incremental for a plain contentless build)\n{USAGE}"
+        ));
+    }
     if walk_policy && input.is_file() {
         return Err(format!(
             "--walk-policy needs a directory --input; {} is not a directory\n{USAGE}",
