@@ -80,6 +80,16 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
   B1 fixed the silent zero, not the stored-path shape.
 - Wave 2b/2c QC pending; batch 2c in flight: B10/B11/B15/B19 and B8 + B18 measurement.
 
+## Batch 2 completion
+- B10 `de5eecb` `SearchOptions::product()` + `top`/`distinct_files`; B11 `9b93d4b`
+  `FinalRanking::{Dpp,Relevance}`; B15 `f5a3490` 2000-code-point CLI cap (empty query stays legal,
+  documented deviation); B19 `7d4c7ae` `--json` (py_repr floats, null source fields on materialised,
+  `source_identity` SQL). Merged `d77d566`; merge conflicts resolved in `options.rs`/`search.rs`/
+  `tests/build_search.rs` (both `--json` and `--with-line-columns` kept; one missing test brace).
+  PM-verified: CLI `build_search` 19/19, CLI bin 32/32, oracle 15/15, rustfmt clean.
+- Batch 2 is now complete on the integration branch; QC (`qc3.md`) and wave 3a
+  (B3/B4/B6 chunk profiles, B5 per-file isolation) in flight.
+
 ## B8 / B18 result
 - B8 `3c4dab6` merged `d2efd99`: `line_column` (1-based, code-point columns) + `Hit::line_column`
   + CLI `--with-line-columns` (fifth field; default line unchanged). `chunk` 12/12, `a_hit_cites` 1/1,
