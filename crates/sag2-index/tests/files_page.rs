@@ -111,7 +111,7 @@ fn a_page_lists_one_row_per_document_with_the_best_chunk() {
     );
 
     let (hits, pagination) = index
-        .search_files_page(&expression, &excluded, 1, 10)
+        .search_files_page(&expression, &excluded, 1, 10, None)
         .expect("the page");
     assert_eq!(
         pagination,
@@ -160,7 +160,7 @@ fn equal_scores_keep_ascending_id_order() {
     let index = open(&fixture);
     let expression = index.match_query("marker").expect("expression");
     let (hits, pagination) = index
-        .search_files_page(&expression, &BTreeSet::new(), 1, 10)
+        .search_files_page(&expression, &BTreeSet::new(), 1, 10, None)
         .expect("the page");
     assert_eq!(pagination.total, 2);
     assert_eq!(hits.len(), 2);
@@ -192,23 +192,23 @@ fn page_boundaries_are_clamped() {
     let excluded = BTreeSet::new();
 
     let unpaged = index
-        .search_files_page(&expression, &excluded, 1, 10)
+        .search_files_page(&expression, &excluded, 1, 10, None)
         .expect("one page holds every document");
     assert_eq!(unpaged.1.total, 5);
     assert_eq!(unpaged.0.len(), 5);
 
     let first = index
-        .search_files_page(&expression, &excluded, 1, 2)
+        .search_files_page(&expression, &excluded, 1, 2, None)
         .expect("first page");
     assert_eq!((first.1.page, first.0.len()), (1, 2));
     let last = index
-        .search_files_page(&expression, &excluded, 3, 2)
+        .search_files_page(&expression, &excluded, 3, 2, None)
         .expect("last page");
     assert_eq!((last.1.page, last.0.len()), (3, 1));
 
     // Past the end and below the start both land on the effective page.
     let past = index
-        .search_files_page(&expression, &excluded, 99, 2)
+        .search_files_page(&expression, &excluded, 99, 2, None)
         .expect("a page past the end clamps");
     assert_eq!((past.1.page, past.0.len()), (3, 1));
     assert_eq!(
@@ -216,7 +216,7 @@ fn page_boundaries_are_clamped() {
         last.0.iter().map(|hit| hit.id).collect::<Vec<_>>()
     );
     let below = index
-        .search_files_page(&expression, &excluded, 0, 2)
+        .search_files_page(&expression, &excluded, 0, 2, None)
         .expect("page zero clamps to the first page");
     assert_eq!((below.1.page, below.0.len()), (1, 2));
 
@@ -225,7 +225,7 @@ fn page_boundaries_are_clamped() {
     for page in 1..=3 {
         walked.extend(
             index
-                .search_files_page(&expression, &excluded, page, 2)
+                .search_files_page(&expression, &excluded, page, 2, None)
                 .expect("page")
                 .0
                 .into_iter()
@@ -243,7 +243,7 @@ fn an_empty_expression_has_no_page() {
     let fixture = fixture(&[("alpha.md", "Marker alpha.")], 2200);
     let index = open(&fixture);
     let (hits, pagination) = index
-        .search_files_page("", &BTreeSet::new(), 5, 0)
+        .search_files_page("", &BTreeSet::new(), 5, 0, None)
         .expect("an empty expression is not an error");
     assert!(hits.is_empty());
     assert_eq!(
@@ -263,7 +263,7 @@ fn a_changed_source_fails_the_page_instead_of_dropping_the_row() {
     let index = open(&fixture);
     let expression = index.match_query("marker").expect("expression");
     let error = index
-        .search_files_page(&expression, &BTreeSet::new(), 1, 10)
+        .search_files_page(&expression, &BTreeSet::new(), 1, 10, None)
         .expect_err("a changed source must be refused, not dropped");
     match error {
         QueryError::SourceChanged { path } => {
@@ -280,7 +280,7 @@ fn a_deleted_source_fails_the_page() {
     let index = open(&fixture);
     let expression = index.match_query("marker").expect("expression");
     let error = index
-        .search_files_page(&expression, &BTreeSet::new(), 1, 10)
+        .search_files_page(&expression, &BTreeSet::new(), 1, 10, None)
         .expect_err("a deleted source must be refused");
     assert!(matches!(
         error,

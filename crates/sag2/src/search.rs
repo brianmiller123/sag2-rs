@@ -115,6 +115,15 @@ pub struct SearchOptions {
     /// The mode is query-side only: the index is never touched, so switching
     /// it needs no rebuild.
     pub query_mode: QueryMode,
+    /// Restrict every retrieval hop to these `document_id`s (`None` searches
+    /// the whole corpus).
+    ///
+    /// The ids usually come from [`CorpusIndex::resolve_scope`], which maps
+    /// paths and globs onto `source_files` once.  The scope filters
+    /// the candidate set before the ranking's `LIMIT`, so a scoped hit carries
+    /// exactly its unscoped score and the corpus-wide statistics are unchanged;
+    /// expansion hops keep the same scope.  An empty list matches nothing.
+    pub scope: Option<Arc<[i64]>>,
     /// An optional cancellation flag; `None` runs to the end.
     ///
     /// The check runs between hops and before the result is returned, so a
@@ -133,6 +142,7 @@ impl Default for SearchOptions {
             expansion_term_limit: crate::DEFAULT_EXPANSION_TERM_LIMIT,
             context: None,
             query_mode: QueryMode::Lexical,
+            scope: None,
             cancel: None,
         }
     }
@@ -545,15 +555,26 @@ pub fn search(
             break;
         }
         let (hits, queries) = if hop > 0 {
-            let (hits, queries) =
-                index.retrieve_expansion(&expression, &terms, &seen, options.candidate_k)?;
+            let (hits, queries) = index.retrieve_expansion_scoped(
+                &expression,
+                &terms,
+                &seen,
+                options.candidate_k,
+                options.scope.as_deref(),
+            )?;
             (
                 hits.into_iter().map(|hit| hit.hit).collect::<Vec<_>>(),
                 queries,
             )
         } else {
             (
-                index.retrieve(&expression, &seen, options.candidate_k, None)?,
+                index.retrieve_scoped(
+                    &expression,
+                    &seen,
+                    options.candidate_k,
+                    None,
+                    options.scope.as_deref(),
+                )?,
                 Vec::new(),
             )
         };

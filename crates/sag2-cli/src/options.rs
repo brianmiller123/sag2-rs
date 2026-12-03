@@ -1,6 +1,7 @@
 //! Shared command-line plumbing for `build` and `search`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sag2::{QueryMode, SearchOptions};
 use sag2_core::Profile;
@@ -79,6 +80,10 @@ pub struct SearchRequest {
     pub dictionary_dir: Option<PathBuf>,
     /// `--source-dir`: the source tree of a contentless index.
     pub source_dir: Option<PathBuf>,
+    /// `--path`: files or directory prefixes to search inside (repeatable).
+    pub paths: Vec<String>,
+    /// `--exclude`: globs over the stored paths to skip (repeatable).
+    pub excludes: Vec<String>,
 }
 
 impl SearchRequest {
@@ -96,6 +101,8 @@ impl SearchRequest {
         let mut query_mode = QueryMode::Lexical;
         let mut judge = false;
         let mut limit = 10_usize;
+        let mut paths: Vec<String> = Vec::new();
+        let mut excludes: Vec<String> = Vec::new();
         let mut at = 0;
         while at < args.len() {
             match args[at].as_str() {
@@ -151,6 +158,20 @@ impl SearchRequest {
                 "--source-dir" => {
                     source_dir = Some(PathBuf::from(value(args, &mut at, "--source-dir", usage)?))
                 }
+                "--path" => {
+                    let text = value(args, &mut at, "--path", usage)?;
+                    if text.is_empty() {
+                        return Err(format!("--path must not be empty\n{usage}"));
+                    }
+                    paths.push(text.to_owned());
+                }
+                "--exclude" => {
+                    let text = value(args, &mut at, "--exclude", usage)?;
+                    if text.is_empty() {
+                        return Err(format!("--exclude must not be empty\n{usage}"));
+                    }
+                    excludes.push(text.to_owned());
+                }
                 flag => return Err(format!("unknown argument {flag}\n{usage}")),
             }
             at += 1;
@@ -165,14 +186,21 @@ impl SearchRequest {
             limit,
             dictionary_dir,
             source_dir,
+            paths,
+            excludes,
         }))
     }
 
     /// The library options this request asks for.
-    pub fn search_options(&self) -> SearchOptions {
+    ///
+    /// `scope` is the already-resolved `--path`/`--exclude` document set: the
+    /// caller resolves it against the opened index, so the request type stays
+    /// free of database access.
+    pub fn search_options(&self, scope: Option<Arc<[i64]>>) -> SearchOptions {
         SearchOptions {
             candidate_k: self.limit,
             query_mode: self.query_mode,
+            scope,
             ..SearchOptions::default()
         }
     }
@@ -227,13 +255,60 @@ mod tests {
         .expect("valid arguments")
         .expect("not a help request");
         assert_eq!(
-            request.search_options(),
+            request.search_options(None),
             SearchOptions {
                 candidate_k: 7,
                 query_mode: QueryMode::Phrase3,
                 ..SearchOptions::default()
             }
         );
+    }
+
+    /// `--path` and `--exclude` are repeatable and stay in argument order; an
+    /// empty value is refused rather than resolved into a whole-corpus scope.
+    #[test]
+    fn path_and_exclude_flags_accumulate_in_order() {
+        let request = SearchRequest::parse(
+            &args(&[
+                "--index",
+                "index.sqlite",
+                "--query",
+                "harbour",
+                "--path",
+                "docs/a",
+                "--exclude",
+                "docs/a/*.md",
+                "--path",
+                "docs/b",
+            ]),
+            USAGE,
+        )
+        .expect("valid arguments")
+        .expect("not a help request");
+        assert_eq!(request.paths, vec!["docs/a", "docs/b"]);
+        assert_eq!(request.excludes, vec!["docs/a/*.md"]);
+
+        let scope: std::sync::Arc<[i64]> = vec![3, 1].into();
+        assert_eq!(
+            request
+                .search_options(Some(std::sync::Arc::clone(&scope)))
+                .scope,
+            Some(scope)
+        );
+
+        let error = SearchRequest::parse(
+            &args(&[
+                "--index",
+                "index.sqlite",
+                "--query",
+                "harbour",
+                "--path",
+                "",
+            ]),
+            USAGE,
+        )
+        .expect_err("an empty path is refused");
+        assert_eq!(error, format!("--path must not be empty\n{USAGE}"));
     }
 
     /// The packaged skill is agent-facing documentation of this contract: every

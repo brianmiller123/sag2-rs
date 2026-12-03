@@ -20,6 +20,7 @@ mod open;
 mod pool;
 mod py312;
 mod retrieve;
+mod scope;
 mod signature;
 mod statistics;
 
@@ -225,6 +226,8 @@ pub struct CorpusIndex {
     token_cache: Mutex<TokenCache>,
     /// `self.name_pattern`, compiled on first use from the corpus aliases.
     name_pattern: OnceLock<Option<expand::NamePattern>>,
+    /// The resolved path/exclude scopes this handle has seen (`S4-5`).
+    scope_cache: Mutex<scope::ScopeCache>,
 }
 
 impl CorpusIndex {
@@ -255,6 +258,7 @@ impl CorpusIndex {
             token_identity,
             token_cache: Mutex::new(TokenCache::new(TOKEN_CACHE_ENTRIES)),
             name_pattern: OnceLock::new(),
+            scope_cache: Mutex::new(scope::ScopeCache::with_default_capacity()),
         }
     }
 
@@ -427,7 +431,31 @@ impl CorpusIndex {
         limit: usize,
         term: Option<&str>,
     ) -> Result<Vec<Hit>, QueryError> {
+        self.retrieve_scoped(expression, excluded, limit, term, None)
+    }
+
+    /// [`retrieve`](Self::retrieve) restricted to `scope` document ids.
+    ///
+    /// `scope = None` is exactly [`retrieve`](Self::retrieve): the same
+    /// `BASE_SQL` text and the same rows.  A scope filters the candidate set
+    /// before `ORDER BY score,rowid LIMIT`, so a scoped hit carries exactly the
+    /// score it has unscoped — `sag_stats` still runs on the base expression
+    /// over the whole corpus (`S4-5`).  The ids are sorted and de-duplicated
+    /// once here, so argument order cannot change the cache key.  An empty
+    /// slice is a real scope that selects nothing.
+    pub fn retrieve_scoped(
+        &self,
+        expression: &str,
+        excluded: &BTreeSet<i64>,
+        limit: usize,
+        term: Option<&str>,
+        scope: Option<&[i64]>,
+    ) -> Result<Vec<Hit>, QueryError> {
         let request = RankRequest::new(expression, excluded, limit);
+        let request = match scope {
+            Some(ids) => request.with_scope(ids),
+            None => request,
+        };
         self.pool.retrieve(&request, term)
     }
 
@@ -466,6 +494,9 @@ impl CorpusIndex {
     /// An empty expression has no rows (`total = 0`, `page = 1`) without
     /// reaching SQLite, which rejects an empty FTS5 expression.
     ///
+    /// `scope` restricts the matching documents before the window runs, so
+    /// `total` is the distinct count *in scope*; `None` is the whole corpus.
+    ///
     /// # Stale sources
     ///
     /// The bodies come from the same materialiser as
@@ -482,6 +513,7 @@ impl CorpusIndex {
         excluded: &BTreeSet<i64>,
         page: usize,
         page_size: usize,
+        scope: Option<&[i64]>,
     ) -> Result<(Vec<Hit>, SearchPagination), QueryError> {
         if expression.is_empty() {
             return Ok((
@@ -495,8 +527,59 @@ impl CorpusIndex {
         }
         let excluded: Arc<[i64]> = excluded.iter().copied().collect::<Vec<i64>>().into();
         let excluded_json = id_set_json(excluded.as_ref());
-        self.pool
-            .search_files_page(expression, &excluded_json, page, page_size)
+        let scope_json = scope.map(|ids| scope::canonical(ids).1);
+        self.pool.search_files_page(
+            expression,
+            &excluded_json,
+            page,
+            page_size,
+            scope_json.as_deref(),
+        )
+    }
+
+    /// Resolve `--path` and `--exclude` values to `document_id`s once per
+    /// handle.
+    ///
+    /// A `path` is a file (`a/b.md`) or a directory prefix (`a`, matching every
+    /// stored path at or below it); an `exclude` is a glob over the stored path
+    /// (`*` and `?` do not cross `/`, `**` does).  Both are matched against
+    /// `source_files.path`, the only path map the index stores, so this only
+    /// works for a contentless (`source_dir`) index: a materialised one stores
+    /// no path and answers [`QueryError::ScopeUnsupported`].
+    ///
+    /// `None` means "no filter": nothing was asked for, or the selection covers
+    /// every stored document and the predicate would be a no-op.  `Some(ids)`
+    /// is ascending and de-duplicated, and an empty slice is a real scope that
+    /// matches nothing (the query then returns zero hits, not an error).  The
+    /// resolution is cached per canonical request (16 entries, FIFO), so a
+    /// caller may resolve the same scope for every request without re-reading
+    /// the path map.
+    pub fn resolve_scope(
+        &self,
+        paths: &[String],
+        excludes: &[String],
+    ) -> Result<Option<Arc<[i64]>>, QueryError> {
+        if paths.is_empty() && excludes.is_empty() {
+            return Ok(None);
+        }
+        let key = scope::ScopeKey::new(paths, excludes, self.source_dir.as_deref());
+        {
+            let cache = self
+                .scope_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = cache.get(&key) {
+                return Ok(cached);
+            }
+        }
+        let patterns = scope::patterns(key.excludes())?;
+        let rows = self.pool.session()?.source_files()?;
+        let resolved = scope::resolve(key.paths(), &patterns, &rows);
+        self.scope_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .put(key, resolved.clone());
+        Ok(resolved)
     }
 }
 

@@ -566,6 +566,7 @@ fn search_options(case: &SearchCase) -> sag2::SearchOptions {
         expansion_term_limit: case.options.expansion_term_limit,
         context: case.context.as_ref().map(search_context),
         query_mode: sag2::QueryMode::Lexical,
+        scope: None,
         cancel: None,
     }
 }
@@ -1271,6 +1272,7 @@ mod tests {
             expansion_term_limit: case.options.expansion_term_limit,
             context: case.context.as_ref().map(search_context),
             query_mode: sag2::QueryMode::Lexical,
+            scope: None,
             cancel: None,
         };
         sag2::search(&index, &judge, &case.query, &search_options).expect("search");

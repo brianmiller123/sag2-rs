@@ -38,8 +38,9 @@ use crate::cache::QueryCache;
 use crate::open::{refuse_wal, IndexIdentity, OpenError};
 use crate::py312;
 use crate::retrieve::{
-    decode_idfs, pruned_sql, quoted_phrases, rank_rows, run_query, sql_limit, top_idf_indices, Hit,
-    Materializer, PruningDecision, QueryError, RankKey, RankRequest, RankedRow, Retrieval,
+    decode_idfs, pruned_sql, quoted_phrases, rank_rows, run_query, scoped_base_sql,
+    scoped_files_page_sql, scoped_files_total_sql, scoped_pruned_sql, sql_limit, top_idf_indices,
+    Hit, Materializer, PruningDecision, QueryError, RankKey, RankRequest, RankedRow, Retrieval,
     SearchPagination, BASE_SQL, FILES_PAGE_SQL, FILES_TOTAL_SQL, SAG_STATS_SQL,
 };
 
@@ -55,6 +56,16 @@ const FREQUENCY_SQL: &str = "SELECT COUNT(*) FROM chunk_fts WHERE chunk_fts MATC
 /// `has_match`'s statement (`sag2.py:444-452`).
 const HAS_MATCH_SQL: &str = "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ? \
                              AND rowid NOT IN (SELECT value FROM json_each(?)) LIMIT 1";
+
+/// `has_match`'s statement plus the scope predicate (`S4-5`).
+///
+/// The unscoped statement keeps its exact text; this one is only prepared when
+/// a scope is in effect.  `?3` is the scope's id list, or `NULL` for a caller
+/// that wants the predicate's admit-all branch.
+const HAS_MATCH_SCOPED_SQL: &str = "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ? \
+     AND rowid NOT IN (SELECT value FROM json_each(?)) \
+     AND (?3 IS NULL OR +rowid IN (SELECT id FROM chunks WHERE document_id IN \
+     (SELECT value FROM json_each(?3)))) LIMIT 1";
 
 /// The read-snapshot probe (`sag2.py:470-476`).
 const DATA_VERSION_SQL: &str = "PRAGMA data_version";
@@ -697,6 +708,8 @@ impl Reader {
         let expression: &str = &request.expression;
         let excluded_json = request.excluded_json.as_str();
         let limit = request.limit;
+        let scoped = request.scope.is_some();
+        let scope_json = request.scope_json.as_deref();
         let query = match term {
             Some(term) => format!("({expression}) AND {}", quote_term(term)),
             None => expression.to_owned(),
@@ -714,15 +727,29 @@ impl Reader {
                     .map(|&index| format!("\"{}\"", phrases[index]))
                     .collect::<Vec<_>>()
                     .join(" OR ");
-                let possible = run_query(
-                    &self.db,
-                    &pruned_sql(),
-                    stats,
-                    &query,
-                    excluded_json,
-                    limit,
-                    Some(&subset),
-                )?;
+                let possible = if scoped {
+                    run_query(
+                        &self.db,
+                        scoped_pruned_sql(),
+                        stats,
+                        &query,
+                        excluded_json,
+                        limit,
+                        Some(&subset),
+                        scope_json,
+                    )?
+                } else {
+                    run_query(
+                        &self.db,
+                        &pruned_sql(),
+                        stats,
+                        &query,
+                        excluded_json,
+                        limit,
+                        Some(&subset),
+                        None,
+                    )?
+                };
                 // `sum()` here is the compensated Python 3.12 sum (`sag2.py:514`).
                 let bound = 2.2
                     * py312::sum(
@@ -741,15 +768,20 @@ impl Reader {
                 }
             }
         }
+        // The unscoped statement is `BASE_SQL` itself (byte-exact); the scoped
+        // one is derived from the same text with the scope predicate before
+        // `ORDER BY score,rowid LIMIT`.
+        let sql = if scoped { scoped_base_sql() } else { BASE_SQL };
         Ok(Ranked {
             rows: run_query(
                 &self.db,
-                BASE_SQL,
+                sql,
                 stats,
                 &query,
                 excluded_json,
                 limit,
                 None,
+                scope_json,
             )?,
             pruning,
         })
@@ -828,19 +860,29 @@ impl Session<'_> {
     /// expression's statistics blob.  `page` and `page_size` are clamped to
     /// their effective values ([`SearchPagination`]), and the page query is the
     /// `(score, id)` window over the whole match set, so the offset selects
-    /// exactly the documents the unpaged ranking would place there.
+    /// exactly the documents the unpaged ranking would place there.  A
+    /// `scope_json` restricts both the count and the window's input; `None`
+    /// keeps the unscoped statements' exact text.
     pub(crate) fn search_files_page(
         &mut self,
         expression: &str,
         excluded_json: &str,
         page: usize,
         page_size: usize,
+        scope_json: Option<&str>,
     ) -> Result<(Vec<Hit>, SearchPagination), QueryError> {
-        let total: i64 = self.reader.db.query_row(
-            FILES_TOTAL_SQL,
-            params![expression, excluded_json],
-            |row| row.get(0),
-        )?;
+        let total: i64 = match scope_json {
+            Some(scope) => self.reader.db.query_row(
+                scoped_files_total_sql(),
+                params![expression, excluded_json, scope],
+                |row| row.get(0),
+            )?,
+            None => self.reader.db.query_row(
+                FILES_TOTAL_SQL,
+                params![expression, excluded_json],
+                |row| row.get(0),
+            )?,
+        };
         let total = usize::try_from(total).unwrap_or(usize::MAX);
         let page_size = page_size.max(1);
         let pages = total.div_ceil(page_size).max(1);
@@ -856,14 +898,28 @@ impl Session<'_> {
         let generation = self.shared.generation();
         let stats = self.shared.stats(expression, &self.reader.db, generation)?;
         let offset = i64::try_from((page - 1).saturating_mul(page_size)).unwrap_or(i64::MAX);
-        let mut statement = self.reader.db.prepare_cached(FILES_PAGE_SQL)?;
-        let mut rows = statement.query(params![
-            stats.as_slice(),
-            expression,
-            excluded_json,
-            sql_limit(page_size),
-            offset
-        ])?;
+        let sql = match scope_json {
+            Some(_) => scoped_files_page_sql(),
+            None => FILES_PAGE_SQL,
+        };
+        let mut statement = self.reader.db.prepare_cached(sql)?;
+        let mut rows = match scope_json {
+            Some(scope) => statement.query(params![
+                stats.as_slice(),
+                expression,
+                excluded_json,
+                scope,
+                sql_limit(page_size),
+                offset
+            ])?,
+            None => statement.query(params![
+                stats.as_slice(),
+                expression,
+                excluded_json,
+                sql_limit(page_size),
+                offset
+            ])?,
+        };
         let mut ranked: Vec<(i64, f64)> = Vec::with_capacity(page_size);
         while let Some(row) = rows.next()? {
             ranked.push((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?));
@@ -871,6 +927,31 @@ impl Session<'_> {
         drop(rows);
         let hits = self.materializer.materialize(&self.reader.db, &ranked)?;
         Ok((hits, pagination))
+    }
+
+    /// The path map a scope resolves against: `(document_id, path)` rows.
+    ///
+    /// A materialised build drops `source_files`, so the table's absence is a
+    /// typed [`QueryError::ScopeUnsupported`] rather than an SQL error — the
+    /// caller asked for a scope this index cannot express.
+    pub(crate) fn source_files(&mut self) -> Result<Vec<(i64, String)>, QueryError> {
+        let has_table: bool =
+            self.reader
+                .db
+                .query_row(crate::scope::SOURCE_FILES_TABLE_SQL, [], |row| row.get(0))?;
+        if !has_table {
+            return Err(QueryError::ScopeUnsupported);
+        }
+        let mut statement = self
+            .reader
+            .db
+            .prepare_cached(crate::scope::SOURCE_FILES_SQL)?;
+        let mut rows = statement.query([])?;
+        let mut files = Vec::new();
+        while let Some(row) = rows.next()? {
+            files.push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+        }
+        Ok(files)
     }
 
     /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
@@ -888,19 +969,30 @@ impl Session<'_> {
             .map_err(QueryError::from)
     }
 
-    /// `self.has_match(expression, excluded)` (`sag2.py:444-452`).
+    /// `self.has_match(expression, excluded)` (`sag2.py:444-452`), optionally
+    /// restricted to `scope_json`'s document ids.
+    ///
+    /// `scope_json = None` prepares the reference's exact statement; a scope
+    /// prepares the variant with the predicate and binds the id list.
     pub(crate) fn has_match(
         &mut self,
         expression: &str,
         excluded_json: &str,
+        scope_json: Option<&str>,
     ) -> Result<bool, QueryError> {
-        let mut statement = self.reader.db.prepare_cached(HAS_MATCH_SQL)?;
-        let found: Option<i64> = statement
-            .query_row(rusqlite::params![expression, excluded_json], |row| {
-                row.get(0)
-            })
-            .optional()
-            .map_err(QueryError::from)?;
+        let found = match scope_json {
+            Some(scope) => self
+                .reader
+                .db
+                .prepare_cached(HAS_MATCH_SCOPED_SQL)?
+                .query_row(params![expression, excluded_json, scope], |row| row.get(0)),
+            None => self
+                .reader
+                .db
+                .prepare_cached(HAS_MATCH_SQL)?
+                .query_row(params![expression, excluded_json], |row| row.get(0)),
+        };
+        let found: Option<i64> = found.optional().map_err(QueryError::from)?;
         Ok(found.is_some())
     }
 }
@@ -1088,9 +1180,10 @@ impl QueryPool {
         excluded_json: &str,
         page: usize,
         page_size: usize,
+        scope_json: Option<&str>,
     ) -> Result<(Vec<Hit>, SearchPagination), QueryError> {
         self.session()?
-            .search_files_page(expression, excluded_json, page, page_size)
+            .search_files_page(expression, excluded_json, page, page_size, scope_json)
     }
 
     /// [`Session::retrieve_rows`] on a fresh session (`#[cfg(test)]`).
