@@ -936,6 +936,49 @@ fn with_line_columns_appends_a_derived_citation_and_the_default_is_unchanged() {
         1,
         "the sixth sentence's candidate is cited once: {judged_lines:?}"
     );
+
+    // Under `--json` the same derivation adds the fields to each hit; without
+    // the flag the pinned nine-key hit shape is unchanged.
+    let json_plain = run(&[
+        "search", "--index", &index, "--query", "sechste", "--limit", "1", "--json",
+    ]);
+    assert_eq!(json_plain.status.code(), Some(0), "{}", stderr(&json_plain));
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&json_plain).trim()).expect("one JSON object");
+    let hit = &report["hits"][0];
+    assert!(
+        hit.get("line").is_none() && hit.get("column").is_none(),
+        "the default JSON hit carries no derived position: {hit}"
+    );
+
+    let json_cited = run(&[
+        "search",
+        "--index",
+        &index,
+        "--query",
+        "sechste",
+        "--limit",
+        "1",
+        "--with-line-columns",
+        "--json",
+    ]);
+    assert_eq!(json_cited.status.code(), Some(0), "{}", stderr(&json_cited));
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&json_cited).trim()).expect("one JSON object");
+    let hit = &report["hits"][0];
+    assert_eq!(hit["line"], 6, "{hit}");
+    assert_eq!(hit["column"], 1, "{hit}");
+    assert_null_scores_and_source(hit);
+}
+
+/// The JSON hit's non-derived fields are still the documented null/score set.
+fn assert_null_scores_and_source(hit: &serde_json::Value) {
+    assert!(hit["jev_score"].is_null());
+    assert!(hit["fusion_score"].is_null());
+    assert!(hit["path"].is_null());
+    assert!(hit["sha256"].is_null());
+    assert!(hit["start_char"].is_i64());
+    assert!(hit["end_char"].is_i64());
 }
 
 /// The `--json` report's key set, its request context and its null source
