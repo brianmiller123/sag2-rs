@@ -115,10 +115,13 @@ pub trait Judge: Send + Sync {
     /// search, or for a judge that returns `None`; such a judge keeps the
     /// whole round, and with it the permit of `AsyncIndex::search`, until it
     /// returns.  A cancelled round ends with [`JudgeError::Cancelled`]:
-    /// `BatchedJudge` hands on its transport's handle and round, and the HTTP
-    /// transport of `sag2-http` ends the request in flight and answers the
-    /// next request of the round that way, leaving its own channel and every
-    /// other round untouched.
+    /// `BatchedJudge` at concurrency `1` hands on its transport's handle;
+    /// above `1` the handle also latches a round that each worker registers
+    /// its own transport round into, so it reaches the request in flight on
+    /// every worker.  The handle is scoped to the round opened on the calling
+    /// thread and never touches another, and the HTTP transport of `sag2-http`
+    /// ends the request in flight and answers the next request of the round
+    /// that way, leaving its own channel and every other round untouched.
     fn canceller(&self) -> Option<Canceller> {
         None
     }
@@ -831,9 +834,10 @@ impl<T: Transport> BatchedJudge<T> {
     /// and no thread is left behind.  Answers and [`RoundUsage::batches`] are
     /// merged in the original batch order, and the counters aggregate exactly
     /// as the sequential round's do; one batch failing ends the round with the
-    /// error of the earliest batch in that order, once the batches already in
-    /// flight have finished.  The default is `1`, the reference's sequential
-    /// loop, byte for byte.
+    /// error of the earliest batch in that order.  No worker starts another
+    /// batch once one has failed: the batches already in flight finish, and
+    /// the ones never claimed are not sent.  The default is `1`, the
+    /// reference's sequential loop, byte for byte.
     ///
     /// A `concurrency` of zero is treated as one.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
@@ -844,10 +848,13 @@ impl<T: Transport> BatchedJudge<T> {
     /// Stop starting batches once `deadline` has passed since the round began.
     ///
     /// SAG-Wiki bounds one request by `retry_total_secs` (`models.rs:265`);
-    /// this bounds the whole round, so a search cannot outlive it.  A batch
-    /// already in flight finishes; the round then fails with
-    /// [`JudgeError::Deadline`] instead of starting another.  Without this
-    /// option the round has no deadline.
+    /// this option bounds when a batch may start, not the whole round.  A
+    /// batch already in flight finishes, and its request keeps the transport's
+    /// own bounds, so the round can overrun the deadline by the length of that
+    /// batch (up to `retry_total`, ten minutes by default in `sag2-http`).
+    /// Once the limit has passed the round fails with [`JudgeError::Deadline`]
+    /// instead of starting another batch, and no batch is started after one
+    /// has failed.  Without this option the round has no deadline.
     pub fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = Some(deadline);
         self
@@ -932,7 +939,9 @@ impl<T: Transport> BatchedJudge<T> {
     /// own slot, so the merge is in request order whatever the completion
     /// order.  Once the deadline has passed no worker claims another batch:
     /// the batch's slot holds [`JudgeError::Deadline`], and the first such
-    /// slot (or the first failed batch before it) ends the round.
+    /// slot (or the first failed batch before it) ends the round.  Once any
+    /// batch has failed no worker claims another either: the batch in flight
+    /// finishes, and the remaining slots stay unfilled.
     fn score_batches_concurrently(
         &self,
         state: &str,
@@ -946,6 +955,10 @@ impl<T: Transport> BatchedJudge<T> {
         let workers = self.concurrency.min(count);
         let round = CONCURRENT_ROUND.with(|slot| slot.borrow().clone());
         let next = AtomicUsize::new(0);
+        // Latched by the first batch that fails (or by the deadline); workers
+        // stop pulling after it, so a provider failure cannot multiply the
+        // requests the sequential loop would not have sent.
+        let abort = AtomicBool::new(false);
         let queue: Mutex<Vec<Option<Batch>>> = Mutex::new(batches.into_iter().map(Some).collect());
         let results: Mutex<Vec<Option<Result<BatchOutcome, JudgeError>>>> =
             Mutex::new((0..count).map(|_| None).collect());
@@ -965,6 +978,9 @@ impl<T: Transport> BatchedJudge<T> {
                         })
                     });
                     loop {
+                        if abort.load(AtomicOrdering::Acquire) {
+                            break;
+                        }
                         let index = next.fetch_add(1, AtomicOrdering::Relaxed);
                         if index >= count {
                             break;
@@ -983,6 +999,9 @@ impl<T: Transport> BatchedJudge<T> {
                                 self.score_batch(state, batch.0, batch.1)
                             }
                         };
+                        if result.is_err() {
+                            abort.store(true, AtomicOrdering::Release);
+                        }
                         results
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
@@ -995,9 +1014,14 @@ impl<T: Transport> BatchedJudge<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut outcomes = Vec::with_capacity(count);
         // The earliest batch in request order decides the round, as the
-        // sequential loop's first failure does.
+        // sequential loop's first failure does.  Claims are made in index
+        // order, so the unfilled slots are a suffix: break at the first one.
         for result in results.drain(..) {
-            outcomes.push(result.expect("every batch was scored exactly once")?);
+            match result {
+                Some(Ok(outcome)) => outcomes.push(outcome),
+                Some(Err(error)) => return Err(error),
+                None => break,
+            }
         }
         Ok(outcomes)
     }

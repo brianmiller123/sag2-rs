@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sag2::{
@@ -90,6 +90,31 @@ fn question_keys(payload: &Payload) -> Vec<&str> {
         .iter()
         .map(|(key, _)| key.as_str())
         .collect()
+}
+
+/// A success for `payload` that answers every question with `0.5`.
+fn answered(payload: &Payload, model: &str) -> Response {
+    Response {
+        model: model.to_owned(),
+        answers: payload
+            .questions
+            .iter()
+            .map(|(key, _)| {
+                (
+                    key.clone(),
+                    Answer {
+                        question_type: "noul".to_owned(),
+                        noul: 0.5,
+                    },
+                )
+            })
+            .collect(),
+        input_tokens: 1,
+        output_tokens: 1,
+        request_attempts: 1,
+        http_attempts: None,
+        failed_attempts: Object::new(),
+    }
 }
 
 #[test]
@@ -359,11 +384,53 @@ fn a_phrased_question_rejection_is_bisected() {
     assert_eq!(usage.requests, 3);
 }
 
-/// Answers every question with `0.5`.  With a barrier, each request waits
-/// until the window's calls meet, so overlap is observed rather than sampled.
+/// How long a fixture rendezvous waits before giving up: long enough for the
+/// window's threads to arrive, short enough that a sequential round fails the
+/// test's assertion instead of blocking the suite.
+const GATE_WAIT: Duration = Duration::from_secs(2);
+
+/// A rendezvous for `parties` requests that gives up after [`GATE_WAIT`].
+struct Gate {
+    parties: usize,
+    arrived: Mutex<usize>,
+    reached: Condvar,
+}
+
+impl Gate {
+    fn new(parties: usize) -> Self {
+        Gate {
+            parties,
+            arrived: Mutex::new(0),
+            reached: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut arrived = self.arrived.lock().expect("gate");
+        *arrived += 1;
+        self.reached.notify_all();
+        let deadline = Instant::now() + GATE_WAIT;
+        while *arrived < self.parties {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = self
+                .reached
+                .wait_timeout(arrived, deadline - now)
+                .expect("gate");
+            arrived = next;
+        }
+    }
+}
+
+/// Answers every question with `0.5`.  With a gate, each request waits until
+/// the window's calls meet, so overlap is observed rather than sampled; the
+/// wait is bounded, so a sequential round fails the overlap assertion instead
+/// of blocking the suite.
 struct Window {
     overlap: usize,
-    barrier: Option<Arc<Barrier>>,
+    gate: Option<Gate>,
     calls: AtomicUsize,
     active: AtomicUsize,
     max: AtomicUsize,
@@ -374,7 +441,7 @@ impl Window {
     fn new(overlap: usize) -> Self {
         Window {
             overlap,
-            barrier: (overlap > 0).then(|| Arc::new(Barrier::new(overlap))),
+            gate: (overlap > 0).then(|| Gate::new(overlap)),
             calls: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             max: AtomicUsize::new(0),
@@ -393,7 +460,7 @@ impl Transport for Window {
         self.max.fetch_max(active, Ordering::SeqCst);
         // Only the first window waits: a later batch may run alone.
         if call <= self.overlap {
-            self.barrier.as_ref().expect("built with overlap").wait();
+            self.gate.as_ref().expect("built with overlap").wait();
         }
         std::thread::sleep(Duration::from_millis(10));
         self.active.fetch_sub(1, Ordering::SeqCst);
@@ -421,18 +488,32 @@ impl Transport for Window {
     }
 }
 
-/// Three candidates this wide fill more than one 64000-token batch, and each
-/// alone still fits the 32000-token context budget.
-fn wide_candidates() -> Vec<Candidate> {
+/// `count` candidates this wide fill more than one 64000-token batch at two
+/// per batch, and each alone still fits the 32000-token context budget.
+fn wide(count: i64) -> Vec<Candidate> {
     let passage = "token ".repeat(30_000);
-    (1..=3).map(|id| candidate(id, &passage)).collect()
+    (1..=count).map(|id| candidate(id, &passage)).collect()
+}
+
+fn wide_candidates() -> Vec<Candidate> {
+    wide(3)
 }
 
 /// Answers every question with `0.5`, slowly: the round has to race it.
-struct Slow;
+#[derive(Default)]
+struct Slow {
+    calls: AtomicUsize,
+}
+
+impl Slow {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
 
 impl Transport for Slow {
     fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(200));
         Ok(Response {
             model: "slow".to_owned(),
@@ -454,6 +535,76 @@ impl Transport for Slow {
             request_attempts: 1,
             http_attempts: None,
             failed_attempts: Object::new(),
+        })
+    }
+}
+
+/// Fails the first batch at once and answers every other one slowly, gating
+/// the first window so its sibling batch is already in flight.
+struct FailFirst {
+    calls: AtomicUsize,
+    gate: Gate,
+}
+
+impl FailFirst {
+    fn new() -> Self {
+        FailFirst {
+            calls: AtomicUsize::new(0),
+            gate: Gate::new(2),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Transport for FailFirst {
+    fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.gate.wait();
+        if question_keys(payload).contains(&"candidate_1") {
+            return Err(JudgeError::Contract {
+                detail: "the first batch failed".to_owned(),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        Ok(answered(payload, "fail-first"))
+    }
+}
+
+/// Fails both batches of the first window: the earlier one after a delay and
+/// the later one at once, so completion order is the reverse of request order.
+struct TwoFailures {
+    calls: AtomicUsize,
+    gate: Gate,
+}
+
+impl TwoFailures {
+    fn new() -> Self {
+        TwoFailures {
+            calls: AtomicUsize::new(0),
+            gate: Gate::new(2),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Transport for TwoFailures {
+    fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.gate.wait();
+        if question_keys(payload).contains(&"candidate_1") {
+            std::thread::sleep(Duration::from_millis(50));
+            return Err(JudgeError::Contract {
+                detail: "the earlier batch failed".to_owned(),
+            });
+        }
+        Err(JudgeError::Fatal {
+            reason: sag2::FatalReason::Status { status: 400 },
         })
     }
 }
@@ -494,7 +645,7 @@ fn concurrent_batches_overlap_and_merge_in_request_order() {
 
 #[test]
 fn a_deadline_stops_starting_batches_and_reports_itself() {
-    let judge = BatchedJudge::new(Slow).with_deadline(Duration::from_millis(50));
+    let judge = BatchedJudge::new(Slow::default()).with_deadline(Duration::from_millis(50));
     let started = Instant::now();
     let error = judge
         .score("Anchor", &wide_candidates(), &[], None)
@@ -503,6 +654,74 @@ fn a_deadline_stops_starting_batches_and_reports_itself() {
     assert!(
         matches!(error, JudgeError::Deadline { limit } if limit == Duration::from_millis(50)),
         "{error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the deadline did not hang: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_failed_batch_stops_the_window_from_claiming_more() {
+    let judge = BatchedJudge::new(FailFirst::new()).with_concurrency(2);
+    let error = judge
+        .score("Anchor", &wide(7), &[], None)
+        .expect_err("the first batch fails");
+
+    assert!(
+        matches!(
+            error,
+            JudgeError::Contract { ref detail } if detail == "the first batch failed"
+        ),
+        "the first batch's error is the round's: {error:?}"
+    );
+    assert_eq!(
+        judge.transport().calls(),
+        2,
+        "the batch in flight with the failure was sent; the batches after it were not"
+    );
+}
+
+#[test]
+fn two_concurrent_failures_report_the_earliest_batch() {
+    let judge = BatchedJudge::new(TwoFailures::new()).with_concurrency(2);
+    let error = judge
+        .score("Anchor", &wide(5), &[], None)
+        .expect_err("both window batches fail");
+
+    assert!(
+        matches!(
+            error,
+            JudgeError::Contract { ref detail } if detail == "the earlier batch failed"
+        ),
+        "the earlier batch's error wins although the later one finished first: {error:?}"
+    );
+    assert_eq!(
+        judge.transport().calls(),
+        2,
+        "both window batches were sent"
+    );
+}
+
+#[test]
+fn a_spent_deadline_with_concurrency_starts_no_batch() {
+    let judge = BatchedJudge::new(Slow::default())
+        .with_concurrency(2)
+        .with_deadline(Duration::ZERO);
+    let started = Instant::now();
+    let error = judge
+        .score("Anchor", &wide(7), &[], None)
+        .expect_err("a zero deadline has already passed");
+
+    assert!(
+        matches!(error, JudgeError::Deadline { limit } if limit.is_zero()),
+        "{error:?}"
+    );
+    assert_eq!(
+        judge.transport().calls(),
+        0,
+        "no batch starts once the deadline has passed"
     );
     assert!(
         started.elapsed() < Duration::from_secs(5),

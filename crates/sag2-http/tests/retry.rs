@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::{counts, payload, secs, Delays, MockServer, Step, JUDGE_RESPONSE, KEY, PATIENCE};
 use sag2::{JudgeError, Transport, TransportKind};
-use sag2_http::HttpTransport;
+use sag2_http::{HttpTransport, JudgeConfig};
 
 /// A transport at `server` whose delays are recorded instead of slept.
 fn recording(server: &MockServer, delays: &Delays) -> HttpTransport {
@@ -399,4 +399,30 @@ fn an_exhausted_total_deadline_sends_nothing() {
         "{error:?}"
     );
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn the_config_retry_total_reaches_the_transport() {
+    // The default budget would let the request start; the config's zero budget
+    // must reach the transport and end it before the first attempt.
+    let server = MockServer::start();
+    let config = JudgeConfig {
+        endpoint: server.url(),
+        model: "jev-1".to_owned(),
+        api_key: KEY.to_owned(),
+        timeout: PATIENCE,
+        retry_total: Duration::ZERO,
+    };
+
+    let error = config
+        .transport()
+        .expect("transport")
+        .request(&payload())
+        .expect_err("a zero budget expires before the first attempt");
+
+    assert!(
+        matches!(error, JudgeError::Deadline { limit } if limit.is_zero()),
+        "{error:?}"
+    );
+    assert!(server.requests().is_empty(), "no attempt starts");
 }
