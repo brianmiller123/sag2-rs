@@ -1724,6 +1724,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sag2-server"
+version = "0.2.0"
+dependencies = [
+ "httparse",
+ "sag2",
+ "sag2-json",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "sag2-unicode-tool"
 version = "0.2.0"
 dependencies = [

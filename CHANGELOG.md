@@ -110,6 +110,21 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   semantics and LRU eviction (`crates/sag2-index/src/cache.rs`, where `QueryCache` now lives)
   and the English initials in `SENTENCES` (`crates/sag2-core/src/names.rs`) (`1a593c4`,
   `03fe937`) (`#fix-003`).
+- `crates/sag2-server` — a read-only local HTTP search API over one index (S7-6,
+  `reviews/2026-12-03-sagwiki-vs-sag2rs/slice-7-surfaces-agent.md`).
+  `POST /v1/search` serves `fast` through the same `retrieve_scoped` the CLI
+  uses and `deep` through `sag2::search` with a judge supplied to `Server` at
+  process start, so the binary (which configures none) answers `409
+  decision_not_configured`. `GET /v1/status` reports the index, recorded
+  profile, document/chunk counts and whether a judge is configured;
+  `GET /v1/folders` lists the source map's top-level folders (`[]` on a
+  materialised index, through the new read-only `CorpusIndex::source_files`).
+  The request layer is `std::net` with one thread per connection, `httparse`
+  and `serde_json`; results reuse the CLI's S7-3 identity/span fields and
+  CPython `repr` float text, and the server asks for one candidate beyond
+  `limit` so `truncated` is observable. No endpoint writes the index or any
+  file, and no schema, default build or default CLI/search byte moves. The API
+  has no authentication and is meant for a loopback bind (`#sagwiki-B22`).
 
 ### Changed
 
