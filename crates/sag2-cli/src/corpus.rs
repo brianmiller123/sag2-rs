@@ -12,12 +12,22 @@
 //!   relative path.  The title is the file stem, `path` is the relative path,
 //!   and the fingerprint is the `sha256` of `relpath\0sha256(bytes)\n` over the
 //!   sorted list, so the same tree always fingerprints the same way.
+//!
+//! [`Corpus::load_skipping`] is the opt-in tolerant directory load: a file
+//! that cannot be read or is not valid UTF-8 becomes a [`BuildIssue`], is left
+//! out of the rows, and appears in the fingerprint as
+//! `relpath\0!unreadable\n` or `relpath\0!not-utf8\n` (never as a hex digest,
+//! so a skipped entry cannot collide with an indexed one).  A repaired or
+//! removed input therefore changes the fingerprint and a later build picks it
+//! up; a still-broken file contributes no rows either way.  [`Corpus::load_with`]
+//! keeps the fail-fast behaviour: its first unreadable input is an error.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use sag2::{Document, DocumentIdx};
 use sag2_index::walk::{select, WalkPolicy};
+use sag2_index::{BuildIssue, BuildIssueReason};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -46,6 +56,9 @@ pub struct Corpus {
     pub fingerprint: String,
     /// The rows, in build order.
     pub rows: Vec<Row>,
+    /// Inputs [`Corpus::load_skipping`] left out, sorted by path.  Always empty
+    /// for [`Corpus::load_with`] and for a JSONL input.
+    pub issues: Vec<BuildIssue>,
 }
 
 #[derive(Deserialize)]
@@ -86,10 +99,33 @@ impl Corpus {
     ///
     /// `policy` only changes the directory form; the caller refuses it for a
     /// JSONL input before this point, because a file holds one corpus row per
-    /// line and has no tree to walk.
+    /// line and has no tree to walk.  The first unreadable or non-UTF-8
+    /// directory entry fails the load; [`Self::load_skipping`] is the opt-in
+    /// tolerant variant.
     pub fn load_with(input: &Path, policy: Option<&WalkPolicy>) -> Result<Self, String> {
+        Self::load_mode(input, policy, false)
+    }
+
+    /// Load `input`, recording a directory input it cannot read or decode
+    /// instead of failing.
+    ///
+    /// Only the directory form isolates: a JSONL input is one file, so its own
+    /// unreadable or non-UTF-8 failure stays terminal (the CLI refuses this
+    /// mode for a file input before calling).  The returned
+    /// [`Self::issues`] lists the skipped entries sorted by path, and the
+    /// fingerprint still changes when one of them is repaired or removed, so a
+    /// later load sees the difference.
+    pub fn load_skipping(input: &Path, policy: Option<&WalkPolicy>) -> Result<Self, String> {
+        Self::load_mode(input, policy, true)
+    }
+
+    fn load_mode(
+        input: &Path,
+        policy: Option<&WalkPolicy>,
+        skip_invalid: bool,
+    ) -> Result<Self, String> {
         if input.is_dir() {
-            Self::from_directory(input, policy)
+            Self::from_directory(input, policy, skip_invalid)
         } else if input.is_file() {
             Self::from_jsonl(input)
         } else {
@@ -148,10 +184,18 @@ impl Corpus {
                 input.display()
             ));
         }
-        Ok(Corpus { fingerprint, rows })
+        Ok(Corpus {
+            fingerprint,
+            rows,
+            issues: Vec::new(),
+        })
     }
 
-    fn from_directory(input: &Path, policy: Option<&WalkPolicy>) -> Result<Self, String> {
+    fn from_directory(
+        input: &Path,
+        policy: Option<&WalkPolicy>,
+        skip_invalid: bool,
+    ) -> Result<Self, String> {
         let mut files = match policy {
             Some(policy) => select(input, policy).map_err(|error| error.to_string())?,
             None => {
@@ -166,19 +210,47 @@ impl Corpus {
         }
         let mut digest = Sha256::new();
         let mut rows = Vec::new();
+        let mut issues = Vec::new();
         for file in files {
-            let bytes = fs::read(&file)
-                .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
             let relative = file
                 .strip_prefix(input)
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .into_owned();
-            let text = String::from_utf8(bytes.clone())
-                .map_err(|_| format!("{} is not valid UTF-8", file.display()))?;
+            let bytes = match fs::read(&file) {
+                Ok(bytes) => bytes,
+                Err(error) if skip_invalid => {
+                    // The skipped entry still names the path in the
+                    // fingerprint, so repairing or removing the file changes
+                    // the signature and a later build picks it up.
+                    digest.update(relative.as_bytes());
+                    digest.update(b"\0!unreadable\n");
+                    issues.push(BuildIssue {
+                        path: PathBuf::from(&relative),
+                        reason: BuildIssueReason::Unreadable(error),
+                    });
+                    continue;
+                }
+                Err(error) => return Err(format!("cannot read {}: {error}", file.display())),
+            };
+            let text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) if skip_invalid => {
+                    digest.update(relative.as_bytes());
+                    digest.update(b"\0!not-utf8\n");
+                    issues.push(BuildIssue {
+                        path: PathBuf::from(&relative),
+                        reason: BuildIssueReason::NotUtf8,
+                    });
+                    continue;
+                }
+                Err(_) => return Err(format!("{} is not valid UTF-8", file.display())),
+            };
             digest.update(relative.as_bytes());
             digest.update([0]);
-            digest.update(sha256_hex(&bytes).as_bytes());
+            // Hashing the decoded text's bytes is the same digest as hashing
+            // the raw file bytes; it avoids keeping a second copy of the file.
+            digest.update(sha256_hex(text.as_bytes()).as_bytes());
             digest.update(b"\n");
             let title = file
                 .file_stem()
@@ -192,9 +264,13 @@ impl Corpus {
                 idx: None,
             });
         }
+        // The files are walked in sorted order; sort explicitly because the
+        // issue order is part of the report's contract.
+        issues.sort_by(|left, right| left.path.cmp(&right.path));
         Ok(Corpus {
             fingerprint: hex(&digest.finalize()),
             rows,
+            issues,
         })
     }
 }
@@ -447,5 +523,72 @@ mod tests {
         fs::write(clean_root.join("keep.md"), "kept\n").expect("keep");
         let reference = Corpus::load(&clean_root).expect("the clean tree loads");
         assert_eq!(policed.fingerprint, reference.fingerprint);
+    }
+
+    /// `--skip-invalid` is opt-in: the default load fails on the first
+    /// undecodable file, the tolerant load records every one of them sorted by
+    /// path and keeps the readable rows, and the skipped paths stay in the
+    /// fingerprint so a repaired input is picked up by a later load.
+    #[test]
+    fn a_tolerant_directory_load_records_undecodable_files_in_path_order() {
+        use sag2_index::BuildIssueReason;
+
+        let temporary = tempfile::tempdir().expect("temp dir");
+        let documents = temporary.path().join("documents");
+        fs::create_dir_all(&documents).expect("create the directory");
+        fs::write(documents.join("a-good.md"), "alpha\n").expect("write a-good");
+        fs::write(documents.join("m-bad.md"), [0xff, 0xfe]).expect("write m-bad");
+        fs::write(documents.join("n-bad.md"), [0x00, 0x80]).expect("write n-bad");
+        fs::write(documents.join("z-good.md"), "omega\n").expect("write z-good");
+
+        let error = match Corpus::load(&documents) {
+            Ok(_) => panic!("the default load must fail on the first undecodable file"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("m-bad.md") && error.contains("not valid UTF-8"),
+            "{error}"
+        );
+
+        let corpus = Corpus::load_skipping(&documents, None).expect("the tolerant load succeeds");
+        assert_eq!(
+            corpus.rows.iter().map(path_of).collect::<Vec<_>>(),
+            ["a-good.md", "z-good.md"]
+        );
+        let issues: Vec<(&str, &BuildIssueReason)> = corpus
+            .issues
+            .iter()
+            .map(|issue| (issue.path.to_str().expect("a UTF-8 path"), &issue.reason))
+            .collect();
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].0, "m-bad.md");
+        assert_eq!(issues[1].0, "n-bad.md");
+        assert!(matches!(issues[0].1, BuildIssueReason::NotUtf8));
+        assert!(matches!(issues[1].1, BuildIssueReason::NotUtf8));
+
+        // Deterministic: the same tree loads to the same fingerprint and the
+        // same report.
+        let again = Corpus::load_skipping(&documents, None).expect("the second load succeeds");
+        assert_eq!(again.fingerprint, corpus.fingerprint);
+        assert_eq!(
+            again
+                .issues
+                .iter()
+                .map(|issue| issue.path.display().to_string())
+                .collect::<Vec<_>>(),
+            ["m-bad.md", "n-bad.md"]
+        );
+
+        // A repaired input is no longer refused and moves the fingerprint,
+        // because the skipped path was part of it.
+        fs::write(documents.join("m-bad.md"), "repaired\n").expect("repair m-bad");
+        let repaired = Corpus::load_skipping(&documents, None).expect("the repaired tree loads");
+        assert_eq!(repaired.rows.len(), 3);
+        assert_eq!(repaired.issues.len(), 1);
+        assert_eq!(
+            repaired.issues[0].path.to_str().expect("a UTF-8 path"),
+            "n-bad.md"
+        );
+        assert_ne!(repaired.fingerprint, corpus.fingerprint);
     }
 }

@@ -817,6 +817,124 @@ fn walk_policy_filters_a_directory_input_and_refuses_a_jsonl_one() {
     );
 }
 
+/// `--skip-invalid` is the opt-in per-file isolation for a directory input:
+/// the undecodable file is reported on stderr with a count, the readable files
+/// are indexed, a repaired file is picked up by the next build (the skipped
+/// path stays in the fingerprint), and the default build still fails before
+/// the corpus exists.  The flag is refused for a JSONL input.
+#[test]
+fn skip_invalid_indexes_the_readable_files_and_reports_the_rest() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("documents");
+    fs::create_dir_all(&tree).expect("documents directory");
+    fs::write(tree.join("a-harbour.md"), "The harbour is quiet.\n").expect("a file");
+    fs::write(tree.join("m-bad.md"), [0xff, 0xfe]).expect("the undecodable file");
+    fs::write(tree.join("z-market.md"), "The market is loud.\n").expect("z file");
+    let input = tree.to_str().expect("tree path");
+
+    let default_index = directory.path().join("default.sqlite");
+    let default = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        default_index.to_str().expect("index path"),
+    ]);
+    assert_eq!(default.status.code(), Some(3), "{}", stderr(&default));
+    assert!(
+        stderr(&default).contains("m-bad.md is not valid UTF-8"),
+        "{}",
+        stderr(&default)
+    );
+    assert!(
+        !default_index.exists(),
+        "the default load fails before the index is created"
+    );
+
+    let index = directory.path().join("tolerant.sqlite");
+    let tolerant = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        index.to_str().expect("index path"),
+        "--skip-invalid",
+    ]);
+    assert_eq!(tolerant.status.code(), Some(0), "{}", stderr(&tolerant));
+    assert!(
+        stdout(&tolerant).contains("documents:   2"),
+        "{}",
+        stdout(&tolerant)
+    );
+    let warnings = stderr(&tolerant);
+    for expected in [
+        "warning: skipped m-bad.md: not valid UTF-8",
+        "warning: 1 input file(s) skipped",
+    ] {
+        assert!(
+            warnings.contains(expected),
+            "missing {expected:?} in:\n{warnings}"
+        );
+    }
+    let db = rusqlite::Connection::open(&index).expect("open the index");
+    let documents: i64 = db
+        .query_row(
+            "SELECT COUNT(DISTINCT document_id) FROM chunks",
+            [],
+            |row| row.get(0),
+        )
+        .expect("document count");
+    assert_eq!(documents, 2);
+
+    // The skipped path is part of the fingerprint, so repairing it changes the
+    // signature and the next build indexes it.
+    fs::write(tree.join("m-bad.md"), "The bridge is old.\n").expect("repair the file");
+    let repaired = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        index.to_str().expect("index path"),
+        "--skip-invalid",
+    ]);
+    assert_eq!(repaired.status.code(), Some(0), "{}", stderr(&repaired));
+    assert!(
+        stdout(&repaired).contains("documents:   3"),
+        "{}",
+        stdout(&repaired)
+    );
+    assert!(
+        !stderr(&repaired).contains("skipped"),
+        "{}",
+        stderr(&repaired)
+    );
+    assert!(
+        stdout(&repaired).contains("action:      Rebuilt"),
+        "{}",
+        stdout(&repaired)
+    );
+
+    let corpus = write_corpus(directory.path());
+    let refused = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        directory
+            .path()
+            .join("refused.sqlite")
+            .to_str()
+            .expect("index path"),
+        "--skip-invalid",
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        stderr(&refused).contains("--skip-invalid needs a directory --input"),
+        "{}",
+        stderr(&refused)
+    );
+}
+
 /// `--with-line-columns` is the opt-in citation surface: the fifth tab field
 /// is the derived 1-based line and code-point column of the hit's first span.
 /// Without the flag every hit line keeps its pinned four-field shape, on the

@@ -419,7 +419,7 @@ three integration modes:
 ```sh
 sag2-cli build --input <jsonl|dir> --output <index> \
                [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-               [--index-workers <n>] [--force] [--swap]
+               [--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid]
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
                 [--source-dir <dir>]
@@ -490,6 +490,17 @@ journal back).  Replacing a file other processes hold open is POSIX-only; on
 Windows the rename fails with the old index left in place.  The rename replaces
 the directory entry itself, so a symlinked `--output` becomes the regular
 artifact instead of being written through as the in-place build does.
+`--skip-invalid` is the opt-in per-file failure isolation for a directory
+`--input`: a file that cannot be read or is not valid UTF-8 is reported on
+stderr with one line per file and a count, left out of the corpus, and recorded
+in the fingerprint by its relative path (`relpath\0!unreadable\n` or
+`relpath\0!not-utf8\n`), so a repaired or removed input changes the signature
+and the next build picks it up.  The remaining files are indexed as usual and
+the exit status is still `0` only when the index committed.  Without the flag
+the first such file fails the build.  It is refused for a JSONL `--input`; an
+empty (zero-byte) file is valid UTF-8 and still fails the build as
+`EmptyDocument`.  `--walk-policy` may be combined with it and selects the
+directory entries first.
 `search` opens the
 index **as the profile it records** and tokenises the query with that same
 pipeline.  `--limit` is accepted up to `i64::MAX`: SQLite binds a signed 64-bit
