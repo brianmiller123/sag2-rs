@@ -115,10 +115,13 @@ pub trait Judge: Send + Sync {
     /// search, or for a judge that returns `None`; such a judge keeps the
     /// whole round, and with it the permit of `AsyncIndex::search`, until it
     /// returns.  A cancelled round ends with [`JudgeError::Cancelled`]:
-    /// `BatchedJudge` hands on its transport's handle and round, and the HTTP
-    /// transport of `sag2-http` ends the request in flight and answers the
-    /// next request of the round that way, leaving its own channel and every
-    /// other round untouched.
+    /// `BatchedJudge` at concurrency `1` hands on its transport's handle;
+    /// above `1` the handle also latches a round that each worker registers
+    /// its own transport round into, so it reaches the request in flight on
+    /// every worker.  The handle is scoped to the round opened on the calling
+    /// thread and never touches another, and the HTTP transport of `sag2-http`
+    /// ends the request in flight and answers the next request of the round
+    /// that way, leaving its own channel and every other round untouched.
     fn canceller(&self) -> Option<Canceller> {
         None
     }
@@ -845,10 +848,13 @@ impl<T: Transport> BatchedJudge<T> {
     /// Stop starting batches once `deadline` has passed since the round began.
     ///
     /// SAG-Wiki bounds one request by `retry_total_secs` (`models.rs:265`);
-    /// this bounds the whole round, so a search cannot outlive it.  A batch
-    /// already in flight finishes; the round then fails with
-    /// [`JudgeError::Deadline`] instead of starting another.  Without this
-    /// option the round has no deadline.
+    /// this option bounds when a batch may start, not the whole round.  A
+    /// batch already in flight finishes, and its request keeps the transport's
+    /// own bounds, so the round can overrun the deadline by the length of that
+    /// batch (up to `retry_total`, ten minutes by default in `sag2-http`).
+    /// Once the limit has passed the round fails with [`JudgeError::Deadline`]
+    /// instead of starting another batch, and no batch is started after one
+    /// has failed.  Without this option the round has no deadline.
     pub fn with_deadline(mut self, deadline: Duration) -> Self {
         self.deadline = Some(deadline);
         self
