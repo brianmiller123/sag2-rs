@@ -52,7 +52,14 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
   hot-journal falls back to the in-place recovery path; POSIX-only. Merged `526b05d`.
   Tests: `build_swap` 7/7, `hot_journal` 8/8, `index_replaced` 4/4, CLI `build_search` 13/13 (agent run;
   PM re-ran `build_swap` 7/7).
-- B9+B1 (`PerFileScope`) in progress on `feat/sagwiki-b9b1`.
+- B9+B1 (`PerFileScope`) merged `697e069`: B9 `9180c59` one-row-per-file + `SearchPagination`
+  (refuse-on-stale policy; W's drop-and-adjust rejected); B1 `800a38c` resolved scopes
+  (`source_files` id sets, SQL predicate before LIMIT, scope in cache key/expansion, corpus-wide stats),
+  CLI `--path`/`--exclude` behind the default unchanged; `glob 0.3` promoted from a transitive lock entry.
+  PM-verified: `scope` 11/11, `files_page` 6/6, `search_oracle` 10/10, CLI bin 28/28.
+- Follow-ups owed at delivery docs: CHANGELOG entries for B9/B1/B2; skill `parameters.md` should list
+  `--path`/`--exclude`; README `SAG2_DICT_DIR` paragraph still stale.
 
 ## Next
-- Merge B9+B1, then Batch 2 wave 2b: B10-B13, B15 (search/judge/CLI) and B7/B8/B19/B20 + B18 measure.
+- Wave 2a QC (`qc2.md`); wave 2b in flight: B12/B13 (judge) and B7/B20 (directory policy, `Source`).
+  Remaining 2b: B10/B11/B15, B8/B19, B18 measure.
