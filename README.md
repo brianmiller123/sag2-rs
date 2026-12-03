@@ -423,7 +423,19 @@ sag2-cli build --input <jsonl|dir> --output <index> \
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
                 [--source-dir <dir>]
+sag2-cli explore --index <path> --document <id> [--limit <n>] [--dict-dir <path>] \
+                 [--source-dir <dir>]
 ```
+
+`explore` prints the documents most related to one indexed document: the cosine
+of title/heading-boosted TF-IDF term profiles (at most 64 terms; copyright and
+import lines filtered), at most five edges per document and sixteen evidence
+terms per edge. Profiles are computed on demand with the index's own tokeniser
+from the sha256-verified source of a contentless index (or the stored full
+document of a materialised one), so a changed source is refused exactly as a
+search refuses it, and are cached in a `<index>.explore.json` side-car beside
+the index — the certified index schema and metadata are never written. `limit`
+defaults to 5 and is clamped to it.
 
 `--source-dir` is the source tree of a contentless (`source_dir`) index: such an
 index stores character spans instead of chunk text, so every read rebuilds the
@@ -600,9 +612,9 @@ it look as though a morphological one had been used.
 | `sag2-rank-sys` | vendored `sag_rank.c` (FTS5 `sag_stats`/`sag_bm25`) built with `-DSQLITE_CORE -DSAG_STATIC` into a static archive, plus a safe `register` wrapper |
 | `sag2-core` | text core: the §4 tokenizer (`NFKC` → `lower` → jieba 0.42.1), the D3 chunker, the UCA 9.0.0 collator and the `multilingual-v1-*` profiles, with the certified dictionaries and compact Unicode tables vendored in `data/` |
 | `sag2-linktest` | independent downstream package proving the static archive links against `rusqlite`'s bundled SQLite 3.50.2 |
-| `sag2-index` | index access and construction: `metadata.signature`, the §3.4 open decision table, the Python schema/statistics/provenance build, cached statistics and `retrieve` with the reference pruning, LRU and epoch semantics |
+| `sag2-index` | index access and construction: `metadata.signature`, the §3.4 open decision table, the Python schema/statistics/provenance build, cached statistics and `retrieve` with the reference pruning, LRU and epoch semantics, plus the opt-in `explore` relationship graph and its side-car cache |
 | `sag2` | library facade: `rank_dpp` (§9 R5 compensated sums), the judge payload builder, `search_sag2` (§1.3, §8) and the optional async wrappers |
-| `sag2-cli` | `verify --gate A\|B\|C\|D` (replay of the golden retrieve/search cases and the tokenizer/chunk/index gates), `build` (corpus to index) and `search` (query one index) |
+| `sag2-cli` | `verify --gate A\|B\|C\|D` (replay of the golden retrieve/search cases and the tokenizer/chunk/index gates), `build` (corpus to index), `search` (query one index) and `explore` (related documents for one index document) |
 | `sag2-unicode-tool` | unpublished generator: rewrites `crates/sag2-core/data/unicode/*.bin` from the exporter's `golden/unicode_*.bin.gz`. `sag2-core` ships that output, so a `cargo package`d crate builds without `golden/` |
 | `sag2-http` | the judge over HTTP: `HttpTransport` implements `Transport` with the reference's retry matrix, backoff and cancel channel, and reads the endpoint and key from `JEV_*`; `ReplayTransport` replays the request journal that `golden/journal/` holds and `verify --gate C --fixtures journal` certifies |
 

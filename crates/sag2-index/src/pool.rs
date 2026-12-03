@@ -997,6 +997,90 @@ impl Session<'_> {
         Ok(files)
     }
 
+    /// Every document id the index stores, ascending.
+    ///
+    /// The graph entry point (`explore::related_documents`) profiles the whole
+    /// corpus, so it needs the id set without a query expression.  A build
+    /// skips duplicate documents, so ids may have gaps; `DISTINCT` matches the
+    /// `chunks` rows and keeps a document with no chunk (impossible for a
+    /// committed build) out of the list.
+    pub(crate) fn explore_document_ids(&mut self) -> Result<Vec<i64>, QueryError> {
+        let mut statement = self
+            .reader
+            .db
+            .prepare_cached("SELECT DISTINCT document_id FROM chunks ORDER BY document_id")?;
+        let mut rows = statement.query([])?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            ids.push(row.get::<_, i64>(0)?);
+        }
+        Ok(ids)
+    }
+
+    /// `(title, headings)` for one document, without reading its body.
+    ///
+    /// Headings are distinct and in chunk order: a long section repeats its
+    /// heading on every chunk, and counting each repetition would let the
+    /// heading outweigh the section's content.  An id with no `chunks` row
+    /// (only possible from a hand-built index) is `None`.
+    pub(crate) fn explore_title_headings(
+        &mut self,
+        document_id: i64,
+    ) -> Result<Option<(String, Vec<String>)>, QueryError> {
+        let mut statement = self.reader.db.prepare_cached(
+            "SELECT title, heading FROM chunks WHERE document_id = ?1 ORDER BY id",
+        )?;
+        let mut rows = statement.query([document_id])?;
+        let mut title: Option<String> = None;
+        let mut headings: Vec<String> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let row_title: String = row.get(0)?;
+            let heading: String = row.get(1)?;
+            if title.is_none() {
+                title = Some(row_title);
+            }
+            if !heading.is_empty() && !headings.iter().any(|seen| seen == &heading) {
+                headings.push(heading);
+            }
+        }
+        Ok(title.map(|title| (title, headings)))
+    }
+
+    /// The materialised document text (`chunks.full_doc` minus its
+    /// `"{title}\n"` prefix), or `None` for a contentless index.
+    ///
+    /// A materialised build stores `full_doc = "{title}\n{text}"` while the
+    /// spans index `text` alone (`Hit::document_text`), so the prefix is
+    /// stripped before the profile is built.  Only a materialised schema has
+    /// the column; the caller selects the branch from `source_dir`.
+    pub(crate) fn explore_full_document(
+        &mut self,
+        document_id: i64,
+        title: &str,
+    ) -> Result<Option<String>, QueryError> {
+        let full_doc: Option<String> = self
+            .reader
+            .db
+            .query_row(
+                "SELECT full_doc FROM chunks WHERE document_id = ?1 LIMIT 1",
+                [document_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(full_doc) = full_doc else {
+            return Ok(None);
+        };
+        Ok(Some(
+            match full_doc
+                .strip_prefix(title)
+                .and_then(|rest| rest.strip_prefix('\n'))
+            {
+                Some(text) => text.to_owned(),
+                None => full_doc,
+            },
+        ))
+    }
+
     /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
     /// selects rows from several per-term rankings and reads their bodies once.
     pub(crate) fn materialize(&mut self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {

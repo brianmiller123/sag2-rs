@@ -31,6 +31,24 @@ const CODE_SUFFIXES: [&str; 45] = [
 /// `chunking.py:14` `CLOSERS` (the characters that may follow a period).
 const CLOSERS: [char; 8] = ['"', '\'', '”', '’', '）', ')', ']', '}'];
 
+/// Whether `path` names a code or config file (`chunking.py:8-14`).
+///
+/// The predicate is [`CODE_SUFFIXES`] plus the four extension-less build
+/// names, matched on the file name exactly as the chunker does.  The chunker
+/// uses it to select its code splitting mode; the opt-in `explore` summary
+/// reads it to drop `import`/`from`/`use`/`#include` lines, which are syntax
+/// rather than content (`S7-10`).  An empty or pathless value is the
+/// reference's `"document.md"` default.
+pub fn is_code_path(path: &str) -> bool {
+    let file = if path.is_empty() { "document.md" } else { path };
+    let suffix = suffix_lower(file);
+    CODE_SUFFIXES.contains(&suffix.as_str())
+        || matches!(
+            file_name(file),
+            "Dockerfile" | "Containerfile" | "Makefile" | "CMakeLists.txt"
+        )
+}
+
 /// One `chunk_document` result (`chunking.py:153-178`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
@@ -217,11 +235,7 @@ fn split_blocks(
     let suffix = suffix_lower(file);
     let markdown = suffix == ".md" || suffix == ".markdown";
     let resources = markdown || matches!(suffix.as_str(), ".html" | ".htm");
-    let code = CODE_SUFFIXES.contains(&suffix.as_str())
-        || matches!(
-            file_name(file),
-            "Dockerfile" | "Containerfile" | "Makefile" | "CMakeLists.txt"
-        );
+    let code = is_code_path(file);
 
     let characters: Vec<char> = source.chars().collect();
     let length = characters.len();

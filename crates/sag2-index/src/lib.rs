@@ -16,6 +16,7 @@
 mod build;
 mod cache;
 mod expand;
+pub mod explore;
 mod open;
 mod pool;
 mod py312;
