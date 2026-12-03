@@ -3,7 +3,7 @@
 //! ```text
 //! sag2-cli build --input <jsonl|dir> --output <index> [--profile <id>]
 //!                [--dict-dir <path>] [--chunk-chars <n>] [--index-workers <n>]
-//!                [--force]
+//!                [--force] [--swap]
 //! ```
 
 use std::path::PathBuf;
@@ -17,11 +17,18 @@ use crate::options;
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-[--index-workers <n>] [--force]\n\n\
+[--index-workers <n>] [--force] [--swap]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 16.  It \
 changes build throughput only, never the inserted rows.  --force lets the build add \
 the sag2 tables to an existing SQLite database that is not a sag2 index (a mistyped \
---output).  Without it such a file is refused and left byte for byte untouched.";
+--output).  Without it such a file is refused and left byte for byte untouched.  \
+--swap builds the index at a .<name>.tmp-<pid>-<n> sibling and renames it over \
+--output, so a concurrent reader never sees a half-written index: an open handle \
+keeps serving the old corpus, and a new open sees the new one.  A failed build \
+leaves the existing index untouched and removes the temporary (a killed process may \
+leave the temporary behind; it is safe to delete).  Replacing a file that other \
+processes hold open is POSIX-only: on Windows such a swap fails with the old index \
+left in place.";
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.
@@ -33,6 +40,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut chunk_chars = sag2::IndexOptions::default().chunk_chars;
     let mut index_workers = sag2::IndexOptions::default().index_workers;
     let mut force = false;
+    let mut swap = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -90,6 +98,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                 }
             }
             "--force" => force = true,
+            "--swap" => swap = true,
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -108,8 +117,12 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         force,
         ..IndexOptions::default()
     };
-    let (opened, outcome) = CorpusIndex::open(&output, &documents, &corpus.fingerprint, options)
-        .map_err(|error| format!("cannot build {}: {error}", output.display()))?;
+    let (opened, outcome) = if swap {
+        CorpusIndex::open_swap(&output, &documents, &corpus.fingerprint, options)
+    } else {
+        CorpusIndex::open(&output, &documents, &corpus.fingerprint, options)
+    }
+    .map_err(|error| format!("cannot build {}: {error}", output.display()))?;
 
     println!("index:       {}", opened.path().display());
     println!("profile:     {}", opened.profile());

@@ -618,3 +618,79 @@ fn a_limit_beyond_sqlites_signed_range_is_rejected() {
         stderr(&accepted)
     );
 }
+
+#[test]
+fn build_with_swap_round_trips_and_replaces_the_previous_index() {
+    // `--swap` builds beside the destination and renames over it.  The CLI
+    // contract is the in-place one plus the printed action: a first build is
+    // `Built`, a changed corpus is `Rebuilt`, and `search` reads whichever
+    // artifact the rename installed.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = directory.path().join("de.sqlite");
+    let path = index.to_str().expect("index path");
+
+    let first = directory.path().join("first.jsonl");
+    fs::write(
+        &first,
+        "{\"title\":\"Erste\",\"text\":\"alpha beta gamma\"}\n",
+    )
+    .expect("first corpus writes");
+    let built = run(&[
+        "build",
+        "--input",
+        first.to_str().expect("corpus path"),
+        "--output",
+        path,
+        "--swap",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    assert!(
+        stdout(&built).contains("action:      Built"),
+        "{}",
+        stdout(&built)
+    );
+
+    let found = run(&["search", "--index", path, "--query", "alpha"]);
+    assert_eq!(found.status.code(), Some(0), "{}", stderr(&found));
+    assert!(
+        stdout(&found).contains("hits:       1"),
+        "{}",
+        stdout(&found)
+    );
+
+    let second = directory.path().join("second.jsonl");
+    fs::write(
+        &second,
+        "{\"title\":\"Zweite\",\"text\":\"epsilon zeta eta\"}\n",
+    )
+    .expect("second corpus writes");
+    let rebuilt = run(&[
+        "build",
+        "--input",
+        second.to_str().expect("corpus path"),
+        "--output",
+        path,
+        "--swap",
+    ]);
+    assert_eq!(rebuilt.status.code(), Some(0), "{}", stderr(&rebuilt));
+    assert!(
+        stdout(&rebuilt).contains("action:      Rebuilt"),
+        "{}",
+        stdout(&rebuilt)
+    );
+
+    let stale = run(&["search", "--index", path, "--query", "alpha"]);
+    assert_eq!(stale.status.code(), Some(0), "{}", stderr(&stale));
+    assert!(
+        stdout(&stale).contains("hits:       0"),
+        "the swapped-in index must not serve the old corpus:\n{}",
+        stdout(&stale)
+    );
+    let fresh = run(&["search", "--index", path, "--query", "epsilon"]);
+    assert_eq!(fresh.status.code(), Some(0), "{}", stderr(&fresh));
+    assert!(
+        stdout(&fresh).contains("hits:       1"),
+        "{}",
+        stdout(&fresh)
+    );
+}

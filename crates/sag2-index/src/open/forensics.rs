@@ -391,6 +391,17 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The sibling `<path>-journal` when it is a live rollback journal.
+///
+/// Shared with the swap builder: a swap cannot rename a replacement over a
+/// destination whose journal is hot, because the stale journal would describe
+/// the old inode and the pair would read as mid-write (or be rolled back into
+/// the replacement by a writable open).
+pub(crate) fn hot_journal_beside(path: &Path) -> Option<PathBuf> {
+    let journal = sibling(path, "-journal");
+    is_hot_journal(&journal).then_some(journal)
+}
+
 /// Whether `journal` holds a transaction SQLite has not rolled back.
 ///
 /// SQLite's own test reads **one** byte and calls the journal hot when it is
@@ -552,8 +563,7 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
     // needs a write-capable open (which rolls the journal back); a read-only
     // pager is refused with `SQLITE_READONLY`.  This function must not write,
     // so it reports the journal and lets the decision table rebuild or refuse.
-    let journal = sibling(path, "-journal");
-    if is_hot_journal(&journal) {
+    if let Some(journal) = hot_journal_beside(path) {
         return Ok(ExistingIndex {
             file_exists: true,
             hot_journal: Some(journal),

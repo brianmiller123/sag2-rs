@@ -60,8 +60,8 @@ pub use decide::{
 };
 pub use error::OpenError;
 use forensics::{chunks_layout, ownership, rust_metadata_rows, ChunksLayout, Ownership};
+pub(crate) use forensics::{hot_journal_beside, refuse_wal, wal_beside_message, wal_mode_message};
 pub use forensics::{inspect, ExistingIndex};
-pub(crate) use forensics::{refuse_wal, wal_beside_message, wal_mode_message};
 pub use options::{default_index_workers, IndexOptions, RebuildPolicy};
 
 /// `rust_index_metadata.format_version` this build reads and writes.
@@ -349,6 +349,44 @@ impl CorpusIndex {
         fingerprint: &str,
         options: IndexOptions,
     ) -> Result<(Self, OpenOutcome), OpenError> {
+        Self::open_impl(path, corpus, fingerprint, options, false)
+    }
+
+    /// [`open`](Self::open), rebuilding through [`build_swap`](crate::build_swap)
+    /// instead of the in-place builder.
+    ///
+    /// The open decision table, the statistics and the returned
+    /// [`OpenOutcome`] are the ones [`open`](Self::open) produces; only a
+    /// writing decision (`Built` or `Rebuilt`) changes shape.  The replacement
+    /// is built at a `.<name>.tmp-<pid>-<n>` sibling and installed with one
+    /// `rename(2)`, so the destination is never mid-write: a concurrent
+    /// read-only open either sees the previous artifact or the new one, never
+    /// a hot journal.
+    ///
+    /// An already-open handle keeps its descriptor on the old inode and keeps
+    /// serving the old corpus after the swap (no `IndexReplaced`); a handle
+    /// opened afterwards sees the new corpus.  [`build_swap`](crate::build_swap)
+    /// documents the failure, temp-cleanup and Windows limitations in full.
+    ///
+    /// A destination whose rollback journal is already hot is rebuilt in place
+    /// (the writable open is what recovers it); `--swap` therefore cannot make
+    /// that one recovery atomic, but it keeps the rebuild policy working.
+    pub fn open_swap(
+        path: &Path,
+        corpus: &[Document<'_>],
+        fingerprint: &str,
+        options: IndexOptions,
+    ) -> Result<(Self, OpenOutcome), OpenError> {
+        Self::open_impl(path, corpus, fingerprint, options, true)
+    }
+
+    fn open_impl(
+        path: &Path,
+        corpus: &[Document<'_>],
+        fingerprint: &str,
+        options: IndexOptions,
+        swap: bool,
+    ) -> Result<(Self, OpenOutcome), OpenError> {
         options.validate()?;
         let dictionary =
             DictionaryAnalysis::resolve(options.profile, options.dictionary_dir.as_deref())?
@@ -421,13 +459,13 @@ impl CorpusIndex {
                     action: OpenAction::Built,
                     rebuilt: None,
                 },
-                Some(build::build(
+                Some(build_index(
                     path,
                     corpus,
                     fingerprint,
                     &options,
-                    &RUNTIME_VERSIONS,
                     dictionary.as_deref(),
+                    swap,
                 )?),
             ),
             Decision::Rebuild(reason) => (
@@ -435,13 +473,13 @@ impl CorpusIndex {
                     action: OpenAction::Rebuilt,
                     rebuilt: Some(reason),
                 },
-                Some(build::build(
+                Some(build_index(
                     path,
                     corpus,
                     fingerprint,
                     &options,
-                    &RUNTIME_VERSIONS,
                     dictionary.as_deref(),
+                    swap,
                 )?),
             ),
         };
@@ -460,6 +498,36 @@ impl CorpusIndex {
             )?,
             outcome,
         ))
+    }
+}
+
+/// Build the index a writing open decision chose, in place or by swap.
+fn build_index(
+    path: &Path,
+    corpus: &[Document<'_>],
+    fingerprint: &str,
+    options: &IndexOptions,
+    dictionary: Option<&DictionaryAnalysis>,
+    swap: bool,
+) -> Result<Statistics, OpenError> {
+    if swap {
+        Ok(build::build_swap(
+            path,
+            corpus,
+            fingerprint,
+            options,
+            &RUNTIME_VERSIONS,
+            dictionary,
+        )?)
+    } else {
+        Ok(build::build(
+            path,
+            corpus,
+            fingerprint,
+            options,
+            &RUNTIME_VERSIONS,
+            dictionary,
+        )?)
     }
 }
 
