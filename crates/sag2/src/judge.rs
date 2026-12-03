@@ -438,6 +438,141 @@ pub trait Transport: Send + Sync {
     fn end_round(&self) {}
 }
 
+/// The provider's question-count rejection phrases, as SAG-Wiki matches them
+/// (`models.rs:238-247`; commit `8a8f058`).
+#[cfg(feature = "tiktoken")]
+const QUESTION_COUNT_PHRASES: [&str; 5] = [
+    "at most",
+    "too many",
+    "max_questions",
+    "batch size",
+    "too many items",
+];
+
+/// Whether `error` is a provider rejection for too many questions.
+///
+/// SAG-Wiki requires HTTP 400, 413 or 422 *and* a body naming questions and a
+/// phrase such as "at most" (`models.rs:238-247`).  This transport reports a
+/// non-retried status as [`JudgeError::Fatal`] with
+/// [`FatalReason::Status`] and discards the body, so the three statuses are
+/// the recognisable part of a live rejection; a transport that does carry the
+/// provider text as [`JudgeError::Contract`] gets the phrase test too.
+#[cfg(feature = "tiktoken")]
+fn question_count_rejection(error: &JudgeError) -> bool {
+    match error {
+        JudgeError::Fatal {
+            reason: FatalReason::Status { status },
+        } => matches!(status, 400 | 413 | 422),
+        JudgeError::Contract { detail } => {
+            let detail = detail.to_ascii_lowercase();
+            detail.contains("question")
+                && QUESTION_COUNT_PHRASES
+                    .iter()
+                    .any(|phrase| detail.contains(phrase))
+        }
+        _ => false,
+    }
+}
+
+/// A [`Transport`] decorator that bisects a batch the provider rejects for its
+/// question count (SAG-Wiki `models.rs:437-457`).
+///
+/// On a rejection the batch is split in half, both halves keep the original
+/// `model` and `state`, and the answers are merged in question order.  The
+/// split recurses, so a provider with a hard per-request question limit still
+/// scores the whole batch; a single rejected question ends the round with the
+/// provider's error instead of looping.  `request_attempts` sums both halves
+/// plus the rejected send, so [`BatchDetail`] still counts the requests the
+/// logical batch cost.
+///
+/// Opt-in: wrap a live transport only.  A replay or journal transport records
+/// one request per payload and must keep that contract; bisecting it would
+/// invent requests the journal does not hold.
+#[cfg(feature = "tiktoken")]
+pub struct BisectTransport<T: Transport> {
+    inner: T,
+}
+
+#[cfg(feature = "tiktoken")]
+impl<T: Transport> BisectTransport<T> {
+    /// Wrap `inner` with the bisecting behaviour.
+    pub fn new(inner: T) -> Self {
+        BisectTransport { inner }
+    }
+
+    /// The wrapped transport, so a caller can reach its configuration or log.
+    pub fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    fn bisect(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        match self.inner.request(payload) {
+            Ok(response) => Ok(response),
+            Err(error) if payload.questions.len() > 1 && question_count_rejection(&error) => {
+                let middle = payload.questions.len() / 2;
+                let mut left = payload.clone();
+                left.questions = payload.questions[..middle].to_vec();
+                let mut right = payload.clone();
+                right.questions = payload.questions[middle..].to_vec();
+                let left_response = self.bisect(&left)?;
+                let right_response = self.bisect(&right)?;
+                let mut merged = merge_responses(left_response, right_response);
+                // The rejected send is an attempt of the logical batch that
+                // produced this response, so the merged count keeps it.
+                merged.request_attempts += 1;
+                Ok(merged)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(feature = "tiktoken")]
+impl<T: Transport> Transport for BisectTransport<T> {
+    fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        self.bisect(payload)
+    }
+
+    fn canceller(&self) -> Option<Canceller> {
+        self.inner.canceller()
+    }
+
+    fn end_round(&self) {
+        self.inner.end_round()
+    }
+}
+
+/// Concatenate the halves' answers in question order and sum their accounting.
+#[cfg(feature = "tiktoken")]
+fn merge_responses(mut left: Response, right: Response) -> Response {
+    left.answers.extend(right.answers);
+    left.input_tokens += right.input_tokens;
+    left.output_tokens += right.output_tokens;
+    left.request_attempts += right.request_attempts;
+    // Both halves come from the same endpoint; a half that does not report
+    // its HTTP attempts leaves the merged response unreported, and the
+    // builder's default of one applies.
+    left.http_attempts = match (left.http_attempts, right.http_attempts) {
+        (Some(left_attempts), Some(right_attempts)) => Some(left_attempts + right_attempts),
+        _ => None,
+    };
+    left.failed_attempts = merge_failed_attempts(left.failed_attempts, &right.failed_attempts);
+    left
+}
+
+/// Sum the per-status failure counters of two halves, keeping their order.
+#[cfg(feature = "tiktoken")]
+fn merge_failed_attempts(mut left: Object, right: &Object) -> Object {
+    for (key, value) in right.iter() {
+        let merged = match (left.get(key), value) {
+            (Some(Value::Int(existing)), Value::Int(extra)) => Value::Int(existing + extra),
+            _ => value.clone(),
+        };
+        left.insert(key.to_owned(), merged);
+    }
+    left
+}
+
 /// `sag2.py:922-927`: one batch's accounting.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchDetail {
