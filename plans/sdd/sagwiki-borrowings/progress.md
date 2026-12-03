@@ -105,6 +105,22 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
 - Wave 3b in flight: B21+B23 (read/grep + MCP), B24 (explore). Remaining: B22 (HTTP), B16 (incremental),
   delivery docs/CHANGELOG, final gates + acceptance.
 
+## Wave 3b merges (agent surface + explore)
+- B24 `d13d8cd` merged `abad114`: opt-in `explore` graph (side-car `<index>.explore.json`, profile terms,
+  TF-IDF cosine, 5 edges, evidence cap; no schema change). `explore` 7/7, CLI explore 1/1.
+- B3 compile break found during B21's work: `IndexOptions` literals at `search_oracle.rs`,
+  `async_api.rs`, `expansion_words.rs` missed `chunk_profile`. Fixed `991efcf`, merged `312c468`;
+  `search_oracle` 16/16, workspace `--all-targets` check clean.
+- B21 `13d187f` + B23 `91c12fc` merged `a45e689`: `read`/`grep`/`list` tools, CLI subcommands,
+  `sag2-mcp` JSON-RPC stdio server (`sag2_search/read/grep/list`, read-only). Merge conflicts resolved
+  in `main.rs` (both command sets) and `pool.rs` (explore + source accessors; one missing brace).
+  Post-merge: `tools` 9/9, `sag2-mcp` 9/9, `search_oracle` 16/16, `explore` 7/7, CLI bin 40/40,
+  `build_search` 21/21.
+- Known gaps recorded: `build` has no `--source-dir` (read/grep/MCP need a contentless index);
+  MCP `search` is BM25 per-file; tool names carry the `sag2_` prefix.
+- Wave 3c in flight: B22 (`sag2-server` HTTP API), B16 (incremental mode). Then the chunk-profile CLI
+  flag, delivery docs/CHANGELOG, final gates and acceptance.
+
 ## B8 / B18 result
 - B8 `3c4dab6` merged `d2efd99`: `line_column` (1-based, code-point columns) + `Hit::line_column`
   + CLI `--with-line-columns` (fifth field; default line unchanged). `chunk` 12/12, `a_hit_cites` 1/1,
