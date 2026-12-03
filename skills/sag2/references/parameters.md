@@ -32,6 +32,7 @@ signature changes exactly when the corpus does.
 | `--limit` | Candidates retrieved and printed; default 10, at most SQLite's signed 64-bit range. |
 | `--dict-dir` | Dictionary directory for a Japanese index; other profiles refuse it. |
 | `--source-dir` | Source tree of a contentless index; a materialised index ignores it. |
+| `--json` | Emit one compact JSON report (`mode`, `limit`, `hits`) instead of text rows; floats use CPython `repr`. |
 
 The index is opened as the profile it records, and the query is tokenised by
 that same pipeline. Nothing in `search` writes to the index.

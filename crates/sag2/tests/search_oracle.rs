@@ -12,7 +12,7 @@ use std::time::Duration;
 use sag2::{
     search, Answer, BatchedJudge, CancelToken, Candidate, CorpusIndex, FatalReason, FinalRanking,
     Hit, Judge, JudgeError, OracleJudge, Payload, QueryMode, Response, RoundUsage, SearchContext,
-    SearchError, SearchOptions, SearchResult, TraceEntry, Transport, TransportKind, Usage,
+    SearchError, SearchOptions, TraceEntry, Transport, TransportKind,
 };
 use sag2_index::{Document, IndexOptions, Profile, RebuildPolicy};
 use sag2_json::Value;

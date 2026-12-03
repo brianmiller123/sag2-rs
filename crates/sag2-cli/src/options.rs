@@ -96,6 +96,8 @@ pub struct SearchRequest {
     pub paths: Vec<String>,
     /// `--exclude`: globs over the stored paths to skip (repeatable).
     pub excludes: Vec<String>,
+    /// `--json`: emit one machine-readable result object instead of text.
+    pub json: bool,
 }
 
 impl SearchRequest {
@@ -115,6 +117,7 @@ impl SearchRequest {
         let mut limit = 10_usize;
         let mut paths: Vec<String> = Vec::new();
         let mut excludes: Vec<String> = Vec::new();
+        let mut json = false;
         let mut at = 0;
         while at < args.len() {
             match args[at].as_str() {
@@ -184,6 +187,7 @@ impl SearchRequest {
                     }
                     excludes.push(text.to_owned());
                 }
+                "--json" => json = true,
                 flag => return Err(format!("unknown argument {flag}\n{usage}")),
             }
             at += 1;
@@ -209,6 +213,7 @@ impl SearchRequest {
             source_dir,
             paths,
             excludes,
+            json,
         }))
     }
 

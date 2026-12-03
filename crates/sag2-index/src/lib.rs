@@ -610,6 +610,21 @@ impl CorpusIndex {
             .session()?
             .source_document(source_dir, document_id)
     }
+
+    /// The `source_files` identity of one document: `(path, sha256)`.
+    ///
+    /// The stored relative path and the digest of the file's bytes at build
+    /// time, read from `source_files` without opening the source tree — the
+    /// citation identity of [`source_document`](Self::source_document) minus
+    /// the body read.  `None` when the index stores no path map: a materialised
+    /// build has no `source_files` table.  On a contentless index a document
+    /// without a row is [`QueryError::SourceMissing`].
+    pub fn source_identity(
+        &self,
+        document_id: i64,
+    ) -> Result<Option<(String, String)>, QueryError> {
+        self.pool.session()?.source_identity(document_id)
+    }
 }
 
 #[cfg(test)]
