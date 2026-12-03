@@ -618,6 +618,27 @@ fn phrase3_query_mode_reaches_retrieval() {
         .all(|candidate| candidate.jev_model.as_deref() == Some("oracle-jev")));
 }
 
+#[test]
+fn the_library_does_not_cap_query_length() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let judge = BatchedJudge::new(OracleJudge::new());
+    let query = "a".repeat(2001);
+    let result = search(
+        &index,
+        &judge,
+        &query,
+        &SearchOptions {
+            max_hops: 0,
+            ..SearchOptions::default()
+        },
+    );
+    assert!(
+        result.is_ok(),
+        "the CLI's 2000-character cap must not live in search(): {result:?}"
+    );
+}
+
 /// Two documents that share no term with [`corpus`], for a mid-search rebuild.
 fn other_corpus() -> Vec<Document<'static>> {
     vec![

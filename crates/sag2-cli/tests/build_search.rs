@@ -203,6 +203,55 @@ fn an_empty_query_reports_no_hits_on_both_paths() {
 }
 
 #[test]
+fn the_query_character_cap_bounds_the_search_command() {
+    // 2001 characters are refused before any index work: the path below does
+    // not exist, so reaching the open would print a different failure.
+    let too_long = "a".repeat(2001);
+    let refused = run(&[
+        "search",
+        "--index",
+        "does-not-exist.sqlite",
+        "--query",
+        &too_long,
+    ]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    let error = stderr(&refused);
+    assert!(
+        error.contains("the query is 2001 characters; the limit is 2000"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("cannot open"),
+        "the cap runs before the index open: {error}"
+    );
+
+    // Exactly 2000 characters is accepted and searched normally.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let index = directory.path().join("de.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        index.to_str().expect("index path"),
+        "--profile",
+        "multilingual-v1-de",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+
+    let at_cap = "a".repeat(2000);
+    let accepted = run(&[
+        "search",
+        "--index",
+        index.to_str().expect("index path"),
+        "--query",
+        &at_cap,
+    ]);
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+}
+
+#[test]
 fn refused_open_exits_three_with_the_typed_error() {
     let directory = tempfile::tempdir().expect("temp dir");
     let corpus = write_corpus(directory.path());

@@ -59,6 +59,18 @@ pub fn recorded_dictionary_dir(path: &Path, explicit: Option<PathBuf>) -> Option
     }
 }
 
+/// The most query characters `sag2-cli search` accepts (`S5-9`).
+///
+/// W refuses an empty query *and* one longer than 2000 characters at its
+/// agent boundary (`agent.rs:846-848`).  This port borrows only the length cap:
+/// an empty (or punctuation-only) query is a legal FTS expression with no
+/// candidates, which the reference returns as zero hits (`sag2.py:956`) and
+/// `sag2-cli search` already reports; refusing it here would move bytes the
+/// CLI test `an_empty_query_reports_no_hits_on_both_paths` pins.  The cap is a
+/// CLI/request-boundary guard, not a library one: [`sag2::search`] has no
+/// query-length option and keeps accepting what the reference accepts.
+pub const MAX_QUERY_CHARS: usize = 2000;
+
 /// One validated `sag2-cli search` invocation.
 ///
 /// This is the search request contract: the argument parser below, the CLI and
@@ -178,6 +190,15 @@ impl SearchRequest {
         }
         let index = index_path.ok_or_else(|| format!("--index is required\n{usage}"))?;
         let query = query.ok_or_else(|| format!("--query is required\n{usage}"))?;
+        // The cap counts code points, as W's `chars().count()` check does; an
+        // empty query stays legal (see [`MAX_QUERY_CHARS`]).
+        let query_characters = query.chars().count();
+        if query_characters > MAX_QUERY_CHARS {
+            return Err(format!(
+                "--query: the query is {query_characters} characters; the limit is \
+                 {MAX_QUERY_CHARS}"
+            ));
+        }
         Ok(Some(SearchRequest {
             index,
             query,
@@ -309,6 +330,37 @@ mod tests {
         )
         .expect_err("an empty path is refused");
         assert_eq!(error, format!("--path must not be empty\n{USAGE}"));
+    }
+
+    /// The cap counts characters, accepts exactly 2000 and refuses 2001 before
+    /// any index work.  An empty query is not the cap's business: the CLI's
+    /// empty-query test keeps pinning its zero-hit behaviour.
+    #[test]
+    fn a_query_over_the_character_cap_is_refused() {
+        let accepted = "é".repeat(MAX_QUERY_CHARS);
+        let request = SearchRequest::parse(
+            &args(&["--index", "index.sqlite", "--query", accepted.as_str()]),
+            USAGE,
+        )
+        .expect("2000 characters are accepted")
+        .expect("not a help request");
+        assert_eq!(request.query.chars().count(), MAX_QUERY_CHARS);
+
+        let refused = "é".repeat(MAX_QUERY_CHARS + 1);
+        let error = SearchRequest::parse(
+            &args(&["--index", "index.sqlite", "--query", refused.as_str()]),
+            USAGE,
+        )
+        .expect_err("2001 characters are refused");
+        assert_eq!(
+            error,
+            "--query: the query is 2001 characters; the limit is 2000"
+        );
+
+        let empty = SearchRequest::parse(&args(&["--index", "index.sqlite", "--query", ""]), USAGE)
+            .expect("an empty query is still legal")
+            .expect("not a help request");
+        assert!(empty.query.is_empty());
     }
 
     /// The packaged skill is agent-facing documentation of this contract: every
