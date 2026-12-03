@@ -29,7 +29,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::retrieve::RankRequest;
 
-pub use build::{BuildError, Document, DocumentIdx, INSERT_CHUNK_PATH};
+pub use build::{
+    build_with, BuildControl, BuildError, BuildHandle, BuildProgress, BuildStage, Document,
+    DocumentIdx, INSERT_CHUNK_PATH,
+};
 pub use expand::{
     ExpansionError, ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Seed, Selected,
 };
