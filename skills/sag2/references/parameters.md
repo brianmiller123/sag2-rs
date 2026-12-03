@@ -32,7 +32,10 @@ signature changes exactly when the corpus does.
 | `--limit` | Candidates retrieved and printed; default 10, at most SQLite's signed 64-bit range. |
 | `--dict-dir` | Dictionary directory for a Japanese index; other profiles refuse it. |
 | `--source-dir` | Source tree of a contentless index; a materialised index ignores it. |
-| `--json` | Emit one compact JSON report (`mode`, `limit`, `hits`) instead of text rows; floats use CPython `repr`. |
+| `--path` | Restrict retrieval to a stored file or directory prefix (repeatable); needs a contentless index. |
+| `--exclude` | Drop stored paths matching a glob (repeatable, `*` does not cross `/`, `**` does); needs a contentless index. |
+| `--with-line-columns` | Append the derived 1-based `line:column` of each hit's first span as a fifth tab-separated field; with `--json` add `line` and `column` to each hit. |
+| `--json` | Emit one compact JSON report instead of text rows; floats use CPython `repr`. The report keys are `index`, `profile`, `mode`, `judge`, `limit` and `hits`; each hit has `document_id`, `title`, `score`, `jev_score`, `fusion_score`, `path`, `start_char`, `end_char` and `sha256`, plus `line` and `column` with `--with-line-columns`. |
 
 The index is opened as the profile it records, and the query is tokenised by
 that same pipeline. Nothing in `search` writes to the index.
