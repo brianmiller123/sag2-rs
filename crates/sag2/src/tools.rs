@@ -26,6 +26,7 @@
 //! context window clipped to fit the budget sets `truncated`, so a caller is
 //! never handed a silently shortened answer.
 
+use std::cmp::Ordering;
 use std::path::Path;
 
 use glob::{MatchOptions, Pattern};
@@ -594,5 +595,152 @@ fn relative_to_base<'a>(stored: &'a str, base: &str) -> &'a str {
         rest.strip_prefix('/').unwrap_or(rest)
     } else {
         stored
+    }
+}
+
+/// `S7-8`: one `list` request over the index's path map.
+#[derive(Debug, Clone)]
+pub struct ListRequest<'a> {
+    /// A file or directory prefix to list inside, or `None` for the corpus.
+    pub path: Option<&'a str>,
+    /// A glob over the path relative to [`path`](Self::path), or `None`.
+    pub pattern: Option<&'a str>,
+    /// Whether files below the selected prefix are included (default true).
+    pub recursive: bool,
+    /// Items to skip before the first returned one.
+    pub offset: usize,
+    /// The most items to return.
+    pub length: usize,
+}
+
+impl<'a> ListRequest<'a> {
+    /// A request with the documented defaults.
+    pub fn new() -> Self {
+        ListRequest {
+            path: None,
+            pattern: None,
+            recursive: true,
+            offset: 0,
+            length: READ_DEFAULT_LENGTH,
+        }
+    }
+}
+
+impl Default for ListRequest<'_> {
+    fn default() -> Self {
+        ListRequest::new()
+    }
+}
+
+/// One `list` item: an indexed file's stored identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListItem {
+    /// `source_files.path`.
+    pub path: String,
+    /// `source_files.sha256`.
+    pub version: String,
+}
+
+/// One `list` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListResponse {
+    /// The page's items, in path-depth-first order.
+    pub items: Vec<ListItem>,
+    /// The number of items skipped.
+    pub offset: usize,
+    /// Whether more items exist.
+    pub has_more: bool,
+    /// The `offset` of the next page, when [`has_more`](Self::has_more).
+    pub next_offset: Option<usize>,
+    /// The ordering name, always `"path_depth_first"`.
+    pub order: &'static str,
+}
+
+/// List the indexed files under `path`, in stable path-depth-first order.
+///
+/// Only the index's `source_files` map is listed — directories that contain no
+/// indexed file, and files that were never indexed, do not appear.  The
+/// ordering visits a directory's entries before its siblings' leaves: `a/b`
+/// comes before `a.txt`, not after it (lexicographic full-path order would
+/// invert that pair).  `pattern` is a glob over the path relative to `path`;
+/// `recursive = false` keeps only files directly at the selected prefix.
+pub fn list(index: &CorpusIndex, request: &ListRequest<'_>) -> Result<ListResponse, ToolError> {
+    if request.length == 0 {
+        return Err(ToolError::InvalidRequest {
+            field: "length",
+            reason: "must be greater than zero".to_owned(),
+        });
+    }
+    let files = match request.path {
+        Some(path) => index.source_files_matching(&[path.to_owned()])?,
+        None => index.source_files()?,
+    };
+    if let Some(path) = request.path {
+        if files.is_empty() {
+            return Err(ToolError::UnindexedPath {
+                path: path.to_owned(),
+            });
+        }
+    }
+    let source_dir = index.source_dir();
+    let base = request
+        .path
+        .map(|path| relative_spelling(path, source_dir))
+        .unwrap_or_default();
+    let pattern = match request.pattern {
+        Some(pattern) => Some(compile_pattern(pattern)?),
+        None => None,
+    };
+    let mut items: Vec<ListItem> = files
+        .into_iter()
+        .filter_map(|file| {
+            let stored = relative_spelling(&file.path, source_dir);
+            if let Some(pattern) = &pattern {
+                if !pattern_matches(pattern, &stored, &base) {
+                    return None;
+                }
+            }
+            if !request.recursive && relative_to_base(&stored, &base).contains('/') {
+                return None;
+            }
+            Some(ListItem {
+                path: file.path,
+                version: file.version,
+            })
+        })
+        .collect();
+    items.sort_by(|left, right| depth_first(&left.path, &right.path));
+    let total = items.len();
+    let items: Vec<ListItem> = items
+        .into_iter()
+        .skip(request.offset)
+        .take(request.length)
+        .collect();
+    let has_more = request.offset + items.len() < total;
+    Ok(ListResponse {
+        next_offset: has_more.then_some(request.offset + items.len()),
+        items,
+        offset: request.offset,
+        has_more,
+        order: "path_depth_first",
+    })
+}
+
+/// Path-depth-first comparison: a prefix (directory) sorts before its siblings.
+fn depth_first(left: &str, right: &str) -> Ordering {
+    let mut left = left.split('/');
+    let mut right = right.split('/');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(one), Some(other)) => {
+                let order = one.cmp(other);
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
     }
 }

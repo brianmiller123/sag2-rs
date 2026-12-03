@@ -106,8 +106,8 @@ pub use judge::{
     BatchDetail, FatalReason, Judge, JudgeError, RoundUsage, TransportKind, Usage, UsageBatch,
 };
 pub use sag2_index::{
-    default_index_workers, inspect, open_readonly, open_recorded, AnalysisError, BuildError,
-    ChunkError, ChunkProfile, CorpusIndex, DictionaryAnalysis, Document, DocumentIdx,
+    default_index_workers, inspect, open_readonly, open_recorded, recorded_profile, AnalysisError,
+    BuildError, ChunkError, ChunkProfile, CorpusIndex, DictionaryAnalysis, Document, DocumentIdx,
     ExpansionError, ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Hit, IndexOptions,
     Language, OpenAction, OpenError, OpenOutcome, Profile, PruningDecision, QueryError, QueryMode,
     QueryOptions, RebuildPolicy, RebuildReason, Retrieval, SearchPagination, Seed, Selected,
@@ -126,9 +126,9 @@ pub use search::{
 };
 pub use source::{Source, SourceError};
 pub use tools::{
-    grep, read, GrepMatch, GrepRequest, GrepResponse, ReadResult, ToolError, GREP_CHARACTER_LIMIT,
-    GREP_DEFAULT_CONTEXT_LINES, GREP_DEFAULT_LENGTH, READ_DEFAULT_LENGTH, READ_MAX_LENGTH,
-    TOOL_MAX_QUERY_CHARS,
+    grep, list, read, GrepMatch, GrepRequest, GrepResponse, ListItem, ListRequest, ListResponse,
+    ReadResult, ToolError, GREP_CHARACTER_LIMIT, GREP_DEFAULT_CONTEXT_LINES, GREP_DEFAULT_LENGTH,
+    READ_DEFAULT_LENGTH, READ_MAX_LENGTH, TOOL_MAX_QUERY_CHARS,
 };
 
 #[cfg(feature = "async")]

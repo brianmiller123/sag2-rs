@@ -8,8 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sag2::{
-    grep, open_recorded, read, CorpusIndex, Document, DocumentIdx, GrepRequest, IndexOptions,
-    QueryError, QueryOptions, RebuildPolicy, ToolError, GREP_CHARACTER_LIMIT, READ_MAX_LENGTH,
+    grep, list, open_recorded, read, CorpusIndex, Document, DocumentIdx, GrepRequest, IndexOptions,
+    ListRequest, QueryError, QueryOptions, RebuildPolicy, ToolError, GREP_CHARACTER_LIMIT,
+    READ_MAX_LENGTH,
 };
 use sha2::{Digest, Sha256};
 
@@ -57,7 +58,7 @@ fn fixture_with(alpha: &str, beta: &str) -> Fixture {
     fs::write(tree.join("notes/beta.md"), beta).expect("beta");
     fs::write(tree.join("extra/unindexed.md"), UNINDEXED).expect("unindexed");
     let index = directory.path().join("index.sqlite");
-    build(&tree, &index);
+    build(&tree, &index, &["alpha.md", "notes/beta.md"]);
     Fixture {
         _directory: directory,
         tree,
@@ -65,23 +66,19 @@ fn fixture_with(alpha: &str, beta: &str) -> Fixture {
     }
 }
 
-fn build(tree: &Path, index: &Path) -> CorpusIndex {
+fn build(tree: &Path, index: &Path, paths: &[&str]) -> CorpusIndex {
+    let documents: Vec<Document> = paths
+        .iter()
+        .map(|path| Document {
+            title: path,
+            text: "",
+            path: Some(*path),
+            idx: DocumentIdx::Absent,
+        })
+        .collect();
     CorpusIndex::open(
         index,
-        &[
-            Document {
-                title: "alpha",
-                text: "",
-                path: Some("alpha.md"),
-                idx: DocumentIdx::Absent,
-            },
-            Document {
-                title: "beta",
-                text: "",
-                path: Some("notes/beta.md"),
-                idx: DocumentIdx::Absent,
-            },
-        ],
+        &documents,
         "tools-fixture",
         IndexOptions {
             source_dir: Some(tree.to_path_buf()),
@@ -327,6 +324,103 @@ fn tools_grep_only_sees_indexed_files() {
     };
     let filtered = grep(&index, &filtered).expect("grep runs");
     assert!(filtered.matches.iter().all(|hit| !hit.path.contains('/')));
+}
+
+#[test]
+fn tools_list_orders_depth_first_and_pages() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(tree.join("a")).expect("tree");
+    fs::create_dir_all(tree.join("notes")).expect("tree");
+    fs::write(tree.join("a/b.md"), "b\n").expect("file");
+    fs::write(tree.join("a.txt"), "a\n").expect("file");
+    fs::write(tree.join("notes/c.md"), "c\n").expect("file");
+    let index_path = directory.path().join("index.sqlite");
+    build(&tree, &index_path, &["a/b.md", "a.txt", "notes/c.md"]);
+    let index = open_recorded(
+        &index_path,
+        None,
+        QueryOptions {
+            source_dir: Some(tree.clone()),
+            ..QueryOptions::default()
+        },
+    )
+    .expect("reopen");
+
+    let listed = list(&index, &ListRequest::new()).expect("list runs");
+    let paths: Vec<&str> = listed.items.iter().map(|item| item.path.as_str()).collect();
+    assert_eq!(listed.order, "path_depth_first");
+    assert_eq!(
+        paths,
+        vec!["a/b.md", "a.txt", "notes/c.md"],
+        "a directory's child precedes the sibling leaf 'a.txt'"
+    );
+
+    let recursive = list(
+        &index,
+        &ListRequest {
+            recursive: false,
+            ..ListRequest::new()
+        },
+    )
+    .expect("list runs");
+    let paths: Vec<&str> = recursive
+        .items
+        .iter()
+        .map(|item| item.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["a.txt"]);
+
+    let pattern = list(
+        &index,
+        &ListRequest {
+            pattern: Some("**/*.md"),
+            ..ListRequest::new()
+        },
+    )
+    .expect("list runs");
+    let paths: Vec<&str> = pattern
+        .items
+        .iter()
+        .map(|item| item.path.as_str())
+        .collect();
+    assert_eq!(paths, vec!["a/b.md", "notes/c.md"]);
+
+    let scoped = list(
+        &index,
+        &ListRequest {
+            path: Some("a"),
+            ..ListRequest::new()
+        },
+    )
+    .expect("list runs");
+    assert_eq!(scoped.items.len(), 1);
+    assert_eq!(scoped.items[0].path, "a/b.md");
+
+    let page = list(
+        &index,
+        &ListRequest {
+            offset: 1,
+            length: 1,
+            ..ListRequest::new()
+        },
+    )
+    .expect("list runs");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].path, "a.txt");
+    assert_eq!(page.next_offset, Some(2));
+    assert!(page.has_more);
+
+    match list(
+        &index,
+        &ListRequest {
+            path: Some("missing"),
+            ..ListRequest::new()
+        },
+    ) {
+        Err(ToolError::UnindexedPath { path }) => assert_eq!(path, "missing"),
+        other => panic!("expected an unindexed-path refusal, got {other:?}"),
+    }
 }
 
 #[test]
