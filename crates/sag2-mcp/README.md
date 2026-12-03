@@ -23,10 +23,10 @@ cargo run -p sag2-mcp -- \
     --index corpus.sqlite --source-dir corpus/
 ```
 
-`--source-dir` is required for a contentless index (the default build); a
-materialised index ignores it.  `--dict-dir` (or `SAG2_DICT_DIR`) resolves a
-Japanese index's runtime dictionary.  Diagnostics go to stderr, never to the
-protocol stream, via `SAG2_LOG`.
+`--source-dir` is required for a contentless index (`sag2-cli build
+--source-dir`); a materialised index ignores it.  `--dict-dir` (or
+`SAG2_DICT_DIR`) resolves a Japanese index's runtime dictionary.  Diagnostics go
+to stderr, never to the protocol stream, via `SAG2_LOG`.
 
 ## Protocol surface
 

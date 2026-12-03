@@ -4,7 +4,7 @@
 //! sag2-cli build --input <jsonl|dir> --output <index> [--profile <id>]
 //!                [--dict-dir <path>] [--chunk-chars <n>] [--index-workers <n>]
 //!                [--force] [--swap] [--walk-policy] [--skip-invalid]
-//!                [--chunk-profile <spec>]
+//!                [--chunk-profile <spec>] [--source-dir <dir>]
 //! ```
 //!
 //! `--skip-invalid` is the opt-in per-file failure isolation for a directory
@@ -25,7 +25,7 @@ use crate::options;
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
 [--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid] \
-[--chunk-profile <spec>]\n\n\
+[--chunk-profile <spec>] [--source-dir <dir>]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 16.  It \
 changes build throughput only, never the inserted rows.  --force lets the build add \
 the sag2 tables to an existing SQLite database that is not a sag2 index (a mistyped \
@@ -50,7 +50,14 @@ opt-in chunking strategy: a comma-separated list of tables, formulas, bounded an
 resources, or the aliases structured (tables+formulas) and all.  An empty or \
 absent value is the certified chunking.py layout; any other value is recorded in \
 the signature's chunk_policy field (e.g. +tables), so an opt-in index is never \
-mistaken for the reference layout.  An unknown value is a usage failure.";
+mistaken for the reference layout.  An unknown value is a usage failure.  \
+--source-dir <dir> builds the contentless source_dir layout against an existing \
+directory: each corpus row's path is read from it instead of storing the text, and \
+source_files records the relative path and sha256, so read, grep, list, search \
+and the MCP server can address the files (pass the same tree with their \
+--source-dir).  A JSONL row must then name a path, and a directory --input uses \
+the relative paths below it.  Without the flag the index is materialised exactly \
+as before.";
 
 /// Parse `--chunk-profile`'s comma-separated spec.
 ///
@@ -102,6 +109,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut walk_policy = false;
     let mut skip_invalid = false;
     let mut chunk_profile = sag2::ChunkProfile::DEFAULT;
+    let mut source_dir: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -166,6 +174,14 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                 let text = options::value(args, &mut index, "--chunk-profile", USAGE)?;
                 chunk_profile = parse_chunk_profile(&text)?;
             }
+            "--source-dir" => {
+                source_dir = Some(PathBuf::from(options::value(
+                    args,
+                    &mut index,
+                    "--source-dir",
+                    USAGE,
+                )?))
+            }
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -183,6 +199,23 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             "--skip-invalid needs a directory --input; {} is not a directory\n{USAGE}",
             input.display()
         ));
+    }
+    if let Some(directory) = &source_dir {
+        match std::fs::metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "--source-dir needs a directory; {} is not one\n{USAGE}",
+                    directory.display()
+                ))
+            }
+            Err(error) => {
+                return Err(format!(
+                    "--source-dir: cannot read {}: {error}\n{USAGE}",
+                    directory.display()
+                ))
+            }
+        }
     }
 
     let policy = walk_policy.then(sag2_index::walk::WalkPolicy::text);
@@ -206,6 +239,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         index_workers,
         profile,
         chunk_profile,
+        source_dir,
         dictionary_dir: options::dictionary_dir(profile, dictionary_dir),
         rebuild: RebuildPolicy::OnCorpusChange,
         force,

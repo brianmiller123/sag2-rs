@@ -18,6 +18,7 @@ directory` instead of SQLite's opaque `disk I/O error`.
 | `--force` | Add the SAG2 tables to an existing non-SAG2 SQLite database. |
 | `--walk-policy` | Opt-in directory selector: skip dot-directories, keep only known Markdown/text/code/config extensions, apply `.gitignore`/`.sagignore`; an unreadable or malformed rule file fails the build. Refused for a JSONL input. |
 | `--chunk-profile` | Opt-in chunking: comma-separated `tables`, `formulas`, `bounded`, `resources`, or the aliases `structured` (tables+formulas) and `all`; empty/absent is the certified default. A non-default profile is signed in `chunk_policy` (`+tables`, …). An unknown value is a usage failure. |
+| `--source-dir` | Build a contentless index against this existing source tree: each row's `path` is read from it and `source_files` stores path/sha256 instead of chunk text. Requires a `path` on every JSONL row. Omit for a materialised index. |
 
 A directory build is fingerprinted over the sorted relative-path list, so its
 signature changes exactly when the corpus does.
