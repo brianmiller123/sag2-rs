@@ -133,6 +133,24 @@ pub struct SearchOptions {
     pub cancel: Option<CancelToken>,
 }
 
+impl SearchOptions {
+    /// The interactive product preset (W's defaults, `S5-5`).
+    ///
+    /// A cheaper loop than the reference default: at most two judge rounds
+    /// (hops 0 and 1), 50 retrieved candidates per round and the same 10 seeds
+    /// and 20 expansion terms.  The result limit W calls `top_k` is not an
+    /// option here — the caller shapes [`SearchResult`] with
+    /// [`SearchResult::top`] or [`SearchResult::distinct_files`] — and
+    /// [`Default`] keeps the reference's values unchanged.
+    pub fn product() -> Self {
+        SearchOptions {
+            candidate_k: 50,
+            max_hops: 1,
+            ..SearchOptions::default()
+        }
+    }
+}
+
 impl Default for SearchOptions {
     fn default() -> Self {
         SearchOptions {
@@ -234,6 +252,37 @@ pub struct SearchResult {
     pub elapsed_ms: u64,
     /// Always `"SAG2"`.
     pub algorithm: &'static str,
+}
+
+impl SearchResult {
+    /// The first `limit` candidates, in result order.
+    ///
+    /// Truncation only: the order is the one [`search`] returned; a `limit`
+    /// past the end returns the whole list and `0` returns an empty slice.
+    pub fn top(&self, limit: usize) -> &[Candidate] {
+        &self.candidates[..limit.min(self.candidates.len())]
+    }
+
+    /// At most `limit` candidates, one per document (`W`'s file view, `S5-5`).
+    ///
+    /// The first candidate seen for each `document_id` is kept, in
+    /// [`candidates`](Self::candidates) order; later chunks of an already seen
+    /// document are dropped without promoting anything.  `limit` counts
+    /// documents, so a corpus with several passages per file returns one
+    /// passage per file up to `limit` files, never reordering the result.
+    pub fn distinct_files(&self, limit: usize) -> Vec<&Candidate> {
+        let mut documents = BTreeSet::new();
+        let mut distinct = Vec::new();
+        for candidate in &self.candidates {
+            if documents.len() >= limit {
+                break;
+            }
+            if documents.insert(candidate.hit.document_id) {
+                distinct.push(candidate);
+            }
+        }
+        distinct
+    }
 }
 
 /// A failure of the search loop.

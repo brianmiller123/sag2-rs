@@ -816,3 +816,86 @@ fn a_scope_restricts_every_retrieval_hop() {
         "the final candidates stay inside the scope"
     );
 }
+
+/// A result shaped by hand, for the helpers that only read `candidates`.
+fn search_result(candidates: Vec<Candidate>) -> sag2::SearchResult {
+    sag2::SearchResult {
+        candidates,
+        baseline: Vec::new(),
+        trace: Vec::new(),
+        usage: sag2::Usage::default(),
+        elapsed_ms: 0,
+        algorithm: "SAG2",
+    }
+}
+
+#[test]
+fn the_product_preset_pins_the_four_w_knobs() {
+    let product = SearchOptions::product();
+    assert_eq!(product.candidate_k, 50);
+    assert_eq!(product.seed_k, 10);
+    assert_eq!(product.max_hops, 1);
+    assert_eq!(product.expansion_term_limit, 20);
+    assert_eq!(
+        product,
+        SearchOptions {
+            candidate_k: 50,
+            max_hops: 1,
+            ..SearchOptions::default()
+        },
+        "the preset changes only the four product knobs"
+    );
+
+    // `Default` keeps P's values: the preset must not become the reference.
+    let reference = SearchOptions::default();
+    assert_eq!(reference.candidate_k, sag2::DEFAULT_CANDIDATE_K);
+    assert_eq!(reference.seed_k, sag2::DEFAULT_SEED_K);
+    assert_eq!(reference.max_hops, sag2::DEFAULT_MAX_HOPS);
+    assert_eq!(
+        reference.expansion_term_limit,
+        sag2::DEFAULT_EXPANSION_TERM_LIMIT
+    );
+    assert_ne!(product, reference);
+}
+
+#[test]
+fn result_helpers_truncate_and_filter_without_reordering() {
+    // Two documents contribute a second chunk, so first-appearance order and
+    // duplicate collapsing are both observable.
+    let mut first_again = candidate(4, "Anchor again", "a second passage");
+    first_again.hit.document_id = 1;
+    let mut second_again = candidate(5, "Multiple again", "another second passage");
+    second_again.hit.document_id = 2;
+    let result = search_result(vec![
+        candidate(1, "Anchor", "first"),
+        candidate(2, "Multiple", "second"),
+        candidate(3, "Bridge", "third"),
+        first_again,
+        second_again,
+    ]);
+
+    let top: Vec<i64> = result.top(2).iter().map(|item| item.hit.id).collect();
+    assert_eq!(top, [1, 2], "top() keeps the result order");
+    assert_eq!(result.top(99).len(), 5, "a past-the-end limit keeps all");
+    assert!(result.top(0).is_empty());
+
+    let distinct: Vec<i64> = result
+        .distinct_files(99)
+        .iter()
+        .map(|item| item.hit.id)
+        .collect();
+    assert_eq!(distinct, [1, 2, 3], "one chunk per document, first seen");
+    let documents: Vec<i64> = result
+        .distinct_files(99)
+        .iter()
+        .map(|item| item.hit.document_id)
+        .collect();
+    assert_eq!(documents, [1, 2, 3]);
+    let two_files: Vec<i64> = result
+        .distinct_files(2)
+        .iter()
+        .map(|item| item.hit.id)
+        .collect();
+    assert_eq!(two_files, [1, 2], "limit counts documents");
+    assert!(result.distinct_files(0).is_empty());
+}
