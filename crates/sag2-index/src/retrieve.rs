@@ -130,6 +130,38 @@ pub struct Hit {
     pub score: f64,
 }
 
+impl Hit {
+    /// The 1-based `(line, column)` of this hit's first span in `characters`.
+    ///
+    /// `characters` must be the document text the hit's spans index — the
+    /// source the index chunked — so the result is the editor position of the
+    /// citation.  Columns are code points, matching the span unit; a hit with
+    /// no spans reports `(1, 1)`, and a span past the supplied text clamps to
+    /// its end (see [`sag2_core::line_column`]).
+    pub fn line_column(&self, characters: &[char]) -> (usize, usize) {
+        let offset = self
+            .spans
+            .first()
+            .map_or(0, |span| usize::try_from(span.0).unwrap_or(usize::MAX));
+        sag2_core::line_column(characters, offset)
+    }
+
+    /// The document text this hit's spans index, when the index materialised
+    /// the whole document.
+    ///
+    /// A materialised index stores `full_doc` as `"{title}\n{text}"`
+    /// (`build.rs`'s `PreparedDocument`), while the spans are offsets into
+    /// `text` alone.  This returns that `text`; a contentless index stores no
+    /// `full_doc`, so the caller reads the source file instead
+    /// ([`SourceDocument`]).
+    pub fn document_text(&self) -> Option<&str> {
+        let full_doc = self.full_doc.as_deref()?;
+        full_doc
+            .strip_prefix(self.title.as_str())
+            .and_then(|rest| rest.strip_prefix('\n'))
+    }
+}
+
 /// The hop-0 pruning branch's outcome (`sag2.py:500-520`).
 ///
 /// The branch is only reachable for an unrestricted retrieval (`term = None`)
@@ -1131,10 +1163,49 @@ pub(crate) fn rank_rows(
 mod tests {
     use super::{
         decode_idfs, pruned_sql, quoted_phrases, scoped_base_sql, scoped_files_page_sql,
-        scoped_files_total_sql, scoped_pruned_sql, sha256_hex, sql_limit, top_idf_indices,
+        scoped_files_total_sql, scoped_pruned_sql, sha256_hex, sql_limit, top_idf_indices, Hit,
         Materializer, BASE_LIMIT_SLOT, BASE_SCOPE_SLOT, BASE_SQL, FILES_PAGE_SCOPE_SLOT,
         FILES_TOTAL_SCOPE_SLOT, PRUNED_LIMIT_SLOT, PRUNED_SCOPE_SLOT, PRUNE_NEEDLE,
     };
+
+    /// A materialised hit's `full_doc` carries the `"{title}\n"` prefix the
+    /// spans do not, so the citation offsets into `document_text()` — never
+    /// into `full_doc`, which would put the first body line on line 2.
+    #[test]
+    fn a_hit_cites_its_first_span_inside_the_document_text() {
+        let hit = Hit {
+            id: 7,
+            document_id: 1,
+            title: "Title".to_owned(),
+            heading: String::new(),
+            content: "cd".to_owned(),
+            full_doc: Some("Title\nab\ncd".to_owned()),
+            spans: vec![(3, 5)],
+            characters: 2,
+            source_id: "0".to_owned(),
+            score: -1.0,
+        };
+        let document = hit.document_text().expect("a materialised document");
+        assert_eq!(document, "ab\ncd", "the title line is not part of the text");
+        let characters: Vec<char> = document.chars().collect();
+        assert_eq!(hit.line_column(&characters), (2, 1));
+
+        let contentless = Hit {
+            full_doc: None,
+            ..hit.clone()
+        };
+        assert_eq!(contentless.document_text(), None);
+        // A contentless caller supplies the source text it read; the helper
+        // still cites the piece's own line.
+        let source: Vec<char> = "ab\ncd".chars().collect();
+        assert_eq!(contentless.line_column(&source), (2, 1));
+
+        let empty = Hit {
+            spans: Vec::new(),
+            ..contentless
+        };
+        assert_eq!(empty.line_column(&source), (1, 1));
+    }
 
     /// The highest positional parameter SQLite assigns while scanning `sql` in
     /// order: `?N` claims slot `N`, while a bare `?` takes the next free slot.
