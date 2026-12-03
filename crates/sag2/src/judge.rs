@@ -657,6 +657,11 @@ pub struct Usage {
     pub output_tokens: usize,
     /// Every batch, hop-tagged, in round then request order.
     pub batches: Vec<UsageBatch>,
+    /// Candidates omitted by every round under [`Oversized::Skip`], in round
+    /// then input order.  Empty under the default [`Oversized::Error`], so a
+    /// normal search reports the same aggregate as before and the Gate C-2
+    /// JSON builder, which names the fields it exports, does not read this one.
+    pub skipped_ids: Vec<i64>,
 }
 
 /// The reference payload builder (`JevClient.score`, `sag2.py:817-927`).
