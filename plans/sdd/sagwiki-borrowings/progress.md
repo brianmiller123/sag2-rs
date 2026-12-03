@@ -63,3 +63,19 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
 ## Next
 - Wave 2a QC (`qc2.md`); wave 2b in flight: B12/B13 (judge) and B7/B20 (directory policy, `Source`).
   Remaining 2b: B10/B11/B15, B8/B19, B18 measure.
+
+## Batch 2 — wave 2a QC and wave 2b
+- `qc2.md`: **Approve** (0 warnings, 3 suggestions: scoped-SQL reminder, absolute `--path`,
+  stale-source doc). Suggestions fixed `42e6787`/`55b59fd`/`bff23c3`, merged `0df5c0b`;
+  `scope` 13/13, `files_page` 6/6, shape guards for the derived SQL.
+- B12 `0dc70ba` oversized-candidate `Skip` (default `Error`) + `RoundUsage::skipped_ids`
+  (not serialized; Gate C hand-built JSON unchanged); B13 `60b9df6` `BisectTransport` question-count
+  bisect (opt-in, not wired to replay). Merged `dc4e82b`; `judge_policies` 7/7, oracle 10/10.
+- B7 `0047b8c` `walk::select` opt-in (`build --walk-policy`): hidden dirs, extension gate,
+  `.gitignore`/`.sagignore` fail-closed. B20 `c8ddc6d` `Source` citation type (sha256-of-passage id,
+  verified source read). Merged `6cdf01b` (one additive conflict resolved: `SourceDocument` +
+  `FILES_PAGE_NEEDLE`); `walk` 8/8, `source` 6/6, CLI `build_search` 14/14.
+- Known limitation (pre-existing, disclosed): a JSONL corpus with verbatim absolute
+  `source_files.path` resolves scopes now but materialisation still refuses it (`SourcePath`);
+  B1 fixed the silent zero, not the stored-path shape.
+- Wave 2b/2c QC pending; batch 2c in flight: B10/B11/B15/B19 and B8 + B18 measurement.
