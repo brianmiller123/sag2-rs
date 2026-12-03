@@ -235,4 +235,28 @@ mod tests {
             }
         );
     }
+
+    /// The packaged skill is agent-facing documentation of this contract: every
+    /// flag its parameter reference names must be one the commands' usage
+    /// lists, so an interface change cannot leave the skill describing a flag
+    /// that no longer exists.
+    #[test]
+    fn the_packaged_skill_documents_flags_the_cli_has() {
+        const PARAMETERS: &str = include_str!("../../../skills/sag2/references/parameters.md");
+        let usage = format!("{}\n{}", crate::build::USAGE, crate::search::USAGE);
+        let mut unknown = Vec::new();
+        for token in PARAMETERS.split_whitespace() {
+            let flag = token.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+            let named = flag
+                .strip_prefix("--")
+                .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_alphabetic()));
+            if named && !usage.contains(flag) {
+                unknown.push(flag);
+            }
+        }
+        assert!(
+            unknown.is_empty(),
+            "skills/sag2/references/parameters.md names flags the CLI usage does not: {unknown:?}"
+        );
+    }
 }
