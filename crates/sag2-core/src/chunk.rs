@@ -52,9 +52,26 @@ pub fn utf16_length(text: &str) -> usize {
 /// `chunking.py:66`: a chunk target below this raises `ValueError`.
 pub const MIN_CHUNK_CHARS: usize = 2;
 
+/// Bounded-profile cap on line breaks and sentence/line boundaries
+/// (`W/core/src/text.rs:17-18`, `:480-490`).
+pub const MAX_INDEX_STRUCTURE_ITEMS: usize = 131_072;
+
+/// Bounded-profile cap on one heading, in UTF-16 code units
+/// (`W/core/src/text.rs:583-585`).
+pub const MAX_INDEX_HEADING_UTF16: usize = 16 * 1024;
+
+/// Bounded-profile hard-cut width in UTF-16 code units
+/// (`W/core/src/text.rs:410-430`, `:445`: pieces of at most 64 Ki units).
+pub const MAX_INDEX_UNIT_UTF16: usize = 64 * 1024;
+
 /// A display formula up to this many UTF-16 code units stays one atom; a
 /// larger one falls back to ordinary splitting (`W/core/src/text.rs:655-682`).
 pub const MAX_FORMULA_ATOM_UTF16: usize = 256 * 1024;
+
+/// The bounded profile's byte budget for the content of one document
+/// (`W/core/src/store.rs:2392-2463` charges prepared structures against a
+/// per-file permit; this is the single-file ceiling).
+pub const MAX_INDEX_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Opt-in chunking strategies.
 ///
@@ -78,6 +95,9 @@ impl ChunkProfile {
     pub const TABLES: Self = Self { bits: 1 };
     /// Display formulas become atomic chunks (S2-7).
     pub const FORMULAS: Self = Self { bits: 2 };
+    /// Oversized sentences/lines are hard-cut and structure caps are enforced
+    /// (S2-3).
+    pub const BOUNDED: Self = Self { bits: 4 };
     /// Table and formula awareness (S2-2 + S2-7).
     pub const STRUCTURED: Self = Self {
         bits: Self::TABLES.bits | Self::FORMULAS.bits,
@@ -216,6 +236,14 @@ fn split_blocks(
     }
     lines.push((start, length));
 
+    if profile.contains(ChunkProfile::BOUNDED)
+        && lines.len().saturating_sub(1) > MAX_INDEX_STRUCTURE_ITEMS
+    {
+        return Err(ChunkError::ResourceLimit {
+            what: "line breaks",
+        });
+    }
+
     let mut blocks: Vec<Block> = Vec::new();
     let mut headings: Vec<String> = Vec::new();
     let mut first: Option<usize> = None;
@@ -333,6 +361,11 @@ fn split_blocks(
                 line_index += 1;
                 continue;
             }
+            if profile.contains(ChunkProfile::BOUNDED)
+                && heading_exceeds_cap(&characters, line_start, line_end)
+            {
+                return Err(ChunkError::ResourceLimit { what: "heading" });
+            }
             if let Some((level, heading)) = heading_match(line) {
                 if line_index > 0 {
                     flush(
@@ -373,6 +406,12 @@ fn split_blocks(
             lines.len() - 1,
             fence.is_some(),
         );
+    }
+
+    if profile.contains(ChunkProfile::BOUNDED) && blocks.len() > MAX_INDEX_STRUCTURE_ITEMS {
+        return Err(ChunkError::ResourceLimit {
+            what: "structure items",
+        });
     }
 
     Ok((characters, blocks))
@@ -667,6 +706,27 @@ fn joined_heading(headings: &[String]) -> String {
         .join(" / ")
 }
 
+/// Whether a line that starts like an ATX heading is over the bounded profile's
+/// heading cap.  Checked before [`heading_match`], whose backtracking would
+/// otherwise rescan a long line quadratically before the cap could reject it.
+fn heading_exceeds_cap(characters: &[char], start: usize, end: usize) -> bool {
+    let mut index = start;
+    while index < end && index - start < 3 && is_space(characters[index]) {
+        index += 1;
+    }
+    if index == start + 3 && index < end && is_space(characters[index]) {
+        return false;
+    }
+    let hash_start = index;
+    while index < end && characters[index] == '#' && index - hash_start < 6 {
+        index += 1;
+    }
+    index > hash_start
+        && index < end
+        && is_space(characters[index])
+        && utf16_len_range(characters, start, end) > MAX_INDEX_HEADING_UTF16
+}
+
 /// `chunking.py:120-178`: sentence grouping, the 80-token overlap pass and the
 /// content assembly.
 fn group_chunks(
@@ -677,18 +737,31 @@ fn group_chunks(
 ) -> Result<Vec<Chunk>, ChunkError> {
     let overlap = if target >= 160 { 80 } else { 0 };
     let limit = target - if overlap > 0 { overlap + 2 } else { 0 };
+    let bounded = profile.contains(ChunkProfile::BOUNDED);
+    let mut budget = Budget::new(MAX_INDEX_BUDGET_BYTES);
+    let mut structures = 0_usize;
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut units: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut chunk_length = 0_usize;
     for block in blocks {
         match &block.kind {
             BlockKind::Table(table) if profile.contains(ChunkProfile::TABLES) => {
-                emit_table_chunks(&mut chunks, &mut units, characters, block, table, limit);
+                structures = charge_structures(structures, table.rows.len(), bounded)?;
+                emit_table_chunks(
+                    &mut chunks,
+                    &mut units,
+                    characters,
+                    block,
+                    table,
+                    limit,
+                    bounded,
+                );
                 // A table never merges with prose on either side.
                 chunk_length = limit;
                 continue;
             }
             BlockKind::Atom if profile.contains(ChunkProfile::FORMULAS) => {
+                structures = charge_structures(structures, 1, bounded)?;
                 chunks.push(Chunk {
                     heading: block.heading.clone(),
                     spans: vec![(block.start, block.end)],
@@ -700,7 +773,11 @@ fn group_chunks(
             }
             _ => {}
         }
-        let sentences = sentence_ranges(characters, block.start, block.end, block.code);
+        let mut sentences = sentence_ranges(characters, block.start, block.end, block.code);
+        if bounded {
+            sentences = split_oversized_units(characters, &sentences);
+            structures = charge_structures(structures, sentences.len(), bounded)?;
+        }
         // Group boundaries are sentence starts, so each group covers a whole
         // run of `sentences`; `size` is that run's UTF-16 length, accumulated
         // here instead of rescanning the group.
@@ -767,6 +844,18 @@ fn group_chunks(
         {
             continue;
         }
+        // The reference always prepends at least one sentence, which would
+        // double a hard-cut 64 Ki piece.  Bounded mode drops the prefix when
+        // either side already owns a unit over the body budget, so a piece
+        // that cannot fit stays one bounded chunk.
+        if bounded
+            && units[chunk_index - 1]
+                .iter()
+                .chain(units[chunk_index].iter())
+                .any(|&(start, end)| utf16_len_range(characters, start, end) > limit)
+        {
+            continue;
+        }
         let mut prefix: Vec<(usize, usize)> = Vec::new();
         let mut used = 0_usize;
         for &(start, end) in units[chunk_index - 1].iter().rev() {
@@ -797,6 +886,9 @@ fn group_chunks(
         }
         chunk.content = source_content_from(characters, &merged);
         chunk.spans = merged;
+        if bounded {
+            budget.charge(chunk.content.len())?;
+        }
     }
     Ok(chunks)
 }
@@ -813,8 +905,17 @@ fn emit_table_chunks(
     block: &Block,
     table: &TableBlock,
     limit: usize,
+    bounded: bool,
 ) {
-    let rows = &table.rows;
+    let rows: Vec<(usize, usize)> = if bounded {
+        table
+            .rows
+            .iter()
+            .flat_map(|row| split_oversized_units(characters, &[*row]))
+            .collect()
+    } else {
+        table.rows.clone()
+    };
     let header_size = utf16_len_range(characters, table.header.0, table.header.1);
     let mut row_index = 0_usize;
     while row_index < rows.len() {
@@ -838,6 +939,104 @@ fn emit_table_chunks(
         });
         units.push(Vec::new());
     }
+}
+
+/// Charge `add` structures against the bounded-profile cap.
+fn charge_structures(count: usize, add: usize, bounded: bool) -> Result<usize, ChunkError> {
+    if !bounded {
+        return Ok(count);
+    }
+    let count = count.checked_add(add).ok_or(ChunkError::ResourceLimit {
+        what: "structure items",
+    })?;
+    if count > MAX_INDEX_STRUCTURE_ITEMS {
+        return Err(ChunkError::ResourceLimit {
+            what: "sentence boundaries",
+        });
+    }
+    Ok(count)
+}
+
+/// A byte budget for the content the bounded profile produces.
+struct Budget {
+    used: usize,
+    limit: usize,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), ChunkError> {
+        let what = "byte budget";
+        self.used = self
+            .used
+            .checked_add(bytes)
+            .ok_or(ChunkError::ResourceLimit { what })?;
+        if self.used > self.limit {
+            return Err(ChunkError::ResourceLimit { what });
+        }
+        Ok(())
+    }
+}
+
+/// Hard-cut every unit longer than [`MAX_INDEX_UNIT_UTF16`] at its last
+/// whitespace, so one minified line or blob cannot become an unbounded chunk.
+/// A unit with no whitespace at the cap is cut at the cap.  A CRLF pair is
+/// kept together.
+fn split_oversized_units(characters: &[char], units: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut result = Vec::with_capacity(units.len());
+    for &(start, end) in units {
+        if utf16_len_range(characters, start, end) <= MAX_INDEX_UNIT_UTF16 {
+            result.push((start, end));
+            continue;
+        }
+        let mut cursor = start;
+        while cursor < end {
+            let mut width = 0_usize;
+            let mut piece_end = cursor;
+            while piece_end < end {
+                let unit = if characters[piece_end] as u32 >= 0x1_0000 {
+                    2
+                } else {
+                    1
+                };
+                if width + unit > MAX_INDEX_UNIT_UTF16 {
+                    break;
+                }
+                width += unit;
+                piece_end += 1;
+            }
+            if piece_end >= end {
+                result.push((cursor, end));
+                break;
+            }
+            let mut cut = piece_end;
+            let mut index = piece_end;
+            let mut found = false;
+            while index > cursor + 1 {
+                index -= 1;
+                if is_space(characters[index]) {
+                    cut = index + 1;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                cut = piece_end;
+            }
+            if cut > cursor && cut < end && characters[cut - 1] == '\r' && characters[cut] == '\n' {
+                cut -= 1;
+            }
+            if cut <= cursor {
+                cut = piece_end;
+            }
+            result.push((cursor, cut));
+            cursor = cut;
+        }
+    }
+    result
 }
 
 /// One flushed Markdown block (`chunking.py:88-93`).
@@ -1378,6 +1577,69 @@ mod tests {
         let chunks = chunk_document_with(&source, 2200, Some("guide.md"), ChunkProfile::FORMULAS)
             .expect("a valid target");
         assert!(chunks.len() > 1, "{:?}", chunks.len());
+    }
+
+    #[test]
+    fn bounded_profile_splits_an_oversized_unit_at_whitespace() {
+        let source = format!("# H\n{}", "word ".repeat(40_000));
+        let chunks = chunk_document_with(&source, 2200, Some("guide.md"), ChunkProfile::BOUNDED)
+            .expect("a valid target");
+        assert!(chunks.len() >= 4, "{} chunks", chunks.len());
+        for chunk in &chunks {
+            assert!(
+                utf16_length(&chunk.content) <= MAX_INDEX_UNIT_UTF16,
+                "piece is {} units",
+                utf16_length(&chunk.content)
+            );
+        }
+        let default = chunk_document(&source, 2200, Some("guide.md")).expect("a valid target");
+        assert_eq!(default.len(), 1);
+        assert!(utf16_length(&default[0].content) > MAX_INDEX_UNIT_UTF16);
+    }
+
+    #[test]
+    fn bounded_profile_rejects_too_many_line_breaks() {
+        let source = "\n".repeat(MAX_INDEX_STRUCTURE_ITEMS + 1);
+        assert_eq!(
+            chunk_document_with(&source, 2200, Some("guide.md"), ChunkProfile::BOUNDED),
+            Err(ChunkError::ResourceLimit {
+                what: "line breaks"
+            })
+        );
+    }
+
+    #[test]
+    fn bounded_profile_rejects_an_oversized_heading() {
+        let source = format!("# {}\nbody.", "x".repeat(MAX_INDEX_HEADING_UTF16 + 1));
+        assert_eq!(
+            chunk_document_with(&source, 2200, Some("guide.md"), ChunkProfile::BOUNDED),
+            Err(ChunkError::ResourceLimit { what: "heading" })
+        );
+    }
+
+    #[test]
+    fn bounded_budget_and_structure_charges_are_checked() {
+        let mut budget = Budget::new(10);
+        budget.charge(6).expect("inside the budget");
+        assert_eq!(
+            budget.charge(5),
+            Err(ChunkError::ResourceLimit {
+                what: "byte budget"
+            })
+        );
+        assert_eq!(
+            charge_structures(MAX_INDEX_STRUCTURE_ITEMS, 1, true),
+            Err(ChunkError::ResourceLimit {
+                what: "sentence boundaries"
+            })
+        );
+        assert_eq!(
+            charge_structures(usize::MAX, 1, true),
+            Err(ChunkError::ResourceLimit {
+                what: "structure items"
+            })
+        );
+        assert!(charge_structures(MAX_INDEX_STRUCTURE_ITEMS, 1, false).is_ok());
     }
 
     #[test]

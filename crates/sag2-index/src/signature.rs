@@ -77,6 +77,9 @@ pub fn chunk_policy(profile: ChunkProfile) -> String {
     if profile.contains(ChunkProfile::FORMULAS) {
         policy.push_str("+formulas");
     }
+    if profile.contains(ChunkProfile::BOUNDED) {
+        policy.push_str("+bounded");
+    }
     policy
 }
 
@@ -188,6 +191,11 @@ mod tests {
         );
         assert_eq!(changed_field(&default, &structured), "chunk_policy");
         assert!(has_expected_format(&structured));
+        let bounded = signature_with("fixture", 2200, None, ChunkProfile::BOUNDED);
+        assert_eq!(
+            bounded,
+            "[\"fixture\",2200,5,null,\"desktop-sentences-v1+bounded\",\"plain-text-default\"]"
+        );
     }
 
     #[test]
