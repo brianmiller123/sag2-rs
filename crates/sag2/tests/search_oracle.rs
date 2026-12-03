@@ -5,14 +5,14 @@
 //! builder (`sag2.py:831-846`), which no fixture exercises, and a non-default
 //! [`sag2::QueryMode`] reaching the retrieval expression.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use sag2::{
-    search, Answer, BatchedJudge, Candidate, CorpusIndex, FatalReason, Hit, Judge, JudgeError,
-    OracleJudge, Payload, QueryMode, Response, SearchContext, SearchError, SearchOptions,
-    Transport, TransportKind,
+    search, Answer, BatchedJudge, CancelToken, Candidate, CorpusIndex, FatalReason, Hit, Judge,
+    JudgeError, OracleJudge, Payload, QueryMode, Response, RoundUsage, SearchContext, SearchError,
+    SearchOptions, Transport, TransportKind,
 };
 use sag2_index::{Document, IndexOptions, Profile, RebuildPolicy};
 use sag2_json::Value;
@@ -62,21 +62,26 @@ fn corpus() -> [Document<'static>; 6] {
     ]
 }
 
+/// The build options every fixture index in this file uses.
+fn index_options() -> IndexOptions {
+    IndexOptions {
+        chunk_chars: 2200,
+        index_workers: 1,
+        source_dir: None,
+        profile: Profile::Sag2ZhV1,
+        dictionary_dir: None,
+        rebuild: RebuildPolicy::Always,
+        force: false,
+    }
+}
+
 fn open_index(directory: &Path) -> CorpusIndex {
     let documents = corpus();
     let (index, _) = CorpusIndex::open(
         &directory.join("search.sqlite"),
         &documents,
         "fixture",
-        IndexOptions {
-            chunk_chars: 2200,
-            index_workers: 1,
-            source_dir: None,
-            profile: Profile::Sag2ZhV1,
-            dictionary_dir: None,
-            rebuild: RebuildPolicy::Always,
-            force: false,
-        },
+        index_options(),
     )
     .expect("build the fixture index");
     index
@@ -120,6 +125,7 @@ fn max_hops_zero_still_scores_one_round() {
             expansion_term_limit: 2,
             context: None,
             query_mode: sag2::QueryMode::Lexical,
+            cancel: None,
         },
     )
     .expect("search");
@@ -268,6 +274,7 @@ fn propagated_failure(index: &CorpusIndex, failure: JudgeError) -> JudgeError {
             expansion_term_limit: 3,
             context: None,
             query_mode: QueryMode::Lexical,
+            cancel: None,
         },
     );
     assert_eq!(
@@ -545,4 +552,200 @@ fn phrase3_query_mode_reaches_retrieval() {
         .candidates
         .iter()
         .all(|candidate| candidate.jev_model.as_deref() == Some("oracle-jev")));
+}
+
+/// Two documents that share no term with [`corpus`], for a mid-search rebuild.
+fn other_corpus() -> Vec<Document<'static>> {
+    vec![
+        Document {
+            title: "Epsilon",
+            text: "Epsilon zeta eta theta.",
+            path: None,
+            idx: sag2::DocumentIdx::Absent,
+        },
+        Document {
+            title: "Zeta",
+            text: "Zeta eta theta epsilon.",
+            path: None,
+            idx: sag2::DocumentIdx::Absent,
+        },
+    ]
+}
+
+/// Answers through the oracle and trips `token` once its first round is scored,
+/// so the cancellation lands between the first hop and the second.
+struct CancelAfterOneRound {
+    answers: BatchedJudge<Capture>,
+    token: CancelToken,
+    rounds: Mutex<usize>,
+}
+
+impl CancelAfterOneRound {
+    fn new(token: CancelToken) -> Self {
+        CancelAfterOneRound {
+            answers: BatchedJudge::new(Capture::new()),
+            token,
+            rounds: Mutex::new(0),
+        }
+    }
+}
+
+impl Judge for CancelAfterOneRound {
+    fn score(
+        &self,
+        query: &str,
+        candidates: &[Candidate],
+        evidence: &[Candidate],
+        context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        let scored = self.answers.score(query, candidates, evidence, context)?;
+        let mut rounds = self.rounds.lock().expect("round log");
+        *rounds += 1;
+        if *rounds == 1 {
+            self.token.cancel();
+        }
+        Ok(scored)
+    }
+}
+
+/// Rebuilds the same path from another corpus inside the first judged round.
+///
+/// The hop that follows must not retrieve from the new file while the rounds
+/// already scored describe the old one.
+struct RebuildDuringFirstRound {
+    answers: BatchedJudge<Capture>,
+    path: PathBuf,
+    rebuilt: Mutex<bool>,
+}
+
+impl RebuildDuringFirstRound {
+    fn new(path: PathBuf) -> Self {
+        RebuildDuringFirstRound {
+            answers: BatchedJudge::new(Capture::new()),
+            path,
+            rebuilt: Mutex::new(false),
+        }
+    }
+}
+
+impl Judge for RebuildDuringFirstRound {
+    fn score(
+        &self,
+        query: &str,
+        candidates: &[Candidate],
+        evidence: &[Candidate],
+        context: Option<&SearchContext>,
+    ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        let mut rebuilt = self.rebuilt.lock().expect("rebuild log");
+        if !*rebuilt {
+            *rebuilt = true;
+            let documents = other_corpus();
+            let (index, _) = CorpusIndex::open(&self.path, &documents, "corpus-b", index_options())
+                .expect("rebuild the index from another corpus");
+            drop(index);
+        }
+        drop(rebuilt);
+        self.answers.score(query, candidates, evidence, context)
+    }
+}
+
+/// A token tripped before the search starts ends it typed, before any round
+/// runs: the caller asked for no result, not for a partial one.
+#[test]
+fn a_cancelled_search_returns_the_typed_error_before_the_first_hop() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let token = CancelToken::new();
+    token.cancel();
+    let judge = BatchedJudge::new(Capture::new());
+    let result = search(
+        &index,
+        &judge,
+        "Anchor",
+        &SearchOptions {
+            cancel: Some(token),
+            max_hops: 1,
+            ..SearchOptions::default()
+        },
+    );
+    let Err(error) = result else {
+        panic!("a cancelled search must not return a result");
+    };
+    assert!(
+        matches!(error, SearchError::Cancelled),
+        "a tripped token is SearchError::Cancelled, got {error:?}"
+    );
+    assert!(
+        judge
+            .transport()
+            .payloads
+            .lock()
+            .expect("payload log")
+            .is_empty(),
+        "no judge round may run after the token was tripped"
+    );
+}
+
+/// A token tripped while the first round is still running stops the search at
+/// the second hop's boundary: the round that ran is discarded, and the round
+/// that would have run never asks the judge.
+#[test]
+fn a_cancel_after_one_round_stops_before_the_next_hop() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let token = CancelToken::new();
+    let judge = CancelAfterOneRound::new(token.clone());
+    // The propagated-failure test pins that this configuration reaches a
+    // second judged round, so the cancellation is what stops it here.
+    let result = search(
+        &index,
+        &judge,
+        "Anchor",
+        &SearchOptions {
+            candidate_k: 3,
+            seed_k: 1,
+            max_hops: 1,
+            expansion_term_limit: 3,
+            cancel: Some(token.clone()),
+            ..SearchOptions::default()
+        },
+    );
+    let Err(error) = result else {
+        panic!("a cancelled search must not return a result");
+    };
+    assert!(
+        matches!(error, SearchError::Cancelled),
+        "a tripped token is SearchError::Cancelled, got {error:?}"
+    );
+    assert_eq!(*judge.rounds.lock().expect("round log"), 1);
+}
+
+/// A rebuild between the first round and the next hop is refused typed; the
+/// search never returns rows scored against the old file with the new one's.
+#[test]
+fn a_rebuilt_index_between_hops_is_refused_instead_of_mixed() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("search.sqlite");
+    let index = open_index(directory.path());
+    let judge = RebuildDuringFirstRound::new(path);
+    let result = search(
+        &index,
+        &judge,
+        "Anchor",
+        &SearchOptions {
+            candidate_k: 3,
+            seed_k: 1,
+            max_hops: 1,
+            expansion_term_limit: 3,
+            ..SearchOptions::default()
+        },
+    );
+    let Err(error) = result else {
+        panic!("a search must not mix two index generations");
+    };
+    assert!(
+        matches!(error, SearchError::IndexChanged),
+        "a changed generation is SearchError::IndexChanged, got {error:?}"
+    );
+    assert!(*judge.rebuilt.lock().expect("rebuild log"));
 }
