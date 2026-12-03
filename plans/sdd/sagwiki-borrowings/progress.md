@@ -132,6 +132,21 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
   read/grep/list/MCP work). `build_search` 25/25, CLI bin 43/43, skill drift test green.
 - B16 (incremental) still in flight; delivery docs/CHANGELOG and the final gates/QC/acceptance follow.
 
+## B16, gates, final QC, B14 gap
+- B16 `68fc6c8` merged `138f058`: `IndexOptions::incremental` (`contentless_delete=1` only in the opt-in
+  DDL), stable `source_files.path` ids, `update_from_directory`/`sag2-cli update`, statistics + FTS
+  `%_data` averages repair from `%_docsize`, one transaction. Merge conflicts resolved in
+  `build.rs` (both flag sets; unified `source_dir`), `build_search.rs` (ours + B16's appended tests),
+  README. Post-merge: `incremental` 8/8, `build_search` 27/27, CLI bin 43/43, workspace all-targets
+  check clean.
+- Delivery gates on `138f058`: A 221/221; B 0 failures; C 85/85 (242/242 payloads, 242/242 digests);
+  D 0 failures.
+- Changelog consolidated (`d7860e5`, merged `1a17114`); the audit found **B14 was never dispatched**
+  (batch concurrency + retry total deadline) -> `feat/sagwiki-b14` in flight.
+- `qc4.md`: **Request Changes** — W-001 `--incremental` silently reuses a non-deletable contentless
+  index; S-001 update ignores the stored chunk profile; S-002 `--incremental`/`--source-dir` precedence;
+  S-003 server deep is library-only; S-004 ledger. Fix round `feat/sagwiki-qc4fix` in flight.
+
 ## B8 / B18 result
 - B8 `3c4dab6` merged `d2efd99`: `line_column` (1-based, code-point columns) + `Hit::line_column`
   + CLI `--with-line-columns` (fifth field; default line unchanged). `chunk` 12/12, `a_hit_cites` 1/1,
