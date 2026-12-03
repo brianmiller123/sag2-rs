@@ -1,14 +1,47 @@
 # Progress — sagwiki-borrowings
 
 Plan: `plans/2026-12-03-sagwiki-borrowings.md`
+Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
 
 ## 2026-12-03 — start
 - Recon: prior audit delivery `fix/audit-2026-11-24` @ `680eece` is clean and merge-ready (unpushed);
   `main` @ `92bfdcd` untouched. No `mstar` engine/store. Warm worktree targets reused.
 - Branches: `feat/sagwiki-borrowings` (integration) from `680eece`;
   `feat/sagwiki-a` (track A, `fix-audit-t3`), `feat/sagwiki-b` (track B, `fix-audit-t2`).
-- Plan written and committed (`8db1e03`).
-- Batch 1 dispatched (2 implementers, disjoint files):
-  - `IndexHardening` on `feat/sagwiki-a`: A1 busy_timeout, A4 build control, A2 bm25 canary, A3 token-cache bound, A5 native-endian stats.
-  - `CoreSurfaces` on `feat/sagwiki-b`: A7 cancellation+generation pin, A9 request contract, A6 docs, A8 agent skill.
-- Next: merge both tracks into `feat/sagwiki-borrowings`, one QC review, PM acceptance.
+- Plan committed (`8db1e03`); batch-2 design notes committed (`181aa1f`).
+
+## 2026-12-03 — Batch 1 (A group), implementers
+- Track A `feat/sagwiki-a` -> HEAD `de6c36b`, merged as `71a931e` (merge order A after B).
+  - A1 `1320936` busy_timeout 5 s on build + reader connections (`build.rs`, `pool.rs`; contention tests 2).
+  - A4 `9e26983` `build_with` progress/pause/cancel, `BuildControl`/`BuildHandle`/`BuildError::Cancelled`
+    (`build.rs`, `lib.rs`; monotonic-progress, cancel-rollback, pause/resume, 1-vs-4 determinism tests).
+  - A2 `e0f07bf` `sag_bm25` = built-in `bm25` canary incl. required-term and excluded ids
+    (`tests/bm25_canary.rs`; red demo with a wrong weight, then green).
+  - A3 `4624352` TokenCache 8 MiB byte budget + 8 KiB input bypass (`lib.rs`; 2 tests).
+  - A5 `de6c36b` native-endian stats decode + write-side doc (`retrieve.rs`, `sag2-rank-sys/src/lib.rs`).
+- Track B `feat/sagwiki-b` -> HEAD `b55be3d`, merged as `1d9ca5e`.
+  - A7 `a34eca7` `CancelToken` + `SearchError::Cancelled`; generation pin via `inspect` per hop boundary
+    + `SearchError::IndexChanged` (`search.rs`, tests; compile fixes in `gate_c.rs`, `search_dump.rs`).
+  - A9 `e6d240a` shared `SearchRequest` in `options.rs`; `search::run` reduced to output.
+  - A6 `5bb2d75` README bilingual-query + citation guidance (no code).
+  - A8 `b55be3d` `skills/sag2/{SKILL.md,references/parameters.md}` + USAGE drift test.
+- PM spot-checks (run): `search_oracle` 9/9 (5.8 s), `bm25_canary` 1/1, six named build/pool tests,
+  `token_cache` 2/2, `retrieve::tests` 6/6, `options::tests` 3/3.
+
+## 2026-12-03 — Batch 1 QC (single seat, inline mode)
+- Report: `plans/sdd/sagwiki-borrowings/review/qc.md`; range `680eece..71a931e`.
+- Verdict: **Request Changes** — Critical 0, Warning 2, Suggestion 5, Unconfirmed 0.
+  - F-001 (W): generation pin's `inspect` connection lacks the 5 s busy timeout -> false `IndexChanged`
+    during a concurrent commit.
+  - F-002 (W): skill claims `SAG2_DICT_DIR` is refused for dictionary-free profiles; it is ignored.
+  - F-003 (S): pin compares signature+provenance only; hot-journal inspects as empty identity.
+  - F-004 (S): bench maps the new variants to "other".
+  - F-005 (S): A5 round-trip test is order-agnostic on LE.
+  - F-006 (S): two "cancelled" shapes in the async surface.
+  - F-007 (S): this ledger was stale (fixed here).
+- Fix round: `feat/sagwiki-fixes1` on `fix-audit-t1` from `71a931e` (one commit per finding).
+  F-001/F-002 are blocking; F-003..F-006 fixed now; targeted re-review follows on the fix delta.
+
+## Next
+- Merge the fix round, targeted re-review (`## Revalidation` in `qc.md`), then Batch 2 wave 2a:
+  B9+B1 (retrieval shape/scope) and B2 (atomic swap), per `plans/sdd/sagwiki-borrowings/batch-2-design.md`.
