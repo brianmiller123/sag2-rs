@@ -656,10 +656,13 @@ SAG2_DICT_DIR=/path/to/ipadic cargo run -p sag2-cli --features lindera -- \
     search --index ja.sqlite --query 東京
 ```
 
-Every other profile refuses a `--dict-dir`/`SAG2_DICT_DIR` value with
+Every other profile refuses an explicit `--dict-dir` with
 `AnalysisError::DictionaryUnused` rather than ignoring it: a Korean index is
 built from word runs, and silently accepting a dictionary directory would make
-it look as though a morphological one had been used.
+it look as though a morphological one had been used.  `SAG2_DICT_DIR` is
+different because it is ambient state: the CLI reads it only for a profile that
+segments with a dictionary and silently drops it for every other profile, so a
+stale export cannot fail an unrelated build.
 
 ## Workspace crates
 
