@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use sag2::{
     search, Answer, BatchedJudge, CancelToken, Candidate, CorpusIndex, FatalReason, FinalRanking,
-    Hit, Judge, JudgeError, OracleJudge, Payload, QueryMode, Response, RoundUsage, SearchContext,
-    SearchError, SearchOptions, TraceEntry, Transport, TransportKind,
+    Hit, Judge, JudgeError, OracleJudge, Oversized, Payload, QueryMode, Response, RoundUsage,
+    SearchContext, SearchError, SearchOptions, TraceEntry, Transport, TransportKind,
 };
 use sag2_index::{Document, IndexOptions, Profile, RebuildPolicy};
 use sag2_json::Value;
@@ -211,6 +211,56 @@ fn max_hops_zero_still_scores_one_round() {
         result.usage.judgments,
         result.usage.batches[0].detail.candidate_count
     );
+    assert!(
+        result.usage.skipped_ids.is_empty(),
+        "the default Oversized::Error policy omits nothing"
+    );
+}
+
+/// `Usage` is the only place a `search()` caller sees an omitted candidate: a
+/// skipped chunk never reaches `candidates` or the judge trace.
+#[test]
+fn a_skipped_candidate_reaches_the_search_usage() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    // One passage far above the 32000-token context budget.  At this target the
+    // whole document is a single chunk, so the one retrieved candidate is the
+    // oversized one.
+    let text = "needle ".repeat(40_000);
+    let documents = [Document {
+        title: "Oversized",
+        text: &text,
+        path: None,
+        idx: sag2::DocumentIdx::Absent,
+    }];
+    let (index, _) = CorpusIndex::open(
+        &directory.path().join("skipped.sqlite"),
+        &documents,
+        "skip-fixture",
+        IndexOptions {
+            chunk_chars: 300_000,
+            ..index_options()
+        },
+    )
+    .expect("build the oversized fixture");
+
+    let judge = BatchedJudge::new(OracleJudge::new()).with_oversized(Oversized::Skip);
+    let result = search(
+        &index,
+        &judge,
+        "needle",
+        &SearchOptions {
+            max_hops: 0,
+            ..SearchOptions::default()
+        },
+    )
+    .expect("the oversized candidate is skipped instead of failing");
+
+    assert_eq!(
+        result.usage.skipped_ids.len(),
+        1,
+        "the omitted candidate is reported on the aggregate"
+    );
+    assert!(result.candidates.is_empty(), "nothing was scored");
 }
 
 #[test]

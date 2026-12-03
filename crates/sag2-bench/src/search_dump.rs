@@ -955,6 +955,10 @@ fn usage_fields(usage: &Usage) -> Vec<String> {
         input_tokens,
         output_tokens,
         batches,
+        // Not part of the compared surface: the reference has no skip policy,
+        // so every dump produced here is empty.  Listing it keeps the pattern
+        // exhaustive when `Usage` grows again.
+        skipped_ids: _,
     } = usage;
     vec![
         requests.to_string(),

@@ -1054,6 +1054,49 @@ fn with_line_columns_appends_a_derived_citation_and_the_default_is_unchanged() {
         1,
         "the sixth sentence's candidate is cited once: {judged_lines:?}"
     );
+
+    // Under `--json` the same derivation adds the fields to each hit; without
+    // the flag the pinned nine-key hit shape is unchanged.
+    let json_plain = run(&[
+        "search", "--index", &index, "--query", "sechste", "--limit", "1", "--json",
+    ]);
+    assert_eq!(json_plain.status.code(), Some(0), "{}", stderr(&json_plain));
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&json_plain).trim()).expect("one JSON object");
+    let hit = &report["hits"][0];
+    assert!(
+        hit.get("line").is_none() && hit.get("column").is_none(),
+        "the default JSON hit carries no derived position: {hit}"
+    );
+
+    let json_cited = run(&[
+        "search",
+        "--index",
+        &index,
+        "--query",
+        "sechste",
+        "--limit",
+        "1",
+        "--with-line-columns",
+        "--json",
+    ]);
+    assert_eq!(json_cited.status.code(), Some(0), "{}", stderr(&json_cited));
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&json_cited).trim()).expect("one JSON object");
+    let hit = &report["hits"][0];
+    assert_eq!(hit["line"], 6, "{hit}");
+    assert_eq!(hit["column"], 1, "{hit}");
+    assert_null_scores_and_source(hit);
+}
+
+/// The JSON hit's non-derived fields are still the documented null/score set.
+fn assert_null_scores_and_source(hit: &serde_json::Value) {
+    assert!(hit["jev_score"].is_null());
+    assert!(hit["fusion_score"].is_null());
+    assert!(hit["path"].is_null());
+    assert!(hit["sha256"].is_null());
+    assert!(hit["start_char"].is_i64());
+    assert!(hit["end_char"].is_i64());
 }
 
 /// The `--json` report's key set, its request context and its null source
@@ -1229,4 +1272,94 @@ fn json_search_on_a_contentless_index_cites_the_source_file() {
     let digest = Sha256::digest(fs::read(&source).expect("source bytes"));
     let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(hit["sha256"], expected);
+}
+
+/// The contentless citation branch reads the sha256-verified source at output
+/// time (the branch that can fail with `SourceChanged`/`SourceIo`), so it is
+/// exercised through the CLI, not only at library level.  The default text
+/// keeps its pinned four-field shape.
+#[test]
+fn with_line_columns_cites_a_contentless_indexes_source_file() {
+    use sag2::{CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, RebuildPolicy};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(&tree).expect("source tree");
+    fs::write(
+        tree.join("doc.md"),
+        "Erste Zeile ist hier.\nZweite Zeile ist hier.\n",
+    )
+    .expect("source file");
+    let index = directory.path().join("index.sqlite");
+    let documents = [Document {
+        title: "doc",
+        text: "",
+        path: Some("doc.md"),
+        idx: DocumentIdx::Absent,
+    }];
+    CorpusIndex::open(
+        &index,
+        &documents,
+        "contentless-citation",
+        IndexOptions {
+            source_dir: Some(tree.clone()),
+            profile: Profile::Sag2ZhV1,
+            chunk_chars: 40,
+            rebuild: RebuildPolicy::Always,
+            ..IndexOptions::default()
+        },
+    )
+    .expect("build the contentless fixture");
+
+    let plain = run(&[
+        "search",
+        "--index",
+        index.to_str().expect("index path"),
+        "--query",
+        "zweite",
+        "--source-dir",
+        tree.to_str().expect("source tree path"),
+    ]);
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
+    let plain_stdout = stdout(&plain);
+    let plain_hits: Vec<&str> = plain_stdout
+        .lines()
+        .filter(|line| line.contains("\tdoc="))
+        .collect();
+    assert_eq!(plain_hits.len(), 1, "{plain_hits:?}");
+    assert_eq!(
+        plain_hits[0].split('\t').count(),
+        4,
+        "the default hit keeps four fields: {:?}",
+        plain_hits[0]
+    );
+
+    let cited = run(&[
+        "search",
+        "--index",
+        index.to_str().expect("index path"),
+        "--query",
+        "zweite",
+        "--source-dir",
+        tree.to_str().expect("source tree path"),
+        "--with-line-columns",
+    ]);
+    assert_eq!(cited.status.code(), Some(0), "{}", stderr(&cited));
+    let cited_stdout = stdout(&cited);
+    let cited_hits: Vec<&str> = cited_stdout
+        .lines()
+        .filter(|line| line.contains("\tdoc="))
+        .collect();
+    assert_eq!(cited_hits.len(), 1, "{cited_hits:?}");
+    assert_eq!(
+        cited_hits[0].split('\t').count(),
+        5,
+        "the citation is appended as one field: {:?}",
+        cited_hits[0]
+    );
+    assert!(
+        cited_hits[0].ends_with("\t2:1"),
+        "the second sentence starts on line 2, column 1: {:?}",
+        cited_hits[0]
+    );
 }

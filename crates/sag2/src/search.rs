@@ -777,6 +777,9 @@ fn accumulate(usage: &mut Usage, hop: u32, round: &RoundUsage) {
             .cloned()
             .map(|detail| UsageBatch { hop, detail }),
     );
+    // A skipped candidate is not scored, so it never reaches the trace; the
+    // aggregate is the only record a `search()` caller gets of it.
+    usage.skipped_ids.extend(round.skipped_ids.iter().copied());
 }
 
 /// `sag2.py:1034-1043`.
