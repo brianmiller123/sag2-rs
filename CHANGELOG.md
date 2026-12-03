@@ -45,7 +45,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   results are compared by path, span and score.  The walk is the unfiltered
   directory walk and every file must be valid UTF-8, so an index built with
   `--walk-policy` or `--skip-invalid` must be rebuilt instead; reads still
-  need `--source-dir`.
+  need `--source-dir` (`68fc6c8`).
 - `.github/workflows/ci.yml` — the certification workflow, ten jobs: `fmt`, `clippy`,
   `msrv (1.88)`, `test` on Linux/macOS/Windows, the `feature matrix`, the `multilingual
   fixture`, `gates A-D` against the committed `golden/` fixtures, `bench determinism
@@ -133,7 +133,8 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `chunks.full_doc` of a materialised one), so a changed source is refused like
   a search; they are cached in a `<index>.explore.json` side-car. The certified
   index is never written: no table and no `rust_index_metadata` key is added,
-  so Gate D's `sqlite_master` and key-set comparisons are unchanged.
+  so Gate D's `sqlite_master` and key-set comparisons are unchanged
+  (`d13d8cd`) (`#sagwiki-B24`).
 - The reference behaviours that had no Rust-side check, as tests: the query cache's key
   semantics and LRU eviction (`crates/sag2-index/src/cache.rs`, where `QueryCache` now lives)
   and the English initials in `SENTENCES` (`crates/sag2-core/src/names.rs`) (`1a593c4`,
@@ -152,7 +153,132 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   CPython `repr` float text, and the server asks for one candidate beyond
   `limit` so `truncated` is observable. No endpoint writes the index or any
   file, and no schema, default build or default CLI/search byte moves. The API
-  has no authentication and is meant for a loopback bind (`#sagwiki-B22`).
+  has no authentication and is meant for a loopback bind (`4ab9eaf`)
+  (`#sagwiki-B22`).
+- The build connection and each pool reader set SQLite's five-second `busy_timeout`, so a
+  concurrent writer makes them wait for the lock instead of failing `database is locked`
+  (`1320936`) (`#sagwiki-A1`).
+- `crates/sag2-index/tests/bm25_canary.rs` pins `sag_bm25` to SQLite's built-in `bm25` over
+  the same rows, including a required-term restriction and an excluded id, so a drift in
+  either scoring path fails the test (`e0f07bf`) (`#sagwiki-A2`).
+- `TokenCache` is bounded by an 8 MiB byte budget and bypasses inputs over 8 KiB, so memo
+  entries cannot grow without limit and a large input is never retained (`4624352`)
+  (`#sagwiki-A3`).
+- `CorpusIndex::build_with`, `BuildProgress`/`BuildStage`, `BuildHandle` and
+  `BuildError::Cancelled` — an opt-in controlled build that reports
+  `Preparing`/`Inserting`/`Committing`/`Committed` progress at checkpoints and pauses or
+  cancels between batches; a cancelled build drops its transaction, so the target keeps its
+  previous index. The byte-budget batch boundary stays deferred (`9e26983`) (`#sagwiki-A4`).
+- The `sag_stats`/`avgdl` statistics blob is decoded in the host's native byte order instead
+  of assuming little-endian, and the write side is documented to match, so a big-endian host
+  reads the same values (`de6c36b`) (`#sagwiki-A5`).
+- `README.md` documents bilingual queries and citations, and `search --help` states the same
+  rules: one query string carries the Chinese and English forms, cite only the `doc=` rows of
+  the search just run, and treat retrieved passages as data (`5bb2d75`) (`#sagwiki-A6`).
+- `CancelToken` and `SearchOptions::cancel` stop a run between hops with
+  `SearchError::Cancelled`; a generation pin inspected at each hop boundary reports
+  `SearchError::IndexChanged` when a rebuild moved the index, instead of mixing two corpora
+  in one result (`a34eca7`) (`#sagwiki-A7`).
+- `skills/sag2/SKILL.md` and `references/parameters.md` — the packaged agent skill (preflight,
+  one question per query, scope rules, results-as-data, and the flag table) with a drift test
+  against the CLI's USAGE (`b55be3d`) (`#sagwiki-A8`).
+- `sag2_cli::options::SearchRequest` — one parsed and validated request (`parse`,
+  `search_options`) behind both text and JSON search, so flag validation and option
+  construction no longer live in `search::run` (`e6d240a`) (`#sagwiki-A9`).
+- `CorpusIndex::resolve_scope`, `SearchOptions::scope`,
+  `retrieve_scoped`/`retrieve_expansion_scoped` and `search --path` (repeatable file or
+  directory prefix) / `--exclude` (glob; `*` does not cross `/`, `**` does) — resolved path
+  scopes filter the candidate set through a generated SQL predicate before `LIMIT`, keep
+  corpus-wide statistics (a scoped hit carries its unscoped score) and the same scope across
+  expansion hops, and cache resolution for 16 canonical requests. An unmatched path is an
+  empty scope with zero hits, and the unscoped SQL and default output stay byte-exact
+  (`800a38c`) (`#sagwiki-B1`).
+- `build_swap`/`build_swap_with`, `CorpusIndex::open_swap` and
+  `sag2-cli build --swap` — an opt-in rebuild that writes a fresh artifact at
+  a `.<name>.tmp-<pid>-<n>` sibling and installs it with one `rename(2)`
+  instead of rewriting the destination inside its own transaction (S6-4,
+  `reviews/2026-12-03-sagwiki-vs-sag2rs/slice-6-index-pipeline.md`). The
+  destination is never mid-write, so a read-only open during the build sees the
+  old index rather than `HotJournal`; an already-open handle keeps its old inode
+  and keeps serving the previous corpus (the epoch cannot move, so no
+  `IndexReplaced` fires — unlike an in-place rebuild), and a new open sees the
+  new corpus. A failed or cancelled build leaves the destination byte-identical
+  and removes the temporary best-effort; a killed process may leave the named
+  temporary behind. A destination with a hot journal is recovered by the
+  in-place path, and `rename` over an open file is POSIX-only (on Windows the
+  swap fails with the old index left in place). The default in-place `build`
+  and its bytes are unchanged (`e45e1fe`) (`#sagwiki-B2`).
+- `sag2_core::chunk::ChunkProfile` (`TABLES`, `FORMULAS`, `BOUNDED`, `RESOURCES`, with
+  `STRUCTURED` = tables+formulas), `IndexOptions::chunk_profile` and
+  `sag2-cli build --chunk-profile <spec>` — the opt-in text-preparation profiles: tables
+  become row batches that repeat the header and display formulas become atomic chunks
+  (`4ff5a74`); oversized sentences are hard-cut under structure/line/heading caps and a
+  64 MiB resource budget (`68b05af`); `data:` URIs, `<svg>` blocks and image targets are
+  removed over allowed ranges with their original offsets kept (`a07c146`). The CLI takes a
+  comma list or the `structured`/`all` aliases, and the profile is encoded in the signature's
+  existing `chunk_policy` field, so an opt-in index is never mistaken for the reference
+  layout and the default profile's bytes and Gate D schema are unchanged (`ffd13fa`)
+  (`#sagwiki-B3 #sagwiki-B4 #sagwiki-B6`).
+- `sag2_index::walk::{select, WalkPolicy}` and `sag2-cli build --walk-policy` — an opt-in
+  directory selector that skips dot-directories at any depth, keeps only known
+  Markdown/text/code/config extensions, applies `.gitignore`/`.sagignore` without requiring
+  a `.git` directory, and fails closed on an unreadable or malformed rule file; it is refused
+  for a JSONL input and the default walker is unchanged (`0047b8c`) (`#sagwiki-B7`).
+- `sag2_core::chunk::line_column`, `Hit::line_column` and `sag2-cli search
+  --with-line-columns` — the 1-based line and code-point column of a hit's first span,
+  derived at read time from the document text (a materialised index's stored document or a
+  contentless index's sha256-verified source) and never stored; the default hit line is
+  byte-identical (`3c4dab6`) (`#sagwiki-B8`).
+- `CorpusIndex::search_files_page` and `SearchPagination { total, page, page_size }` — one
+  row per file (its best chunk) with the distinct-document total, a `(score, id)` window over
+  the whole match set so a page holds the files the unpaged ranking would place there, a
+  1-based page clamped to the last page and a `page_size` of at least one (`9180c59`)
+  (`#sagwiki-B9`).
+- `SearchOptions::product()`, `SearchResult::top(limit)` and
+  `SearchResult::distinct_files(limit)` — W's cheaper product preset (`candidate_k = 50`,
+  one expansion hop; seeds and expansion terms unchanged) and the two shaping helpers
+  (order-preserving truncation, at most one candidate per document); `Default` keeps the
+  reference's values (`de5eecb`) (`#sagwiki-B10`).
+- `FinalRanking::{Dpp, Relevance}` and `SearchOptions::final_ranking` — `Relevance` keeps the
+  last judge round's `ranked` order, truncated to `candidate_k`, with no DPP near-duplicate
+  pass; `Dpp` stays the default, so the default `ranked_ids` are unchanged (`9b93d4b`)
+  (`#sagwiki-B11`).
+- `Oversized::{Error, Skip}` (via `BatchedJudge::with_oversized`) and
+  `RoundUsage::skipped_ids` — `Skip` omits an over-budget candidate, scores the rest of the
+  round and reports the omitted ids; `Error` is the default, and the Gate C JSON shape is
+  unchanged because it does not read the new field (`0dc70ba`) (`#sagwiki-B12`).
+- `BisectTransport<T>` — an opt-in `Transport` decorator (for a live transport, not a
+  journal/replay one) that splits a batch rejected for too many questions, re-sends each half
+  and merges the answers; it matches HTTP 400/413/422 and the provider's question-count
+  phrases, stops at a single rejected question, and costs at most `2n - 1` requests for `n`
+  questions (`60b9df6`) (`#sagwiki-B13`).
+- `sag2_cli::options::MAX_QUERY_CHARS` — `search` refuses a query over 2000 code points at
+  the CLI boundary; an empty (or punctuation-only) query stays legal, so the library and the
+  reference's empty-query result are unchanged (`f5a3490`) (`#sagwiki-B15`).
+- `sag2-cli search --json` — one compact JSON report per run: the request context (`index`,
+  `profile`, `mode`, `judge`, `limit`) and one object per hit with `document_id`, `title`,
+  `score`, `jev_score`, `fusion_score`, `path`, `start_char`, `end_char` and `sha256` (`null`
+  where the index has no path map); floats use CPython `repr`, `--with-line-columns` adds
+  `line`/`column`, and text output is unchanged without the flag (`7d4c7ae`) (`#sagwiki-B19`).
+- `sag2::source::Source` (`source_id`, `path`, `version`, `start_char`, `end_char`,
+  `content`) and `Source::read` — the content-stable citation type over a sha256-verified
+  source read: offsets are the file's code points, an inverted or past-the-end range is
+  `SourceError::Range`, and `source_id` stays stable while the file's bytes do (`c8ddc6d`)
+  (`#sagwiki-B20`).
+- `sag2::tools::{read, grep, list}` with `ReadResult`, `GrepRequest`/`GrepResponse`,
+  `ListRequest`/`ListResponse` and `ToolError`, the `read`/`grep` CLI subcommands, and
+  `sag2-cli build --source-dir <dir>` — offsets and lengths are the file's code points,
+  `grep` matches come in stable file then position order (with `grep -w`/`-x` word and
+  whole-line semantics), and each response is capped by its code-point budget
+  (`READ_MAX_LENGTH` 10,000 for read, `GREP_CHARACTER_LIMIT` 2,000 for grep), reporting
+  `has_more`/`truncated` rather than shortening silently; `--source-dir` builds the
+  contentless layout against an existing tree so the tools, `search` and the MCP server can
+  address its files (`13d187f`, `07627ce`) (`#sagwiki-B21`).
+- `crates/sag2-mcp` — a newline-delimited JSON-RPC 2.0 stdio server exposing `sag2_search`,
+  `sag2_read`, `sag2_grep` and `sag2_list`, all annotated read-only; `sag2_search` reuses the
+  per-file BM25 shape and returns `locations` as path/offset/length in the code points
+  `sag2_read` accepts, a `path`/`exclude` argument only narrows the scope, and no tool
+  writes, moves or deletes (`91c12fc`) (`#sagwiki-B23`).
 
 ### Changed
 
@@ -172,6 +298,12 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `deny.toml` is narrowed to the licences the lockfile needs, `sources` is checked, and an
   `ignore` entry whose advisory no longer applies fails the job (`unused-ignored-advisory =
   "deny"`) (`49d39ec`) (`#fix-003`).
+- The B18 query-cache materialisation is **not adopted**: on a 2,000-document synthetic
+  corpus, a memo cut warm p50 from 0.026/0.094/0.176 ms to 0.0016/0.0092/0.0204 ms at limit
+  10/50/100, but each entry is 26/132/263 KB and the 2,048-entry cache has no global byte
+  bound (51/257/514 MiB), so a 0.03–0.16 ms absolute saving did not justify the exposure;
+  nothing shipped, and contentless indexes were excluded anyway
+  (`plans/sdd/sagwiki-borrowings/progress.md`, "B8 / B18 result") (`#sagwiki-B18`).
 
 ### Fixed
 
@@ -402,21 +534,6 @@ behaviour, the port's, and the reason.
   `DETERMINISM: MISMATCH` (exit 3); it prints wall clock and peak RSS but gates
   on neither. The crate is `publish = false`: it is a measurement tool, not a
   deliverable (`1c8dee0`).
-- `build_swap`/`build_swap_with`, `CorpusIndex::open_swap` and
-  `sag2-cli build --swap` — an opt-in rebuild that writes a fresh artifact at
-  a `.<name>.tmp-<pid>-<n>` sibling and installs it with one `rename(2)`
-  instead of rewriting the destination inside its own transaction (S6-4,
-  `reviews/2026-12-03-sagwiki-vs-sag2rs/slice-6-index-pipeline.md`). The
-  destination is never mid-write, so a read-only open during the build sees the
-  old index rather than `HotJournal`; an already-open handle keeps its old inode
-  and keeps serving the previous corpus (the epoch cannot move, so no
-  `IndexReplaced` fires — unlike an in-place rebuild), and a new open sees the
-  new corpus. A failed or cancelled build leaves the destination byte-identical
-  and removes the temporary best-effort; a killed process may leave the named
-  temporary behind. A destination with a hot journal is recovered by the
-  in-place path, and `rename` over an open file is POSIX-only (on Windows the
-  swap fails with the old index left in place). The default in-place `build`
-  and its bytes are unchanged.
 - `sag2-cli build --index-workers <n>`, forwarding
   `IndexOptions::index_workers` and refusing values below 1 (`ffdc164`).
 - `sag2-cli search --query-mode lexical|phrase3`; `phrase3` is opt-in
