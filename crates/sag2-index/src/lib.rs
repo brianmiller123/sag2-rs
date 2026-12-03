@@ -33,9 +33,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::retrieve::{id_set_json, RankRequest};
 
 pub use build::{
-    build_swap, build_swap_with, build_tolerant, build_tolerant_with, build_with, BuildControl,
-    BuildError, BuildHandle, BuildIssue, BuildIssueReason, BuildProgress, BuildReport, BuildStage,
-    Document, DocumentIdx, INSERT_CHUNK_PATH,
+    build_swap, build_swap_with, build_tolerant, build_tolerant_with, build_with,
+    update_from_directory, BuildControl, BuildError, BuildHandle, BuildIssue, BuildIssueReason,
+    BuildProgress, BuildReport, BuildStage, Document, DocumentIdx, UpdateReport, INSERT_CHUNK_PATH,
 };
 pub use expand::{
     ExpansionError, ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Seed, Selected,

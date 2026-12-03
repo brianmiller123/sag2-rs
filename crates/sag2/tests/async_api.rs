@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use futures_core::future::Future;
 use sag2::{
-    AsyncError, AsyncIndex, BatchedJudge, Canceller, Candidate, ChunkProfile, CorpusIndex, Document,
-    IndexOptions, Judge, JudgeError, OracleJudge, Profile, RebuildPolicy, RoundUsage,
+    AsyncError, AsyncIndex, BatchedJudge, Canceller, Candidate, ChunkProfile, CorpusIndex,
+    Document, IndexOptions, Judge, JudgeError, OracleJudge, Profile, RebuildPolicy, RoundUsage,
     SearchContext, SearchOptions, SearchResult,
 };
 
@@ -68,6 +68,7 @@ fn open_index(directory: &Path) -> CorpusIndex {
             profile: Profile::Sag2ZhV1,
             chunk_profile: ChunkProfile::default(),
             dictionary_dir: None,
+            incremental: false,
             rebuild: RebuildPolicy::Always,
             force: false,
         },

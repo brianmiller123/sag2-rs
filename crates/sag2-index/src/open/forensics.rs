@@ -172,7 +172,7 @@ fn proves_sag2(
 }
 
 /// What the ownership check concluded about an existing file.
-pub(super) enum Ownership {
+pub(crate) enum Ownership {
     /// An empty database, or a sag2 index with the schema this build reads.
     Owned,
     /// A file this build does not own: a foreign database, or a hot file whose
@@ -191,7 +191,7 @@ pub(super) enum Ownership {
 /// A hot journal short-circuits [`inspect`]'s table list — the file is mid-write
 /// and rolling the journal back is itself a write — so the verdict for such a
 /// file is taken on a private copy (see [`recovered_ownership`]).
-pub(super) fn ownership(path: &Path, existing: &ExistingIndex) -> Result<Ownership, OpenError> {
+pub(crate) fn ownership(path: &Path, existing: &ExistingIndex) -> Result<Ownership, OpenError> {
     if existing.hot_journal.is_some() {
         return recovered_ownership(path);
     }
@@ -654,7 +654,7 @@ pub(super) fn rust_metadata_rows(
 
 /// Which `chunks` row layout the file carries (`sag2.py:236-252`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChunksLayout {
+pub(crate) enum ChunksLayout {
     /// `content`/`full_doc`: the row carries its text.
     Materialised,
     /// `start_char`/`end_char`: the text is rebuilt from the source tree.
@@ -663,7 +663,7 @@ pub(super) enum ChunksLayout {
 
 /// Whether `chunks` is the materialised or the contentless layout, and the
 /// [`OpenError::SourceDirRequired`] that lets a reader pick the right one.
-pub(super) fn chunks_layout(db: &Connection) -> Result<ChunksLayout, OpenError> {
+pub(crate) fn chunks_layout(db: &Connection) -> Result<ChunksLayout, OpenError> {
     let columns = table_columns(db, "chunks")?;
     if has_columns(&columns, &CHUNKS_MATERIALISED) {
         Ok(ChunksLayout::Materialised)

@@ -54,12 +54,14 @@ use crate::signature::{changed_field, resolve, signature_with, CHUNK_POLICY};
 use crate::statistics::{self, Statistics};
 use crate::CorpusIndex;
 
-use decide::{check_analysis, check_dictionary, check_versions};
+pub(crate) use decide::check_versions;
+use decide::{check_analysis, check_dictionary};
 pub use decide::{
     decide, decide_with_dictionary, Decision, OpenAction, OpenOutcome, RebuildReason,
 };
 pub use error::OpenError;
-use forensics::{chunks_layout, ownership, rust_metadata_rows, ChunksLayout, Ownership};
+use forensics::rust_metadata_rows;
+pub(crate) use forensics::{chunks_layout, ownership, ChunksLayout, Ownership};
 pub(crate) use forensics::{hot_journal_beside, refuse_wal, wal_beside_message, wal_mode_message};
 pub use forensics::{inspect, ExistingIndex};
 pub use options::{default_index_workers, IndexOptions, RebuildPolicy};

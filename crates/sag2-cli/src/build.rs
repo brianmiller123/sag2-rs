@@ -25,7 +25,7 @@ use crate::options;
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
 [--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid] \
-[--chunk-profile <spec>] [--source-dir <dir>]\n\n\
+[--chunk-profile <spec>] [--source-dir <dir>] [--incremental]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 16.  It \
 changes build throughput only, never the inserted rows.  --force lets the build add \
 the sag2 tables to an existing SQLite database that is not a sag2 index (a mistyped \
@@ -57,7 +57,14 @@ source_files records the relative path and sha256, so read, grep, list, search \
 and the MCP server can address the files (pass the same tree with their \
 --source-dir).  A JSONL row must then name a path, and a directory --input uses \
 the relative paths below it.  Without the flag the index is materialised exactly \
-as before.";
+as before.  --incremental builds the opt-in incremental layout for a directory \
+--input: the contentless `source_files` path map plus `chunk_fts` with \
+`contentless_delete=1`, which `sag2-cli update` can then patch document by \
+document.  It is refused for a JSONL input and cannot be combined with \
+--walk-policy or --skip-invalid (the update re-walks the tree unfiltered and \
+needs every file readable).  The artifact's metadata.signature is the same one a \
+default build of the same tree writes, so the two layouts read back identically; \
+reads of this contentless index need --source-dir.";
 
 /// Parse `--chunk-profile`'s comma-separated spec.
 ///
@@ -110,6 +117,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut skip_invalid = false;
     let mut chunk_profile = sag2::ChunkProfile::DEFAULT;
     let mut source_dir: Option<PathBuf> = None;
+    let mut incremental = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -182,6 +190,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                     USAGE,
                 )?))
             }
+            "--incremental" => incremental = true,
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -218,6 +227,28 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         }
     }
 
+    if incremental && input.is_file() {
+        return Err(format!(
+            "--incremental needs a directory --input; {} is not a directory\n{USAGE}",
+            input.display()
+        ));
+    }
+    if incremental && skip_invalid {
+        return Err(format!(
+            "--incremental and --skip-invalid cannot be combined: an incremental index records \
+             a path map `update` compares against the whole tree, and a skipped input has no \
+             digest to compare.  Fix or remove the unreadable file, or build without \
+             --incremental\n{USAGE}"
+        ));
+    }
+    if incremental && walk_policy {
+        return Err(format!(
+            "--incremental and --walk-policy cannot be combined: `update` re-walks the tree \
+             unfiltered, so the filtered-out files would be added on the first update.  Build \
+             without --walk-policy to use incremental mode\n{USAGE}"
+        ));
+    }
+
     let policy = walk_policy.then(sag2_index::walk::WalkPolicy::text);
     let corpus = if skip_invalid {
         Corpus::load_skipping(&input, policy.as_ref())?
@@ -237,10 +268,18 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let options = IndexOptions {
         chunk_chars,
         index_workers,
+        // The incremental layout is the contentless one: `source_files` and
+        // `contentless_delete=1` are what `update` needs, so the build reads
+        // the tree itself; otherwise an explicit --source-dir supplies it.
+        source_dir: if incremental {
+            Some(input.clone())
+        } else {
+            source_dir
+        },
         profile,
         chunk_profile,
-        source_dir,
         dictionary_dir: options::dictionary_dir(profile, dictionary_dir),
+        incremental,
         rebuild: RebuildPolicy::OnCorpusChange,
         force,
         ..IndexOptions::default()
@@ -254,6 +293,9 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
 
     println!("index:       {}", opened.path().display());
     println!("profile:     {}", opened.profile());
+    if incremental {
+        println!("incremental: true");
+    }
     println!("fingerprint: {}", corpus.fingerprint);
     println!("documents:   {}", documents.len());
     println!("chunks:      {}", opened.statistics().total);

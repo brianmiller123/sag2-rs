@@ -1,13 +1,25 @@
 # sag2-cli
 
 Command line entry points for a SAG2 workspace: `build` (corpus → SQLite FTS5
-index), `search` (query one index) and `verify` (replay the reference gate
-fixtures). Exit codes are `0` success, `2` a gate comparison failure and `3` a
-usage, open or build failure.
+index), `update` (apply a directory delta to an opt-in incremental index),
+`search` (query one index) and `verify` (replay the reference gate fixtures).
+Exit codes are `0` success, `2` a gate comparison failure and `3` a usage, open
+or build failure.
 
 ```sh
 cargo install sag2-cli && sag2-cli search --index corpus.sqlite --query "anchor birthplace"
 ```
+
+For a long-lived index over a directory tree, `build --incremental --input
+<sources> --output <index>` writes the contentless layout with a `source_files`
+path map and `contentless_delete=1`; `update --index <index> --input <sources>`
+then compares each file's `sha256` with that map and re-chunks only the changed
+or new documents (deleting vanished ones) in one transaction, recomputing the
+statistics and the corpus signature.  An unchanged tree is a no-op that writes
+nothing.  Reads of such an index need `--source-dir`.  The mode is opt-in: a
+plain `build` still writes the materialised index byte for byte as before, and
+an index built with `--walk-policy` or `--skip-invalid` must be rebuilt rather
+than updated.
 
 Part of <https://github.com/brianmiller123/sag2-rs>. MIT licensed.
 

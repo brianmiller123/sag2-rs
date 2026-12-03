@@ -71,6 +71,7 @@ fn index_options() -> IndexOptions {
         profile: Profile::Sag2ZhV1,
         chunk_profile: ChunkProfile::default(),
         dictionary_dir: None,
+        incremental: false,
         rebuild: RebuildPolicy::Always,
         force: false,
     }

@@ -420,7 +420,10 @@ three integration modes:
 sag2-cli build --input <jsonl|dir> --output <index> \
                [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
                [--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid] \
-               [--chunk-profile <spec>] [--source-dir <dir>]
+               [--chunk-profile <spec>] [--source-dir <dir>] [--incremental]
+sag2-cli update --index <path> --input <dir> \
+                [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] \
+                [--chunk-chars <n>] [--index-workers <n>]
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
                 [--source-dir <dir>]
@@ -532,6 +535,31 @@ must exist at build time; a JSONL row must name a `path`, and a directory `--inp
 uses the relative paths below it, so the usual command is
 `build --input <tree> --output <index> --source-dir <tree>`.  Without the flag the
 build is materialised exactly as before.
+
+`--incremental` builds the opt-in incremental layout for a directory `--input`:
+the contentless `source_files` path map plus `chunk_fts` created with
+`contentless_delete=1`, so `update` can patch one document at a time.  The
+stored signature is the one a default build of the same tree writes, so both
+layouts answer the same queries and a reuse decision does not care which built
+the file; a default (materialised) build is byte-for-byte unchanged, and the
+flag is refused for a JSONL input, for `--walk-policy` and for `--skip-invalid`
+(the update re-walks the tree unfiltered and needs every file readable).
+`update --index <index> --input <dir>` reads every file below the tree,
+compares its `relpath\0sha256` set with `source_files`, deletes a vanished
+path's FTS rows first (through its `chunks.id` rows, then `chunks` and
+`source_files`), re-chunks a changed file under its existing `document_id`,
+allocates a new file's id above the current maximum (and its chunk ids above
+`max(chunks.id)`), skips a file whose digest still matches, then recomputes
+`index_statistics` and the corpus signature in one transaction; a failed update
+rolls back and leaves the previous artifact byte-identical and searchable.  A
+`contentless_delete=1` delete writes a tombstone and leaves FTS5's persisted
+BM25 averages record counting the removed documents, so the update restores
+that record from the live `%_docsize` rows (`N` and the per-column token
+totals): `sag_stats`/`avgdl` and every score then equal a full rebuild of the
+final corpus, which SQLite's own `integrity-check` verifies.  After a partial
+update the ids no longer equal a fresh build's sequential `position + 1`, so
+compare results by path, span and score rather than by id; opening the
+contentless artifact to search still needs `--source-dir`.
 `search` opens the
 index **as the profile it records** and tokenises the query with that same
 pipeline.  `--limit` is accepted up to `i64::MAX`: SQLite binds a signed 64-bit
@@ -631,9 +659,9 @@ it look as though a morphological one had been used.
 | `sag2-rank-sys` | vendored `sag_rank.c` (FTS5 `sag_stats`/`sag_bm25`) built with `-DSQLITE_CORE -DSAG_STATIC` into a static archive, plus a safe `register` wrapper |
 | `sag2-core` | text core: the §4 tokenizer (`NFKC` → `lower` → jieba 0.42.1), the D3 chunker, the UCA 9.0.0 collator and the `multilingual-v1-*` profiles, with the certified dictionaries and compact Unicode tables vendored in `data/` |
 | `sag2-linktest` | independent downstream package proving the static archive links against `rusqlite`'s bundled SQLite 3.50.2 |
-| `sag2-index` | index access and construction: `metadata.signature`, the §3.4 open decision table, the Python schema/statistics/provenance build, cached statistics and `retrieve` with the reference pruning, LRU and epoch semantics, plus the opt-in `explore` relationship graph and its side-car cache |
+| `sag2-index` | index access and construction: `metadata.signature`, the §3.4 open decision table, the Python schema/statistics/provenance build, cached statistics and `retrieve` with the reference pruning, LRU and epoch semantics, the opt-in per-document `update_from_directory` (`contentless_delete=1`), plus the opt-in `explore` relationship graph and its side-car cache |
 | `sag2` | library facade: `rank_dpp` (§9 R5 compensated sums), the judge payload builder, `search_sag2` (§1.3, §8) and the optional async wrappers |
-| `sag2-cli` | `verify --gate A\|B\|C\|D` (replay of the golden retrieve/search cases and the tokenizer/chunk/index gates), `build` (corpus to index), `search` (query one index) and `explore` (related documents for one index document) |
+| `sag2-cli` | `verify --gate A\|B\|C\|D` (replay of the golden retrieve/search cases and the tokenizer/chunk/index gates), `build` (corpus to index), `update` (per-document delta for an opt-in incremental index), `search` (query one index) and `explore` (related documents for one index document) |
 | `sag2-unicode-tool` | unpublished generator: rewrites `crates/sag2-core/data/unicode/*.bin` from the exporter's `golden/unicode_*.bin.gz`. `sag2-core` ships that output, so a `cargo package`d crate builds without `golden/` |
 | `sag2-http` | the judge over HTTP: `HttpTransport` implements `Transport` with the reference's retry matrix, backoff and cancel channel, and reads the endpoint and key from `JEV_*`; `ReplayTransport` replays the request journal that `golden/journal/` holds and `verify --gate C --fixtures journal` certifies |
 | `sag2-server` | read-only local HTTP search API over one index: `POST /v1/search` (`fast` BM25, `deep` judged), `GET /v1/status` and `GET /v1/folders`; one thread per connection, unauthenticated and meant for a loopback bind |

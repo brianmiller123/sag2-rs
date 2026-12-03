@@ -528,6 +528,7 @@ fn gate_d_index(
                 dictionary_dir: None,
                 rebuild: sag2_index::RebuildPolicy::Always,
                 force: false,
+                incremental: false,
             },
         );
         let (outcome, reader) = match opened {

@@ -969,6 +969,7 @@ pub(super) fn run_gate_c(options: &Options) -> Result<ExitCode, String> {
                 dictionary_dir: None,
                 rebuild: sag2_index::RebuildPolicy::Always,
                 force: false,
+                incremental: false,
             },
         )
         .map_err(|error| {
@@ -1263,6 +1264,7 @@ mod tests {
                 dictionary_dir: None,
                 rebuild: sag2_index::RebuildPolicy::Always,
                 force: false,
+                incremental: false,
             },
         )
         .map_err(|error| format!("{error}"))

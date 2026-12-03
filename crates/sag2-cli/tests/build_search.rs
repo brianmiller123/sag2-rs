@@ -1686,3 +1686,200 @@ fn build_with_source_dir_makes_a_contentless_index_the_file_tools_can_read() {
         stderr(&refused)
     );
 }
+
+/// Write a small directory corpus the CLI can index and update.
+fn write_incremental_tree(tree: &Path, files: &[(&str, &str)]) {
+    for (name, contents) in files {
+        fs::write(tree.join(name), contents).expect("source file");
+    }
+}
+
+#[test]
+fn build_incremental_then_update_round_trips() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(&tree).expect("source tree");
+    write_incremental_tree(
+        &tree,
+        &[
+            ("alpha.md", "alpha shared orchard\n"),
+            ("bravo.md", "bravo shared meadow\n"),
+            ("charlie.md", "charlie shared river\n"),
+        ],
+    );
+    let index = directory.path().join("index.sqlite");
+    let index_path = index.to_str().expect("index path");
+    let tree_path = tree.to_str().expect("source tree path");
+
+    let built = run(&[
+        "build",
+        "--incremental",
+        "--input",
+        tree_path,
+        "--output",
+        index_path,
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    let built_stdout = stdout(&built);
+    for expected in ["incremental: true", "documents:   3", "action:      Built"] {
+        assert!(
+            built_stdout.contains(expected),
+            "missing {expected:?} in:\n{built_stdout}"
+        );
+    }
+
+    // Modify one, delete one, add one.
+    fs::write(tree.join("bravo.md"), "bravo shared meadow lantern\n").expect("modify bravo");
+    fs::remove_file(tree.join("charlie.md")).expect("delete charlie");
+    fs::write(tree.join("delta.md"), "delta shared lantern\n").expect("add delta");
+
+    let updated = run(&["update", "--index", index_path, "--input", tree_path]);
+    assert_eq!(updated.status.code(), Some(0), "{}", stderr(&updated));
+    let updated_stdout = stdout(&updated);
+    for expected in [
+        "documents:   3",
+        "chunks:      3",
+        "added:       1",
+        "updated:     1",
+        "removed:     1",
+        "unchanged:   1",
+    ] {
+        assert!(
+            updated_stdout.contains(expected),
+            "missing {expected:?} in:\n{updated_stdout}"
+        );
+    }
+
+    // The search reads the updated corpus: `lantern` is in bravo and delta,
+    // and the deleted file's `river` is gone.
+    let lantern = run(&[
+        "search",
+        "--index",
+        index_path,
+        "--query",
+        "lantern",
+        "--source-dir",
+        tree_path,
+    ]);
+    assert_eq!(lantern.status.code(), Some(0), "{}", stderr(&lantern));
+    assert!(
+        stdout(&lantern).contains("hits:       2"),
+        "{}",
+        stdout(&lantern)
+    );
+    let river = run(&[
+        "search",
+        "--index",
+        index_path,
+        "--query",
+        "river",
+        "--source-dir",
+        tree_path,
+    ]);
+    assert_eq!(river.status.code(), Some(0), "{}", stderr(&river));
+    assert!(
+        stdout(&river).contains("hits:       0"),
+        "{}",
+        stdout(&river)
+    );
+
+    // The update rewrote the signature the same tree produces, so building
+    // again is a reuse, not a rebuild.
+    let again = run(&[
+        "build",
+        "--incremental",
+        "--input",
+        tree_path,
+        "--output",
+        index_path,
+    ]);
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert!(
+        stdout(&again).contains("action:      Reused"),
+        "the updated signature must match a build of the same tree:\n{}",
+        stdout(&again)
+    );
+    assert!(
+        !stdout(&again).contains("rebuilt:"),
+        "no rebuild reason expected:\n{}",
+        stdout(&again)
+    );
+}
+
+#[test]
+fn update_refuses_a_non_incremental_index_and_a_file_input() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(&tree).expect("source tree");
+    write_incremental_tree(&tree, &[("alpha.md", "alpha shared orchard\n")]);
+    let index = directory.path().join("materialised.sqlite");
+    let index_path = index.to_str().expect("index path");
+    let tree_path = tree.to_str().expect("source tree path");
+    // A plain directory build is the materialised layout: no source_files and
+    // no contentless_delete, so it cannot be updated in place.
+    let built = run(&["build", "--input", tree_path, "--output", index_path]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    let refused = run(&["update", "--index", index_path, "--input", tree_path]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("not an opt-in incremental index"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let file = tree.join("alpha.md");
+    let refused = run(&[
+        "update",
+        "--index",
+        index_path,
+        "--input",
+        file.to_str().expect("file path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        stderr(&refused).contains("is not a directory"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // `--incremental` is a directory-only, unfiltered mode.
+    let jsonl = directory.path().join("corpus.jsonl");
+    fs::write(&jsonl, "{\"title\":\"doc\",\"text\":\"body\"}\n").expect("jsonl corpus");
+    let refused = run(&[
+        "build",
+        "--incremental",
+        "--input",
+        jsonl.to_str().expect("corpus path"),
+        "--output",
+        directory
+            .path()
+            .join("other.sqlite")
+            .to_str()
+            .expect("path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        stderr(&refused).contains("needs a directory --input"),
+        "{}",
+        stderr(&refused)
+    );
+    let refused = run(&[
+        "build",
+        "--incremental",
+        "--walk-policy",
+        "--input",
+        tree_path,
+        "--output",
+        directory
+            .path()
+            .join("other.sqlite")
+            .to_str()
+            .expect("path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        stderr(&refused).contains("cannot be combined"),
+        "{}",
+        stderr(&refused)
+    );
+}
