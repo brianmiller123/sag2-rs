@@ -4,7 +4,10 @@
 //! failing the round (SAG-Wiki `models.rs:372-377`).  The default stays the
 //! reference's contract error, so the gate fixtures are untouched.
 
-use std::sync::Mutex;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+use std::time::{Duration, Instant};
 
 use sag2::{
     Answer, BatchedJudge, BisectTransport, Candidate, Hit, Judge, JudgeError, Object, Oversized,
@@ -354,4 +357,238 @@ fn a_phrased_question_rejection_is_bisected() {
     assert_eq!(scored.len(), 4);
     assert_eq!(judge.transport().inner().calls(), [4, 2, 2]);
     assert_eq!(usage.requests, 3);
+}
+
+/// Answers every question with `0.5`.  With a barrier, each request waits
+/// until the window's calls meet, so overlap is observed rather than sampled.
+struct Window {
+    overlap: usize,
+    barrier: Option<Arc<Barrier>>,
+    calls: AtomicUsize,
+    active: AtomicUsize,
+    max: AtomicUsize,
+}
+
+impl Window {
+    /// `overlap > 0` makes the first `overlap` requests wait for each other.
+    fn new(overlap: usize) -> Self {
+        Window {
+            overlap,
+            barrier: (overlap > 0).then(|| Arc::new(Barrier::new(overlap))),
+            calls: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            max: AtomicUsize::new(0),
+        }
+    }
+
+    fn max_concurrent(&self) -> usize {
+        self.max.load(Ordering::SeqCst)
+    }
+}
+
+impl Transport for Window {
+    fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max.fetch_max(active, Ordering::SeqCst);
+        // Only the first window waits: a later batch may run alone.
+        if call <= self.overlap {
+            self.barrier.as_ref().expect("built with overlap").wait();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(Response {
+            model: "window".to_owned(),
+            answers: payload
+                .questions
+                .iter()
+                .map(|(key, _)| {
+                    (
+                        key.clone(),
+                        Answer {
+                            question_type: "noul".to_owned(),
+                            noul: 0.5,
+                        },
+                    )
+                })
+                .collect(),
+            input_tokens: 10,
+            output_tokens: 5,
+            request_attempts: 1,
+            http_attempts: None,
+            failed_attempts: Object::new(),
+        })
+    }
+}
+
+/// Three candidates this wide fill more than one 64000-token batch, and each
+/// alone still fits the 32000-token context budget.
+fn wide_candidates() -> Vec<Candidate> {
+    let passage = "token ".repeat(30_000);
+    (1..=3).map(|id| candidate(id, &passage)).collect()
+}
+
+/// Answers every question with `0.5`, slowly: the round has to race it.
+struct Slow;
+
+impl Transport for Slow {
+    fn request(&self, payload: &Payload) -> Result<Response, JudgeError> {
+        std::thread::sleep(Duration::from_millis(200));
+        Ok(Response {
+            model: "slow".to_owned(),
+            answers: payload
+                .questions
+                .iter()
+                .map(|(key, _)| {
+                    (
+                        key.clone(),
+                        Answer {
+                            question_type: "noul".to_owned(),
+                            noul: 0.5,
+                        },
+                    )
+                })
+                .collect(),
+            input_tokens: 1,
+            output_tokens: 1,
+            request_attempts: 1,
+            http_attempts: None,
+            failed_attempts: Object::new(),
+        })
+    }
+}
+
+#[test]
+fn concurrent_batches_overlap_and_merge_in_request_order() {
+    let candidates = wide_candidates();
+    let sequential = BatchedJudge::new(Window::new(0));
+    let (sequential_scored, sequential_usage) = sequential
+        .score("Anchor", &candidates, &[], None)
+        .expect("the sequential round");
+    assert!(
+        sequential_usage.batches.len() > 1,
+        "the fixture must need more than one batch: {}",
+        sequential_usage.batches.len()
+    );
+
+    let concurrent = BatchedJudge::new(Window::new(2)).with_concurrency(2);
+    let (concurrent_scored, concurrent_usage) = concurrent
+        .score("Anchor", &candidates, &[], None)
+        .expect("the concurrent round");
+
+    let observed = concurrent.transport().max_concurrent();
+    assert!(
+        observed > 1,
+        "both batches were in flight at once: {observed}"
+    );
+    assert!(observed <= 2, "the window is bounded by two: {observed}");
+    assert_eq!(
+        concurrent_usage, sequential_usage,
+        "answers and accounting keep the sequential batch order"
+    );
+    assert_eq!(
+        scored_scores(&concurrent_scored),
+        scored_scores(&sequential_scored)
+    );
+}
+
+#[test]
+fn a_deadline_stops_starting_batches_and_reports_itself() {
+    let judge = BatchedJudge::new(Slow).with_deadline(Duration::from_millis(50));
+    let started = Instant::now();
+    let error = judge
+        .score("Anchor", &wide_candidates(), &[], None)
+        .expect_err("the remaining batch may not start");
+
+    assert!(
+        matches!(error, JudgeError::Deadline { limit } if limit == Duration::from_millis(50)),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the deadline did not hang: {:?}",
+        started.elapsed()
+    );
+}
+
+thread_local! {
+    /// The round [`Gated`] opened on this thread, latched by its handle.
+    static OPEN_ROUND: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Opens a round on the calling thread and answers only once its handle
+/// latches it, so a test can tell whether a worker listens to the round.
+#[derive(Default)]
+struct Gated {
+    opened: Arc<AtomicUsize>,
+}
+
+impl Gated {
+    fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+}
+
+impl Transport for Gated {
+    fn request(&self, _payload: &Payload) -> Result<Response, JudgeError> {
+        let flag = OPEN_ROUND
+            .with(|open| open.borrow().clone())
+            .expect("a round is open on this thread");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !flag.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return Err(JudgeError::Contract {
+                    detail: "the round was never cancelled".to_owned(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(JudgeError::Cancelled)
+    }
+
+    fn canceller(&self) -> Option<sag2::Canceller> {
+        let flag = Arc::new(AtomicBool::new(false));
+        OPEN_ROUND.with(|open| *open.borrow_mut() = Some(Arc::clone(&flag)));
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        Some(Arc::new(move || flag.store(true, Ordering::SeqCst)))
+    }
+
+    fn end_round(&self) {
+        OPEN_ROUND.with(|open| {
+            open.borrow_mut().take();
+        });
+    }
+}
+
+#[test]
+fn a_round_cancel_reaches_every_concurrent_worker() {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let judge = BatchedJudge::new(Gated {
+        opened: Arc::clone(&opened),
+    })
+    .with_concurrency(2);
+    let handle = judge.canceller().expect("a concurrent round handle");
+
+    // The round runs on this thread; another thread latches it once the round
+    // and both workers have opened their own transport rounds.
+    let stopper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while opened.load(Ordering::SeqCst) < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        handle();
+    });
+    let result = judge.score("Anchor", &wide_candidates(), &[], None);
+    judge.end_round();
+    stopper.join().expect("the cancelling thread");
+
+    assert!(
+        matches!(result, Err(JudgeError::Cancelled)),
+        "both in-flight workers are cancelled: {result:?}"
+    );
+    assert_eq!(
+        judge.transport().opened(),
+        3,
+        "the round itself and both workers opened a transport round"
+    );
 }

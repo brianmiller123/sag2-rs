@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use sag2::BatchedJudge;
 
-use crate::transport::{ConfigError, HttpTransport};
+use crate::transport::{ConfigError, HttpTransport, DEFAULT_RETRY_TOTAL};
 
 /// The judge's endpoint, model and API key as the reference's benchmark reads
 /// them (`run_sag2_benchmark.py:536-541`), and the timeout its transport
@@ -31,6 +31,10 @@ pub struct JudgeConfig {
     /// What each attempt of the transport may take.  The reference takes it
     /// from the caller's `ClientTimeout`, so it is always given.
     pub timeout: Duration,
+    /// What the whole request, retries and delays together, may take
+    /// (SAG-Wiki `retry_total_secs`, ten minutes by default);
+    /// [`Self::transport`] applies it.
+    pub retry_total: Duration,
 }
 
 impl JudgeConfig {
@@ -41,6 +45,7 @@ impl JudgeConfig {
             model: model.to_owned(),
             api_key: api_key.to_owned(),
             timeout,
+            retry_total: DEFAULT_RETRY_TOTAL,
         }
     }
 
@@ -65,6 +70,7 @@ impl JudgeConfig {
                     name: "JEV_API_KEY".to_owned(),
                 })?,
             timeout,
+            retry_total: DEFAULT_RETRY_TOTAL,
         })
     }
 
@@ -99,9 +105,10 @@ impl JudgeConfig {
         )
     }
 
-    /// The transport the config describes.
+    /// The transport the config describes, with [`Self::retry_total`].
     pub fn transport(&self) -> Result<HttpTransport, ConfigError> {
         HttpTransport::new(&self.endpoint, &self.api_key, self.timeout)
+            .map(|transport| transport.with_retry_total(self.retry_total))
     }
 
     /// A [`BatchedJudge`] over [`Self::transport`] with the config's model.
@@ -118,6 +125,7 @@ impl fmt::Debug for JudgeConfig {
             .field("model", &self.model)
             .field("api_key", &"<REDACTED>")
             .field("timeout", &self.timeout)
+            .field("retry_total", &self.retry_total)
             .finish()
     }
 }

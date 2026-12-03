@@ -6,8 +6,11 @@
 //! and connection failures share a budget of three limited retries; the delay
 //! after the attempt that failed is `min(30, 2^min(attempt - 1, 5))` seconds;
 //! any other status, or a response whose body is cut off, ends the request
-//! for good.  A [`Cancel`] channel stops the loop, in flight or in a delay,
-//! and [`HttpTransport::request_observed`] reports every attempt to the caller.
+//! for good.  One request is also bounded by a total retry budget (ten
+//! minutes by default, [`HttpTransport::with_retry_total`]): past it no
+//! attempt starts and the request ends with [`sag2::JudgeError::Deadline`].  A
+//! [`Cancel`] channel stops the loop, in flight or in a delay, and
+//! [`HttpTransport::request_observed`] reports every attempt to the caller.
 //!
 //! Adding a variant to [`ConfigError`] or a field to [`AttemptRecord`] is not
 //! a breaking change.
