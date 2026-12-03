@@ -419,7 +419,8 @@ three integration modes:
 ```sh
 sag2-cli build --input <jsonl|dir> --output <index> \
                [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-               [--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid]
+               [--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid] \
+               [--chunk-profile <spec>] [--source-dir <dir>]
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
                 [--source-dir <dir>]
@@ -513,6 +514,24 @@ the first such file fails the build.  It is refused for a JSONL `--input`; an
 empty (zero-byte) file is valid UTF-8 and still fails the build as
 `EmptyDocument`.  `--walk-policy` may be combined with it and selects the
 directory entries first.
+`--chunk-profile <spec>` selects the opt-in chunking strategies: a comma-separated
+list of `tables`, `formulas`, `bounded` and `resources`, or the aliases `structured`
+(= tables + formulas) and `all`.  An empty or absent value is the certified
+`chunking.py` layout.  A non-default profile changes chunk boundaries and content,
+so the signature's `chunk_policy` gains one `+<name>` suffix per bit (for example
+`desktop-sentences-v1+tables`); an index built with one is never mistaken for the
+reference layout.  An unknown value is a usage failure (exit 3) naming the accepted
+values.
+
+`--source-dir <dir>` writes the contentless `source_dir` layout: each corpus row's
+`path` is read from `<dir>` instead of storing the text, and `source_files` records
+the relative path and sha256, so the file-facing surface — `read`, `grep`, `list`,
+`search --with-line-columns` and the JSON hit's source fields, and the MCP server —
+works on the result when the same tree is passed as their `--source-dir`.  `<dir>`
+must exist at build time; a JSONL row must name a `path`, and a directory `--input`
+uses the relative paths below it, so the usual command is
+`build --input <tree> --output <index> --source-dir <tree>`.  Without the flag the
+build is materialised exactly as before.
 `search` opens the
 index **as the profile it records** and tokenises the query with that same
 pipeline.  `--limit` is accepted up to `i64::MAX`: SQLite binds a signed 64-bit

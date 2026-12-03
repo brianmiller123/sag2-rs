@@ -1363,3 +1363,326 @@ fn with_line_columns_cites_a_contentless_indexes_source_file() {
         cited_hits[0]
     );
 }
+
+/// `--chunk-profile tables` reaches the built rows: the header repeats in each
+/// row batch and the policy is recorded in the signature, so an opt-in index is
+/// never mistaken for the certified layout.
+#[test]
+fn chunk_profile_tables_builds_row_chunks_and_signs_the_policy() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = directory.path().join("corpus.jsonl");
+    let row = serde_json::json!({
+        "title": "Guide",
+        "text": "# Guide\nIntro.\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n| gamma | 3 |\n\nTail.\n",
+        "path": "guide.md",
+    });
+    fs::write(&corpus, format!("{row}\n")).expect("corpus writes");
+    let index = directory.path().join("tables.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        corpus.to_str().expect("corpus path"),
+        "--output",
+        index.to_str().expect("index path"),
+        "--chunk-chars",
+        "40",
+        "--chunk-profile",
+        "tables",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+
+    let db = rusqlite::Connection::open(&index).expect("open index");
+    let signature: String = db
+        .query_row("SELECT signature FROM metadata", [], |row| row.get(0))
+        .expect("signature");
+    assert!(
+        signature.contains("desktop-sentences-v1+tables"),
+        "the signature records the opt-in policy: {signature}"
+    );
+    let contents: Vec<String> = db
+        .prepare("SELECT content FROM chunks ORDER BY id")
+        .expect("statement")
+        .query_map([], |row| row.get(0))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("values");
+    for row in ["| alpha | 1 |", "| beta | 2 |", "| gamma | 3 |"] {
+        assert!(
+            contents.contains(&format!("| Name | Value |\n{row}")),
+            "missing a row batch for {row:?} in {contents:?}"
+        );
+    }
+}
+
+/// The new flag's empty value is the certified default: the signature is the
+/// one the pre-flag builder wrote (pinned by `sag2_index::signature`) and the
+/// artifact is byte-identical to a build that does not pass the flag at all.
+#[test]
+fn a_default_build_keeps_the_certified_signature_and_bytes() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let plain = directory.path().join("plain.sqlite");
+    let empty = directory.path().join("empty.sqlite");
+    for (output, extra) in [(&plain, None), (&empty, Some(""))] {
+        let mut arguments = vec![
+            "build",
+            "--input",
+            &corpus,
+            "--output",
+            output.to_str().expect("index path"),
+        ];
+        if let Some(value) = extra {
+            arguments.extend(["--chunk-profile", value]);
+        }
+        let built = run(&arguments);
+        assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    }
+
+    let read_signature = |path: &Path| {
+        let db = rusqlite::Connection::open(path).expect("open index");
+        db.query_row("SELECT signature FROM metadata", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .expect("signature")
+    };
+    let plain_signature = read_signature(&plain);
+    assert_eq!(plain_signature, read_signature(&empty));
+    let fields: serde_json::Value =
+        serde_json::from_str(&plain_signature).expect("the signature is JSON");
+    let fingerprint = fields[0].as_str().expect("the fingerprint is first");
+    assert_eq!(
+        plain_signature,
+        sag2_index::signature(fingerprint, 2200, None),
+        "the CLI default is the certified chunking.py layout"
+    );
+    assert!(
+        !plain_signature.contains('+'),
+        "no opt-in suffix on the default: {plain_signature}"
+    );
+    assert_eq!(
+        fs::read(&plain).expect("the default artifact"),
+        fs::read(&empty).expect("the empty-spec artifact"),
+        "an empty --chunk-profile must write the same bytes as no flag"
+    );
+}
+
+/// An unknown token is a usage failure (exit 3) that names the accepted values
+/// and never creates the output.
+#[test]
+fn an_unknown_chunk_profile_is_refused() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let index = directory.path().join("refused.sqlite");
+    let refused = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        index.to_str().expect("index path"),
+        "--chunk-profile",
+        "tables,wat",
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    let message = stderr(&refused);
+    for expected in [
+        "unknown value \"wat\"",
+        "accepted values: tables, formulas, bounded, resources, structured, all",
+    ] {
+        assert!(
+            message.contains(expected),
+            "missing {expected:?} in:\n{message}"
+        );
+    }
+    assert!(
+        !index.exists(),
+        "the usage failure happens before the output is created"
+    );
+}
+
+/// `build --source-dir` writes the contentless layout: `source_files` carries
+/// the provenance, the chunk text is not stored, and `read`/`grep`/`search`
+/// work on the result with the same tree.  Without the flag the build stays
+/// materialised.  The stored tree round-trips through `open_recorded`, and a
+/// missing or non-directory `--source-dir` is refused before the build.
+#[test]
+fn build_with_source_dir_makes_a_contentless_index_the_file_tools_can_read() {
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(&tree).expect("source tree");
+    let body = "Erste Zeile ist hier.\nZweite Zeile ist hier.\n";
+    fs::write(tree.join("doc.md"), body).expect("source file");
+    let input = tree.to_str().expect("tree path");
+    let index = directory.path().join("contentless.sqlite");
+    let path = index.to_str().expect("index path");
+
+    let built = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        path,
+        "--chunk-chars",
+        "40",
+        "--source-dir",
+        input,
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    assert!(
+        stdout(&built).contains("documents:   1"),
+        "{}",
+        stdout(&built)
+    );
+
+    let db = rusqlite::Connection::open(&index).expect("open index");
+    let source_files: i64 = db
+        .query_row("SELECT COUNT(*) FROM source_files", [], |row| row.get(0))
+        .expect("source_files");
+    assert_eq!(source_files, 1);
+    let full_docs: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('chunks') WHERE name='full_doc'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("chunk columns");
+    assert_eq!(
+        full_docs, 0,
+        "the contentless chunks table stores no full_doc"
+    );
+    drop(db);
+
+    let read = run(&[
+        "read",
+        "--index",
+        path,
+        "--path",
+        "doc.md",
+        "--source-dir",
+        input,
+    ]);
+    assert_eq!(read.status.code(), Some(0), "{}", stderr(&read));
+    assert_eq!(stdout(&read), body);
+
+    let grep = run(&[
+        "grep",
+        "--index",
+        path,
+        "--query",
+        "zweite",
+        "--source-dir",
+        input,
+    ]);
+    assert_eq!(grep.status.code(), Some(0), "{}", stderr(&grep));
+    let grep_stdout = stdout(&grep);
+    assert!(grep_stdout.contains("doc.md"), "{grep_stdout}");
+    assert!(grep_stdout.contains("Zweite Zeile"), "{grep_stdout}");
+
+    let searched = run(&[
+        "search",
+        "--index",
+        path,
+        "--query",
+        "zweite",
+        "--source-dir",
+        input,
+        "--with-line-columns",
+        "--json",
+    ]);
+    assert_eq!(searched.status.code(), Some(0), "{}", stderr(&searched));
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&searched).trim()).expect("one JSON object");
+    let hit = &report["hits"][0];
+    assert_eq!(hit["path"], "doc.md");
+    let digest = Sha256::digest(body.as_bytes());
+    let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hit["sha256"], expected);
+    assert_eq!(hit["line"], 2);
+    assert_eq!(hit["column"], 1);
+
+    let opened = sag2::open_recorded(
+        &index,
+        None,
+        sag2::QueryOptions {
+            source_dir: Some(tree.clone()),
+            ..sag2::QueryOptions::default()
+        },
+    )
+    .expect("the stored source dir opens the index");
+    let resolved = fs::canonicalize(&tree).expect("canonical source tree");
+    assert_eq!(opened.source_dir(), Some(resolved.as_path()));
+    assert!(
+        opened
+            .signature()
+            .contains(resolved.to_str().expect("utf-8 tree")),
+        "the signature records the resolved tree: {}",
+        opened.signature()
+    );
+
+    let materialised = directory.path().join("materialised.sqlite");
+    let default = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        materialised.to_str().expect("index path"),
+    ]);
+    assert_eq!(default.status.code(), Some(0), "{}", stderr(&default));
+    let db = rusqlite::Connection::open(&materialised).expect("open index");
+    let has_source_files: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name='source_files'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("sqlite_master");
+    assert_eq!(has_source_files, 0, "a default build stays materialised");
+    drop(db);
+    let opened = sag2::open_recorded(&materialised, None, sag2::QueryOptions::default())
+        .expect("the materialised index opens without a source tree");
+    assert_eq!(opened.source_dir(), None);
+
+    let missing = directory.path().join("missing");
+    let refused = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        directory
+            .path()
+            .join("missing-refused.sqlite")
+            .to_str()
+            .expect("index path"),
+        "--source-dir",
+        missing.to_str().expect("missing path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        stderr(&refused).contains("--source-dir: cannot read"),
+        "{}",
+        stderr(&refused)
+    );
+
+    let not_a_directory = directory.path().join("file.txt");
+    fs::write(&not_a_directory, "not a tree").expect("plain file");
+    let refused = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        directory
+            .path()
+            .join("file-refused.sqlite")
+            .to_str()
+            .expect("index path"),
+        "--source-dir",
+        not_a_directory.to_str().expect("file path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        stderr(&refused).contains("--source-dir needs a directory"),
+        "{}",
+        stderr(&refused)
+    );
+}
