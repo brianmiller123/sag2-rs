@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{counts, payload, secs, Delays, MockServer, Step, JUDGE_RESPONSE, KEY, PATIENCE};
 use sag2::{JudgeError, Transport, TransportKind};
@@ -350,4 +350,53 @@ fn an_unreadable_retry_after_is_not_reported() {
         ),
         "{error:?}"
     );
+}
+
+#[test]
+fn a_total_deadline_stops_the_retries() {
+    // One 503 would be retried after a one-second delay; the budget is shorter
+    // than that, so the loop sleeps what is left and starts no second attempt.
+    let server = MockServer::start();
+    server.push(Step::respond(503, "busy"));
+    let transport = HttpTransport::new(&server.url(), KEY, PATIENCE)
+        .expect("transport")
+        .with_retry_total(Duration::from_millis(300));
+
+    let started = Instant::now();
+    let error = transport
+        .request(&payload())
+        .expect_err("the deadline ends the loop");
+
+    assert!(
+        matches!(error, JudgeError::Deadline { limit } if limit == Duration::from_millis(300)),
+        "{error:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "no attempt starts after the budget is spent"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the deadline did not hang: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn an_exhausted_total_deadline_sends_nothing() {
+    let server = MockServer::start();
+    let transport = HttpTransport::new(&server.url(), KEY, PATIENCE)
+        .expect("transport")
+        .with_retry_total(Duration::ZERO);
+
+    let error = transport
+        .request(&payload())
+        .expect_err("a zero budget expires before the first attempt");
+
+    assert!(
+        matches!(error, JudgeError::Deadline { limit } if limit.is_zero()),
+        "{error:?}"
+    );
+    assert!(server.requests().is_empty());
 }

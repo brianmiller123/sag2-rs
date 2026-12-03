@@ -16,10 +16,16 @@
 //! string inside the payload), and `estimated_input_tokens`.
 
 #[cfg(feature = "tiktoken")]
+use std::cell::RefCell;
+#[cfg(feature = "tiktoken")]
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(feature = "tiktoken")]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+#[cfg(feature = "tiktoken")]
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(feature = "tiktoken")]
+use std::time::Instant;
 
 use crate::Object;
 #[cfg(feature = "tiktoken")]
@@ -168,6 +174,18 @@ pub enum JudgeError {
     /// The caller cancelled the request through the transport's cancel channel
     /// (design §10 P3, decision ①); nothing is in flight any more.
     Cancelled,
+    /// A total deadline expired before another batch, or another attempt of
+    /// one request, could start (SAG-Wiki `models.rs:265`, `:314`).
+    ///
+    /// `BatchedJudge::with_deadline` reports it once the round has run for
+    /// its limit and no further batch may start; batches already in flight
+    /// finish first.  A transport with a retry total reports it once another
+    /// attempt cannot start inside its limit.  Nothing is in flight and
+    /// nothing retried past the limit.
+    Deadline {
+        /// The configured total.
+        limit: Duration,
+    },
     /// A request/response broke the contract (`sag2.py:868-871`, `:887-895`).
     Contract {
         /// The violated rule, in the reference's wording.
@@ -275,6 +293,9 @@ impl std::fmt::Display for JudgeError {
                 write!(formatter, "judge request failed for good: {reason}")
             }
             JudgeError::Cancelled => write!(formatter, "judge request cancelled by the caller"),
+            JudgeError::Deadline { limit } => {
+                write!(formatter, "judge deadline of {limit:?} expired")
+            }
             JudgeError::Contract { detail } => write!(formatter, "{detail}"),
             JudgeError::DataGap { digest } => {
                 write!(formatter, "no recorded judge response for digest {digest}")
@@ -674,18 +695,101 @@ pub struct Usage {
     pub skipped_ids: Vec<i64>,
 }
 
+/// The worker rounds of one concurrent round, so the round's [`Canceller`]
+/// reaches the transport round each worker opened for itself: the transport's
+/// own round is thread-local, and a worker is a different thread.
+#[cfg(feature = "tiktoken")]
+#[derive(Default)]
+struct ConcurrentRound {
+    cancelled: AtomicBool,
+    workers: Mutex<Vec<Canceller>>,
+}
+
+#[cfg(feature = "tiktoken")]
+impl ConcurrentRound {
+    /// Adds one worker's transport handle.  `true` when the round was already
+    /// latched, so the caller must cancel its worker at once.
+    fn register(&self, worker: Canceller) -> bool {
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.cancelled.load(AtomicOrdering::Acquire) {
+            return true;
+        }
+        workers.push(worker);
+        false
+    }
+
+    /// Latches the round and cancels every registered worker's round, including
+    /// one in flight and the delay before its next attempt.
+    fn cancel(&self) {
+        let workers = {
+            let mut workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.cancelled.store(true, AtomicOrdering::Release);
+            std::mem::take(&mut *workers)
+        };
+        for worker in workers {
+            worker();
+        }
+    }
+}
+
+thread_local! {
+    /// The concurrent round open on this thread, as [`Judge::canceller`] opened
+    /// it: [`BatchedJudge::score_owned`]'s workers register into it.
+    #[cfg(feature = "tiktoken")]
+    static CONCURRENT_ROUND: RefCell<Option<Arc<ConcurrentRound>>> = const { RefCell::new(None) };
+}
+
+/// Ends the transport round a worker opened on its own thread, however its
+/// batch ended.
+#[cfg(feature = "tiktoken")]
+struct WorkerRound<'a, T: Transport> {
+    transport: &'a T,
+}
+
+#[cfg(feature = "tiktoken")]
+impl<T: Transport> Drop for WorkerRound<'_, T> {
+    fn drop(&mut self) {
+        self.transport.end_round();
+    }
+}
+
+/// One batch's scored answers and accounting, merged in batch order.
+#[cfg(feature = "tiktoken")]
+struct BatchOutcome {
+    answers: Vec<(String, f64, String)>,
+    detail: BatchDetail,
+}
+
+/// One packed batch: its questions and its estimated input tokens.
+#[cfg(feature = "tiktoken")]
+type Batch = (Vec<(String, Value)>, usize);
+
 /// The reference payload builder (`JevClient.score`, `sag2.py:817-927`).
 ///
 /// It packs candidates into requests under the [`CONTEXT_BUDGET`] and
 /// [`BATCH_BUDGET`] token budgets, then validates each response against the
 /// contract (answer key set, `noul` type, `0.0..=1.0` score).  It does not
 /// retry: a transport's error is returned as it came (design §8.2).
+///
+/// By default the batches of a round are sent one after another, exactly as
+/// the reference does.  [`with_concurrency`](Self::with_concurrency) sends
+/// several at a time and [`with_deadline`](Self::with_deadline) bounds the
+/// round; both keep the answers and the `RoundUsage::batches` order of the
+/// sequential round, so the gate accounting is unchanged.
 #[cfg(feature = "tiktoken")]
 pub struct BatchedJudge<T: Transport> {
     transport: T,
     model: String,
     encoding: Mutex<CoreBPE>,
     oversized: Oversized,
+    concurrency: usize,
+    deadline: Option<Duration>,
 }
 
 #[cfg(feature = "tiktoken")]
@@ -708,12 +812,44 @@ impl<T: Transport> BatchedJudge<T> {
                 tiktoken_rs::o200k_base().expect("the embedded o200k_base asset is valid"),
             ),
             oversized: Oversized::Error,
+            concurrency: 1,
+            deadline: None,
         }
     }
 
     /// Replace the default [`Oversized::Error`] policy.
     pub fn with_oversized(mut self, oversized: Oversized) -> Self {
         self.oversized = oversized;
+        self
+    }
+
+    /// Send up to `concurrency` batches at a time (SAG-Wiki
+    /// `jev_concurrency`, `models.rs:421`).
+    ///
+    /// The round opens up to `concurrency` worker threads for the length of
+    /// its sends and hands each one the next batch, so the window is bounded
+    /// and no thread is left behind.  Answers and [`RoundUsage::batches`] are
+    /// merged in the original batch order, and the counters aggregate exactly
+    /// as the sequential round's do; one batch failing ends the round with the
+    /// error of the earliest batch in that order, once the batches already in
+    /// flight have finished.  The default is `1`, the reference's sequential
+    /// loop, byte for byte.
+    ///
+    /// A `concurrency` of zero is treated as one.
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Stop starting batches once `deadline` has passed since the round began.
+    ///
+    /// SAG-Wiki bounds one request by `retry_total_secs` (`models.rs:265`);
+    /// this bounds the whole round, so a search cannot outlive it.  A batch
+    /// already in flight finishes; the round then fails with
+    /// [`JudgeError::Deadline`] instead of starting another.  Without this
+    /// option the round has no deadline.
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 
@@ -730,6 +866,140 @@ impl<T: Transport> BatchedJudge<T> {
             .expect("the o200k_base tokenizer is not poisoned")
             .encode_ordinary(text)
             .len()
+    }
+
+    /// Sends one constructed batch and validates its response
+    /// (`sag2.py:882-905`, `:887-895`).
+    fn score_batch(
+        &self,
+        state: &str,
+        questions: Vec<(String, Value)>,
+        estimated: usize,
+    ) -> Result<BatchOutcome, JudgeError> {
+        let payload = Payload {
+            model: self.model.clone(),
+            state: state.to_owned(),
+            questions,
+        };
+        let response = self.transport.request(&payload)?;
+        let expected: BTreeSet<&str> = payload
+            .questions
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        let received: BTreeSet<&str> = response
+            .answers
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        if expected != received {
+            return Err(JudgeError::Contract {
+                detail: "Jev answers do not match candidate IDs".to_owned(),
+            });
+        }
+        let mut answers = Vec::with_capacity(response.answers.len());
+        for (key, answer) in &response.answers {
+            if answer.question_type != "noul" {
+                return Err(JudgeError::Contract {
+                    detail: format!("Jev returned an unexpected answer type for {key}"),
+                });
+            }
+            if !(0.0..=1.0).contains(&answer.noul) {
+                return Err(JudgeError::Contract {
+                    detail: "Jev returned an invalid noul score".to_owned(),
+                });
+            }
+            answers.push((key.clone(), answer.noul, response.model.clone()));
+        }
+        Ok(BatchOutcome {
+            answers,
+            detail: BatchDetail {
+                candidate_count: payload.questions.len(),
+                estimated_input_tokens: estimated,
+                request_attempts: response.request_attempts,
+                http_attempts: response.http_attempts.unwrap_or(1),
+                failed_attempts: response.failed_attempts.clone(),
+                input_tokens: response.input_tokens,
+                output_tokens: response.output_tokens,
+                model: response.model.clone(),
+            },
+        })
+    }
+
+    /// Scores `batches` with a window of at most `self.concurrency` in flight.
+    ///
+    /// Workers pull the next unclaimed batch; the results land in the batch's
+    /// own slot, so the merge is in request order whatever the completion
+    /// order.  Once the deadline has passed no worker claims another batch:
+    /// the batch's slot holds [`JudgeError::Deadline`], and the first such
+    /// slot (or the first failed batch before it) ends the round.
+    fn score_batches_concurrently(
+        &self,
+        state: &str,
+        batches: Vec<(Vec<(String, Value)>, usize)>,
+        started: Instant,
+    ) -> Result<Vec<BatchOutcome>, JudgeError> {
+        let count = batches.len();
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let workers = self.concurrency.min(count);
+        let round = CONCURRENT_ROUND.with(|slot| slot.borrow().clone());
+        let next = AtomicUsize::new(0);
+        let queue: Mutex<Vec<Option<Batch>>> = Mutex::new(batches.into_iter().map(Some).collect());
+        let results: Mutex<Vec<Option<Result<BatchOutcome, JudgeError>>>> =
+            Mutex::new((0..count).map(|_| None).collect());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    // A transport round is thread-local, so a worker owns one;
+                    // the concurrent round's handle reaches it through
+                    // `register`.  `WorkerRound` ends it however the batch ends.
+                    let _worker_round = round.as_ref().and_then(|round| {
+                        let canceller = self.transport.canceller()?;
+                        if round.register(Arc::clone(&canceller)) {
+                            canceller();
+                        }
+                        Some(WorkerRound {
+                            transport: &self.transport,
+                        })
+                    });
+                    loop {
+                        let index = next.fetch_add(1, AtomicOrdering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        let result = match self.deadline {
+                            Some(limit) if started.elapsed() >= limit => {
+                                Err(JudgeError::Deadline { limit })
+                            }
+                            _ => {
+                                let batch = queue
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .get_mut(index)
+                                    .and_then(Option::take)
+                                    .expect("each batch is claimed once");
+                                self.score_batch(state, batch.0, batch.1)
+                            }
+                        };
+                        results
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
+                    }
+                });
+            }
+        });
+        let mut results = results
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut outcomes = Vec::with_capacity(count);
+        // The earliest batch in request order decides the round, as the
+        // sequential loop's first failure does.
+        for result in results.drain(..) {
+            outcomes.push(result.expect("every batch was scored exactly once")?);
+        }
+        Ok(outcomes)
     }
 
     /// `sag2.py:820-849`: the state object, serialised once.
@@ -878,10 +1148,31 @@ impl<T: Transport> Judge for BatchedJudge<T> {
     }
 
     fn canceller(&self) -> Option<Canceller> {
-        self.transport.canceller()
+        if self.concurrency <= 1 {
+            return self.transport.canceller();
+        }
+        // The transport's round is thread-local; a worker is another thread,
+        // so the workers open their own and register into this one.  A
+        // transport without a handle keeps the contract: `None`, no round.
+        let transport = self.transport.canceller()?;
+        let round = Arc::new(ConcurrentRound::default());
+        CONCURRENT_ROUND.with(|slot| {
+            debug_assert!(
+                slot.borrow().is_none(),
+                "a concurrent round is already open on this thread"
+            );
+            *slot.borrow_mut() = Some(Arc::clone(&round));
+        });
+        Some(Arc::new(move || {
+            round.cancel();
+            transport();
+        }))
     }
 
     fn end_round(&self) {
+        CONCURRENT_ROUND.with(|slot| {
+            slot.borrow_mut().take();
+        });
         self.transport.end_round()
     }
 
@@ -892,6 +1183,9 @@ impl<T: Transport> Judge for BatchedJudge<T> {
         evidence: &[Candidate],
         context: Option<&SearchContext>,
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
+        // The round's deadline includes the packing below, so a huge candidate
+        // set cannot outlive it before the first send.
+        let started = Instant::now();
         let state = self.state(query, evidence, context);
         let state_tokens = self.token_count(&state) + STATE_OVERHEAD;
         let mut skipped_ids: Vec<i64> = Vec::new();
@@ -933,53 +1227,31 @@ impl<T: Transport> Judge for BatchedJudge<T> {
             batches.push((questions, estimated));
         }
 
+        let outcomes = if self.concurrency <= 1 {
+            let mut outcomes = Vec::with_capacity(batches.len());
+            for (questions, estimated) in batches {
+                if let Some(limit) = self.deadline {
+                    if started.elapsed() >= limit {
+                        return Err(JudgeError::Deadline { limit });
+                    }
+                }
+                outcomes.push(self.score_batch(&state, questions, estimated)?);
+            }
+            outcomes
+        } else {
+            self.score_batches_concurrently(&state, batches, started)?
+        };
+
+        // Merge in batch order: the answers map is keyed by candidate id and
+        // read back in candidate order, and `details` keeps each batch in its
+        // request position, so the accounting is the sequential round's.
         let mut answers: HashMap<String, (f64, String)> = HashMap::new();
-        let mut details: Vec<BatchDetail> = Vec::new();
-        for (questions, estimated) in batches {
-            let payload = Payload {
-                model: self.model.clone(),
-                state: state.clone(),
-                questions,
-            };
-            let response = self.transport.request(&payload)?;
-            let expected: BTreeSet<&str> = payload
-                .questions
-                .iter()
-                .map(|(key, _)| key.as_str())
-                .collect();
-            let received: BTreeSet<&str> = response
-                .answers
-                .iter()
-                .map(|(key, _)| key.as_str())
-                .collect();
-            if expected != received {
-                return Err(JudgeError::Contract {
-                    detail: "Jev answers do not match candidate IDs".to_owned(),
-                });
+        let mut details: Vec<BatchDetail> = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            for (key, score, model) in outcome.answers {
+                answers.insert(key, (score, model));
             }
-            for (key, answer) in &response.answers {
-                if answer.question_type != "noul" {
-                    return Err(JudgeError::Contract {
-                        detail: format!("Jev returned an unexpected answer type for {key}"),
-                    });
-                }
-                if !(0.0..=1.0).contains(&answer.noul) {
-                    return Err(JudgeError::Contract {
-                        detail: "Jev returned an invalid noul score".to_owned(),
-                    });
-                }
-                answers.insert(key.clone(), (answer.noul, response.model.clone()));
-            }
-            details.push(BatchDetail {
-                candidate_count: payload.questions.len(),
-                estimated_input_tokens: estimated,
-                request_attempts: response.request_attempts,
-                http_attempts: response.http_attempts.unwrap_or(1),
-                failed_attempts: response.failed_attempts.clone(),
-                input_tokens: response.input_tokens,
-                output_tokens: response.output_tokens,
-                model: response.model.clone(),
-            });
+            details.push(outcome.detail);
         }
 
         let judgments = candidates.len() - skipped_ids.len();

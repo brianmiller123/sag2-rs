@@ -30,6 +30,10 @@ const LIMITED_STATUSES: [u16; 6] = [408, 429, 500, 502, 503, 504];
 const LIMITED_RETRIES: u32 = 3;
 /// The longest backoff delay (`min(30, ...)`).
 const LONGEST_DELAY: Duration = Duration::from_secs(30);
+/// The whole request's retry budget by default: ten minutes, SAG-Wiki's
+/// `retry_total_secs` default (`protocol/src/runtime.rs:83`).  Past it no
+/// attempt starts, so one request cannot retry for ever.
+pub(crate) const DEFAULT_RETRY_TOTAL: Duration = Duration::from_secs(600);
 /// The redirects one attempt may run into, the reference session's
 /// `max_redirects`: the tenth of them ends the request.
 const MAX_REDIRECTS: usize = 10;
@@ -112,11 +116,19 @@ pub struct AttemptRecord {
 /// A [`Transport`] that posts to a JEV endpoint over HTTP with the retry
 /// loop of the reference (`sag2.py:782-815`); the crate's documentation has
 /// the matrix.
+///
+/// One request, including every retry and every delay between them, is
+/// bounded by ten minutes, SAG-Wiki's `retry_total_secs` default;
+/// [`HttpTransport::with_retry_total`] changes it.  Past it no attempt starts
+/// and the request ends with [`JudgeError::Deadline`], so a 499 that never
+/// stops counts as one bounded failure instead of an endless loop.
 pub struct HttpTransport {
     endpoint: String,
     api_key: String,
     authorization: HeaderValue,
     timeout: Duration,
+    /// The whole request's retry budget, attempts and delays together.
+    retry_total: Duration,
     /// The channel requests listen to, read afresh at every attempt and
     /// delay: [`HttpTransport::with_cancel`] may replace it after an engine
     /// was already built with the previous one.
@@ -304,10 +316,28 @@ impl HttpTransport {
             api_key: api_key.to_owned(),
             authorization,
             timeout,
+            retry_total: DEFAULT_RETRY_TOTAL,
             cancel: Arc::new(RwLock::new(Cancel::new())),
             sleeper: None,
             engine: Mutex::new(None),
         })
+    }
+
+    /// Bounds one request, retries and delays together, by `retry_total`
+    /// (SAG-Wiki `retry_total_secs`, `models.rs:265`).
+    ///
+    /// The budget starts with the request's first attempt.  Once it has
+    /// passed, no further attempt starts and the request ends with
+    /// [`JudgeError::Deadline`]; an attempt in flight is not interrupted, but
+    /// its own timeout is clamped to what is left.  A delay is shortened to
+    /// the remaining budget, and the cancellation channel still ends it
+    /// early.  A zero budget expires before the first attempt, so nothing is
+    /// sent.
+    pub fn with_retry_total(self, retry_total: Duration) -> Self {
+        Self {
+            retry_total,
+            ..self
+        }
     }
 
     /// Lets `cancel` stop this transport's requests, including one already in
@@ -392,13 +422,24 @@ impl HttpTransport {
         let mut failures = Object::new();
         let (mut attempt, mut limited_retries) = (0, 0);
         let mut round = round_latches();
+        // SAG-Wiki `models.rs:265`: the budget covers every attempt and every
+        // delay of this request together.
+        let deadline = Instant::now();
         loop {
+            let remaining = self.retry_total.saturating_sub(deadline.elapsed());
+            if remaining.is_zero() {
+                return Err(JudgeError::Deadline {
+                    limit: self.retry_total,
+                });
+            }
             attempt += 1;
             let started = Instant::now();
-            let reply =
-                engine
-                    .runtime
-                    .block_on(self.send(&engine.client, body.clone(), &mut round))?;
+            let reply = engine.runtime.block_on(self.send(
+                &engine.client,
+                body.clone(),
+                &mut round,
+                remaining,
+            ))?;
             if let Some(observer) = observer.as_mut() {
                 observer(AttemptRecord {
                     attempt,
@@ -462,6 +503,13 @@ impl HttpTransport {
                 }
             }
             let delay = backoff(attempt);
+            let remaining = self.retry_total.saturating_sub(deadline.elapsed());
+            if remaining.is_zero() {
+                return Err(JudgeError::Deadline {
+                    limit: self.retry_total,
+                });
+            }
+            let delay = delay.min(remaining);
             log::warn!(
                 "Jev request failed ({}); retry in {}s; no successful response counted",
                 Value::Object(failures.clone()),
@@ -522,11 +570,15 @@ impl HttpTransport {
         client: &Client,
         body: Bytes,
         round: &mut watch::Receiver<()>,
+        remaining: Duration,
     ) -> Result<Reply, JudgeError> {
         let request = client
             .post(&self.endpoint)
             .header(CONTENT_TYPE, "application/json")
             .header(AUTHORIZATION, self.authorization.clone())
+            // SAG-Wiki `models.rs:267`: an attempt cannot outlive the
+            // request's budget either.
+            .timeout(self.timeout.min(remaining))
             .body(body)
             .build()
             .expect("`new` validated the endpoint and the API key");
@@ -641,6 +693,7 @@ impl fmt::Debug for HttpTransport {
             .field("endpoint", &self.endpoint)
             .field("api_key", &"<REDACTED>")
             .field("timeout", &self.timeout)
+            .field("retry_total", &self.retry_total)
             .field("cancel", &self.current_cancel())
             .field(
                 "sleeper",
