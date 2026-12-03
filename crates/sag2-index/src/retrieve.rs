@@ -46,6 +46,36 @@ const CHUNKS_CONTENTLESS_SQL: &str =
 const CHUNK_DOCUMENTS_SQL: &str =
     "SELECT id,document_id FROM chunks WHERE id IN (SELECT value FROM json_each(?))";
 
+/// The distinct-document count behind [`FILES_PAGE_SQL`].
+///
+/// `chunk_fts` is contentless, so `document_id` comes from the `chunks` join;
+/// `COUNT(DISTINCT …)` is the number of files the expression matches, which is
+/// the page count's numerator.
+pub(crate) const FILES_TOTAL_SQL: &str =
+    "SELECT COUNT(DISTINCT c.document_id) FROM chunk_fts JOIN chunks c ON c.id=chunk_fts.rowid \
+     WHERE chunk_fts MATCH ? AND chunk_fts.rowid NOT IN (SELECT value FROM json_each(?))";
+
+/// The paged per-file ranking: one row per document, its best chunk by
+/// `(score, id)`, ordered by `(score, id)`.
+///
+/// The `ranked` window runs over every matching chunk (the `matched` CTE is
+/// materialised), so a page row's score is that document's best chunk's raw
+/// `sag_bm25` value with the base statistics blob — never an aggregate.  The
+/// scored expression is the caller's, so a document's best chunk is the same
+/// one the unscoped ranking puts first among that document's chunks.
+pub(crate) const FILES_PAGE_SQL: &str = concat!(
+    "WITH matched AS MATERIALIZED (",
+    "SELECT c.id AS id,c.document_id AS document_id,sag_bm25(chunk_fts,?,2,2,1) AS score ",
+    "FROM chunk_fts JOIN chunks c ON c.id=chunk_fts.rowid ",
+    "WHERE chunk_fts MATCH ? AND chunk_fts.rowid NOT IN (SELECT value FROM json_each(?))",
+    "), ranked AS (",
+    "SELECT id,score,row_number() OVER (PARTITION BY document_id ORDER BY score,id) AS position ",
+    "FROM matched",
+    "), top_hits AS MATERIALIZED (",
+    "SELECT id,score FROM ranked WHERE position=1 ORDER BY score,id LIMIT ? OFFSET ?",
+    ") SELECT id,score FROM top_hits ORDER BY score,id"
+);
+
 /// A retrieved chunk with its BM25 score (`sag2.py:525-532`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
@@ -116,6 +146,23 @@ pub struct Retrieval {
     pub pruning: PruningDecision,
 }
 
+/// Where a per-file page sits in the result set (`W/core/src/store.rs:2645-2702`).
+///
+/// `page` is 1-based and clamped to the last page, so a caller that walks
+/// `1..=pages` never asks for an empty page after the first; an expression
+/// with no matching document reports `total = 0`, `page = 1`.  `page_size` is
+/// the effective size: the requested size, at least one, because a `LIMIT 0`
+/// page would be empty for every input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchPagination {
+    /// The number of distinct documents the expression matches in scope.
+    pub total: usize,
+    /// The effective 1-based page.
+    pub page: usize,
+    /// The effective page size.
+    pub page_size: usize,
+}
+
 /// Everything one retrieval pass sends to the ranking query, built once.
 ///
 /// `retrieve_expansion` ranks one expression per hop with up to twenty terms,
@@ -136,9 +183,7 @@ pub(crate) struct RankRequest {
 impl RankRequest {
     pub(crate) fn new(expression: &str, excluded: &BTreeSet<i64>, limit: usize) -> Self {
         let excluded: Arc<[i64]> = excluded.iter().copied().collect::<Vec<i64>>().into();
-        let excluded_json = compact_json(&Value::Array(
-            excluded.iter().copied().map(Value::Int).collect(),
-        ));
+        let excluded_json = id_set_json(excluded.as_ref());
         RankRequest {
             expression: Arc::from(expression),
             excluded,
@@ -171,6 +216,14 @@ pub(crate) struct RankKey {
     excluded: Arc<[i64]>,
     limit: usize,
     term: Option<Arc<str>>,
+}
+
+/// `compact_json` of an ascending id list, the `json_each(?)` parameter shape.
+///
+/// The excluded set and the scope id list are both passed to SQLite this way:
+/// the function keeps the two call sites byte-identical in their encoding.
+pub(crate) fn id_set_json(ids: &[i64]) -> String {
+    compact_json(&Value::Array(ids.iter().copied().map(Value::Int).collect()))
 }
 
 /// A failure of the read path.

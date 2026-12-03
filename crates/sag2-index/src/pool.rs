@@ -31,16 +31,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sag2_core::quote_term;
 
 use crate::cache::QueryCache;
 use crate::open::{refuse_wal, IndexIdentity, OpenError};
 use crate::py312;
 use crate::retrieve::{
-    decode_idfs, pruned_sql, quoted_phrases, rank_rows, run_query, top_idf_indices, Hit,
+    decode_idfs, pruned_sql, quoted_phrases, rank_rows, run_query, sql_limit, top_idf_indices, Hit,
     Materializer, PruningDecision, QueryError, RankKey, RankRequest, RankedRow, Retrieval,
-    BASE_SQL, SAG_STATS_SQL,
+    SearchPagination, BASE_SQL, FILES_PAGE_SQL, FILES_TOTAL_SQL, SAG_STATS_SQL,
 };
 
 /// `sag2.py:35` `QUERY_WORKERS`.
@@ -822,6 +822,57 @@ impl Session<'_> {
         rank_rows(&self.reader.db, &ranked.rows)
     }
 
+    /// One page of the per-file ranking, with the distinct-document count.
+    ///
+    /// The count runs first so an empty match set returns without computing the
+    /// expression's statistics blob.  `page` and `page_size` are clamped to
+    /// their effective values ([`SearchPagination`]), and the page query is the
+    /// `(score, id)` window over the whole match set, so the offset selects
+    /// exactly the documents the unpaged ranking would place there.
+    pub(crate) fn search_files_page(
+        &mut self,
+        expression: &str,
+        excluded_json: &str,
+        page: usize,
+        page_size: usize,
+    ) -> Result<(Vec<Hit>, SearchPagination), QueryError> {
+        let total: i64 = self.reader.db.query_row(
+            FILES_TOTAL_SQL,
+            params![expression, excluded_json],
+            |row| row.get(0),
+        )?;
+        let total = usize::try_from(total).unwrap_or(usize::MAX);
+        let page_size = page_size.max(1);
+        let pages = total.div_ceil(page_size).max(1);
+        let page = page.max(1).min(pages);
+        let pagination = SearchPagination {
+            total,
+            page,
+            page_size,
+        };
+        if total == 0 {
+            return Ok((Vec::new(), pagination));
+        }
+        let generation = self.shared.generation();
+        let stats = self.shared.stats(expression, &self.reader.db, generation)?;
+        let offset = i64::try_from((page - 1).saturating_mul(page_size)).unwrap_or(i64::MAX);
+        let mut statement = self.reader.db.prepare_cached(FILES_PAGE_SQL)?;
+        let mut rows = statement.query(params![
+            stats.as_slice(),
+            expression,
+            excluded_json,
+            sql_limit(page_size),
+            offset
+        ])?;
+        let mut ranked: Vec<(i64, f64)> = Vec::with_capacity(page_size);
+        while let Some(row) = rows.next()? {
+            ranked.push((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?));
+        }
+        drop(rows);
+        let hits = self.materializer.materialize(&self.reader.db, &ranked)?;
+        Ok((hits, pagination))
+    }
+
     /// Materialise an explicit ranked list: the `retrieve_expansion` interleave
     /// selects rows from several per-term rankings and reads their bodies once.
     pub(crate) fn materialize(&mut self, ranked: &[(i64, f64)]) -> Result<Vec<Hit>, QueryError> {
@@ -1028,6 +1079,18 @@ impl QueryPool {
         request: &RankRequest,
     ) -> Result<Retrieval, QueryError> {
         self.session()?.retrieve_with_decision(request)
+    }
+
+    /// [`Session::search_files_page`] on a fresh session.
+    pub(crate) fn search_files_page(
+        &self,
+        expression: &str,
+        excluded_json: &str,
+        page: usize,
+        page_size: usize,
+    ) -> Result<(Vec<Hit>, SearchPagination), QueryError> {
+        self.session()?
+            .search_files_page(expression, excluded_json, page, page_size)
     }
 
     /// [`Session::retrieve_rows`] on a fresh session (`#[cfg(test)]`).

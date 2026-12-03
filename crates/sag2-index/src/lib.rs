@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::retrieve::RankRequest;
+use crate::retrieve::{id_set_json, RankRequest};
 
 pub use build::{
     build_with, BuildControl, BuildError, BuildHandle, BuildProgress, BuildStage, Document,
@@ -46,7 +46,9 @@ pub use open::{
 };
 pub use pool::{register_rank, QueryOptions, QUERY_CACHE_ENTRIES, QUERY_WORKERS};
 pub use py312::sum as py312_sum;
-pub use retrieve::{Hit, PruningDecision, QueryError, Retrieval, BASE_SQL, SAG_STATS_SQL};
+pub use retrieve::{
+    Hit, PruningDecision, QueryError, Retrieval, SearchPagination, BASE_SQL, SAG_STATS_SQL,
+};
 pub use sag2_core::{
     AnalysisError, ChunkError, DictionaryAnalysis, Language, Profile, QueryMode,
     DEFAULT_CHUNK_CHARS, MIN_CHUNK_CHARS,
@@ -445,6 +447,56 @@ impl CorpusIndex {
     ) -> Result<Retrieval, QueryError> {
         let request = RankRequest::new(expression, excluded, limit);
         self.pool.retrieve_with_decision(&request)
+    }
+
+    /// One page of a per-file ranking: the best chunk of each document.
+    ///
+    /// This is the product shape a file list needs (`W/core/src/store.rs:2645`):
+    /// the expression is scored once over the whole match set, the rows are
+    /// partitioned by `document_id` and reduced to the best chunk by
+    /// `(score, id)`, and that list is ordered by `(score, id)` and paged.  A
+    /// page row's `score` is its document's best chunk's raw `sag_bm25` value
+    /// with the base statistics blob — no per-document aggregation — so the
+    /// scores are the same numbers the chunk ranking produces and ties keep
+    /// ascending chunk id order.
+    ///
+    /// [`SearchPagination::total`] counts the distinct documents that match the
+    /// expression (independently of the page), and `page` is clamped to
+    /// `1..=ceil(total / page_size)`; `page_size` is clamped to at least one.
+    /// An empty expression has no rows (`total = 0`, `page = 1`) without
+    /// reaching SQLite, which rejects an empty FTS5 expression.
+    ///
+    /// # Stale sources
+    ///
+    /// The bodies come from the same materialiser as
+    /// [`retrieve`](Self::retrieve), so the contentless mode's policy is the
+    /// one this entry point documents and keeps: a source file that is missing,
+    /// unreadable or no longer hashes to `source_files.sha256` fails the call
+    /// with the typed [`QueryError::SourceIo`], [`QueryError::SourcePath`] or
+    /// [`QueryError::SourceChanged`] rather than silently dropping the row and
+    /// narrowing `total`.  `total` therefore always counts the index's
+    /// documents, never a page that a stale file happened to thin.
+    pub fn search_files_page(
+        &self,
+        expression: &str,
+        excluded: &BTreeSet<i64>,
+        page: usize,
+        page_size: usize,
+    ) -> Result<(Vec<Hit>, SearchPagination), QueryError> {
+        if expression.is_empty() {
+            return Ok((
+                Vec::new(),
+                SearchPagination {
+                    total: 0,
+                    page: 1,
+                    page_size: page_size.max(1),
+                },
+            ));
+        }
+        let excluded: Arc<[i64]> = excluded.iter().copied().collect::<Vec<i64>>().into();
+        let excluded_json = id_set_json(excluded.as_ref());
+        self.pool
+            .search_files_page(expression, &excluded_json, page, page_size)
     }
 }
 
