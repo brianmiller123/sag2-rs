@@ -485,6 +485,16 @@ fn question_count_rejection(error: &JudgeError) -> bool {
 /// plus the rejected send, so [`BatchDetail`] still counts the requests the
 /// logical batch cost.
 ///
+/// The matcher is deliberately wider than the design's "HTTP 400/413/422 plus
+/// a message phrase": this transport discards the response body, so a bare
+/// status of one of those codes also starts a bisection
+/// ([`question_count_rejection`]'s status arm).  An unrelated 400/413/422 on a
+/// multi-question batch is therefore retried as two halves before the same
+/// error surfaces.  That cost is bounded: the split ends at one question (a
+/// lone rejected question returns the provider error), and a batch of `n`
+/// questions costs at most `2n - 1` requests — every internal send plus every
+/// single-question leaf.
+///
 /// Opt-in: wrap a live transport only.  A replay or journal transport records
 /// one request per payload and must keep that contract; bisecting it would
 /// invent requests the journal does not hold.
