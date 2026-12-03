@@ -1609,6 +1609,7 @@ name = "sag2"
 version = "0.2.0"
 dependencies = [
  "futures-core",
+ "glob",
  "log",
  "sag2-core",
  "sag2-index",
@@ -1704,6 +1705,15 @@ version = "0.2.0"
 dependencies = [
  "rusqlite",
  "sag2-rank-sys",
+]
+
+[[package]]
+name = "sag2-mcp"
+version = "0.2.0"
+dependencies = [
+ "sag2",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

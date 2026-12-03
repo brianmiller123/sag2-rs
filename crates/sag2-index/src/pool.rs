@@ -41,7 +41,8 @@ use crate::retrieve::{
     decode_idfs, pruned_sql, quoted_phrases, rank_rows, run_query, scoped_base_sql,
     scoped_files_page_sql, scoped_files_total_sql, scoped_pruned_sql, sql_limit, top_idf_indices,
     Hit, Materializer, PruningDecision, QueryError, RankKey, RankRequest, RankedRow, Retrieval,
-    SearchPagination, BASE_SQL, FILES_PAGE_SQL, FILES_TOTAL_SQL, SAG_STATS_SQL,
+    SearchPagination, SourceFile, BASE_SQL, FILES_PAGE_SQL, FILES_TOTAL_SQL, SAG_STATS_SQL,
+    SOURCE_FILE_ROWS_SQL,
 };
 
 /// `sag2.py:35` `QUERY_WORKERS`.
@@ -1079,6 +1080,32 @@ impl Session<'_> {
                 None => full_doc,
             },
         ))
+    }
+
+    /// The path map a file tool enumerates: every stored identity, in stable
+    /// `path` order (`S7-5`).
+    ///
+    /// A materialised build drops `source_files`, so its absence is the typed
+    /// [`QueryError::ScopeUnsupported`] — a file tool has nothing to read.
+    pub(crate) fn indexed_files(&mut self) -> Result<Vec<SourceFile>, QueryError> {
+        let has_table: bool =
+            self.reader
+                .db
+                .query_row(crate::scope::SOURCE_FILES_TABLE_SQL, [], |row| row.get(0))?;
+        if !has_table {
+            return Err(QueryError::ScopeUnsupported);
+        }
+        let mut statement = self.reader.db.prepare_cached(SOURCE_FILE_ROWS_SQL)?;
+        let mut rows = statement.query([])?;
+        let mut files = Vec::new();
+        while let Some(row) = rows.next()? {
+            files.push(SourceFile {
+                document_id: row.get(0)?,
+                path: row.get(1)?,
+                version: row.get(2)?,
+            });
+        }
+        Ok(files)
     }
 
     /// Materialise an explicit ranked list: the `retrieve_expansion` interleave

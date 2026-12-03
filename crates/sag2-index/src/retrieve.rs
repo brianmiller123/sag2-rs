@@ -105,6 +105,28 @@ pub struct SourceDocument {
     pub content: String,
 }
 
+/// One row of a contentless index's `source_files` path map.
+///
+/// This is the identity a file tool resolves a path against (`S7-5`): the
+/// document id the index assigned, the stored relative path, and the
+/// `source_files.sha256` under which the build recorded the bytes.  It is the
+/// [`SourceDocument`] identity without the body read, so a tool can enumerate
+/// the indexed files without opening any of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    /// The document id the builder assigned.
+    pub document_id: i64,
+    /// `source_files.path`: the relative path the builder stored.
+    pub path: String,
+    /// `source_files.sha256`: the lowercase hex digest of the file's bytes at
+    /// build time.
+    pub version: String,
+}
+
+/// The path map projection behind [`SourceFile`], in stable file order.
+pub(crate) const SOURCE_FILE_ROWS_SQL: &str =
+    "SELECT document_id, path, sha256 FROM source_files ORDER BY path";
+
 /// A retrieved chunk with its BM25 score (`sag2.py:525-532`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {

@@ -51,8 +51,8 @@ pub use open::{
 pub use pool::{register_rank, QueryOptions, QUERY_CACHE_ENTRIES, QUERY_WORKERS};
 pub use py312::sum as py312_sum;
 pub use retrieve::{
-    Hit, PruningDecision, QueryError, Retrieval, SearchPagination, SourceDocument, BASE_SQL,
-    SAG_STATS_SQL,
+    Hit, PruningDecision, QueryError, Retrieval, SearchPagination, SourceDocument, SourceFile,
+    BASE_SQL, SAG_STATS_SQL,
 };
 pub use sag2_core::{
     AnalysisError, ChunkError, ChunkProfile, DictionaryAnalysis, Language, Profile, QueryMode,
@@ -628,6 +628,43 @@ impl CorpusIndex {
         document_id: i64,
     ) -> Result<Option<(String, String)>, QueryError> {
         self.pool.session()?.source_identity(document_id)
+    }
+
+    /// Every document's stored `(document_id, path, sha256)` identity, in
+    /// stable `path` order (`S7-5`).
+    ///
+    /// This is the file set a `read`/`grep`/`list` tool may surface: the
+    /// enumeration comes from `source_files`, so a file the index does not
+    /// contain can never be returned.  A materialised index stores no path map
+    /// and answers [`QueryError::ScopeUnsupported`].
+    pub fn source_files(&self) -> Result<Vec<SourceFile>, QueryError> {
+        self.pool.session()?.indexed_files()
+    }
+
+    /// The stored identities selected by `paths`, preserving [`source_files`]'s
+    /// order (`S7-5`).
+    ///
+    /// Each entry is a file or a directory prefix, with the same rules
+    /// [`resolve_scope`](Self::resolve_scope) documents.  An empty `paths` (or
+    /// a value that selects every document) is every stored file, not `None`:
+    /// a tool that must name the exact file it read cannot treat "covers all"
+    /// as "no answer".  A path that matches no stored file yields an empty
+    /// list, which the caller turns into its own refusal.
+    pub fn source_files_matching(&self, paths: &[String]) -> Result<Vec<SourceFile>, QueryError> {
+        let files = self.source_files()?;
+        if paths.is_empty() {
+            return Ok(files);
+        }
+        let key = scope::ScopeKey::new(paths, &[], self.source_dir.as_deref());
+        Ok(files
+            .into_iter()
+            .filter(|file| {
+                let stored = file.path.replace('\\', "/");
+                key.paths()
+                    .iter()
+                    .any(|scope| scope::path_matches(&stored, scope, self.source_dir.as_deref()))
+            })
+            .collect())
     }
 }
 
