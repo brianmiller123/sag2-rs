@@ -533,8 +533,10 @@ the relative path and sha256, so the file-facing surface — `read`, `grep`, `li
 works on the result when the same tree is passed as their `--source-dir`.  `<dir>`
 must exist at build time; a JSONL row must name a `path`, and a directory `--input`
 uses the relative paths below it, so the usual command is
-`build --input <tree> --output <index> --source-dir <tree>`.  Without the flag the
-build is materialised exactly as before.
+`build --input <tree> --output <index> --source-dir <tree>`.  It cannot be
+combined with `--incremental`, which supplies `--input` as the tree itself: the
+combination is refused instead of silently ignoring `--source-dir`.  Without the
+flag the build is materialised exactly as before.
 
 `--incremental` builds the opt-in incremental layout for a directory `--input`:
 the contentless `source_files` path map plus `chunk_fts` created with
