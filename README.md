@@ -540,10 +540,14 @@ build is materialised exactly as before.
 the contentless `source_files` path map plus `chunk_fts` created with
 `contentless_delete=1`, so `update` can patch one document at a time.  The
 stored signature is the one a default build of the same tree writes, so both
-layouts answer the same queries and a reuse decision does not care which built
-the file; a default (materialised) build is byte-for-byte unchanged, and the
-flag is refused for a JSONL input, for `--walk-policy` and for `--skip-invalid`
-(the update re-walks the tree unfiltered and needs every file readable).
+layouts answer the same queries; because the signature cannot see the FTS5
+options, `--incremental` inspects the stored DDL: a contentless index whose
+`chunk_fts` lacks `contentless_delete=1` is rebuilt in place (`rebuilt:
+IncrementalSchema`), which is how an artifact built without the flag becomes
+updatable.  A default (materialised) build is byte-for-byte unchanged, and the
+flag is refused for a JSONL input, for an explicit `--source-dir` (the tree is
+`--input`), for `--walk-policy` and for `--skip-invalid` (the update re-walks
+the tree unfiltered and needs every file readable).
 `update --index <index> --input <dir>` reads every file below the tree,
 compares its `relpath\0sha256` set with `source_files`, deletes a vanished
 path's FTS rows first (through its `chunks.id` rows, then `chunks` and

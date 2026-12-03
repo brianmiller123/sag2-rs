@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, Transaction};
 use sag2_core::{
     chunk_document_with, diversity_tokens, tokenize_with_segmenter, utf16_length, AnalysisError,
     ChunkError, ChunkProfile, DictionaryAnalysis, Profile,
@@ -26,9 +26,9 @@ use sag2_json::{compact_json, Object, Value};
 use sha2::{Digest, Sha256};
 
 use crate::open::{
-    check_versions, chunks_layout, hot_journal_beside, inspect, ownership, refuse_wal,
-    wal_beside_message, wal_mode_message, ChunksLayout, IndexOptions, OpenError, Ownership,
-    RuntimeVersions,
+    check_versions, chunks_layout, has_contentless_delete, hot_journal_beside, inspect, ownership,
+    refuse_wal, wal_beside_message, wal_mode_message, ChunksLayout, IndexOptions, OpenError,
+    Ownership, RuntimeVersions,
 };
 use crate::signature::signature_with;
 use crate::statistics::Statistics;
@@ -1336,20 +1336,10 @@ pub fn update_from_directory(
         [],
         |row| row.get(0),
     )?;
-    let fts_statement: Option<String> = db
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunk_fts'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let deletable = fts_statement.is_some_and(|statement| {
-        statement
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .collect::<String>()
-            .contains("contentless_delete=1")
-    });
+    let deletable = existing
+        .chunk_fts_sql
+        .as_deref()
+        .is_some_and(has_contentless_delete);
     if !has_source_files || !deletable {
         return Err(BuildError::NotIncremental);
     }
