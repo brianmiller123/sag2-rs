@@ -167,3 +167,13 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
   for limit 10/50/100 (88-94% win), but the memo body is 26 KB/132 KB/263 KB per entry and the cache holds
   2048 entries -> 51/257/514 MiB, no explicit global bound; absolute saving 0.03-0.16 ms.
   No code shipped; contentless would be excluded anyway. Evidence recorded here; no commit.
+
+## Acceptance (2026-12-03)
+- Final code head `3108cab`; docs head `c4fe8e5`; 98 commits from `680eece`.
+- Gates: A 221/221; B 0 failures; C 85/85 (242/242 payloads, 242/242 digests); D 0 failures.
+- QC: `qc` -> fixed/Approved; `qc2`/`qc3` Approve (suggestions fixed); `qc4` Request Changes -> fixed;
+  `qc5` Approve (suggestions fixed). No open Critical/Warning.
+- PM Acceptance: **Pass with recorded residuals** (`review/pm-acceptance.md`).
+- B14 was found missing by the changelog audit and delivered (`4f63152` + QC5 fixes); B17 is a recorded
+  decision (no service requirement); B18 measured and not adopted (51-514 MiB vs 0.03-0.16 ms).
+- Delivery local only, merge-ready branch, no push; all worktrees clean; machine powered off.

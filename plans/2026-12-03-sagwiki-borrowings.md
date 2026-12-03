@@ -4,7 +4,7 @@
 > Execute on the assigned worktree only; never in the primary checkout.
 
 **Plan id:** `sagwiki-borrowings`
-**Status:** in progress (started 2026-12-03)
+**Status:** done (2026-12-03; final head `c4fe8e5`, code head `3108cab`; PM Acceptance **Pass with recorded residuals** — `plans/sdd/sagwiki-borrowings/review/pm-acceptance.md`)
 **Source:** `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (register A/B; slices 1–7 for detail; `pm-acceptance.md` for the spot-checks)
 **Design authority:** `SAG2-Rust-移植设计.md`
 **Reference (read-only, never modified):** `SAG-Benchmark/sag2` @ `bb7f827`
@@ -120,11 +120,11 @@ Effort is agent-oriented (S/M/L). State: pending / in progress / complete / reco
 
 ## Done criteria
 
-- [ ] All batch-1/2/3 tasks complete or recorded with evidence; B17 decision recorded; C/D untouched as defaults.
-- [ ] Gates A–D green on the final integration head (sibling layout, `--reference`).
-- [ ] One QC review per merged batch; findings fixed or dispositioned; PM acceptance report at `plans/sdd/sagwiki-borrowings/review/pm-acceptance.md`.
-- [ ] `CHANGELOG.md` entries for the delivered features/decisions; README updates where the task says so.
-- [ ] Every worktree clean; no running jobs; machine powered off.
+- [x] All batch-1/2/3 tasks complete or recorded with evidence; B17 decision recorded; C/D untouched as defaults.
+- [x] Gates A–D green on the final integration head (A 221/221, B 0, C 85/85 with 242/242, D 0).
+- [x] One QC review per merged batch; findings fixed or dispositioned; PM acceptance report at `plans/sdd/sagwiki-borrowings/review/pm-acceptance.md`.
+- [x] `CHANGELOG.md` entries for the delivered features/decisions; README updates where the task says so.
+- [x] Every worktree clean; no running jobs; machine powered off.
 
 ## Progress log
 
