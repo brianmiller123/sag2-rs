@@ -3,8 +3,14 @@
 //! ```text
 //! sag2-cli build --input <jsonl|dir> --output <index> [--profile <id>]
 //!                [--dict-dir <path>] [--chunk-chars <n>] [--index-workers <n>]
-//!                [--force] [--swap]
+//!                [--force] [--swap] [--walk-policy] [--skip-invalid]
 //! ```
+//!
+//! `--skip-invalid` is the opt-in per-file failure isolation for a directory
+//! input: a file that cannot be read or decoded as UTF-8 is reported on
+//! stderr, left out of the corpus and recorded in the fingerprint, and the
+//! rest is indexed.  Without it the first such file fails the build (exit 3).
+//! The exit status is still 0 only when the index committed.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -17,7 +23,7 @@ use crate::options;
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-[--index-workers <n>] [--force] [--swap] [--walk-policy]\n\n\
+[--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 16.  It \
 changes build throughput only, never the inserted rows.  --force lets the build add \
 the sag2 tables to an existing SQLite database that is not a sag2 index (a mistyped \
@@ -32,7 +38,12 @@ left in place.  --walk-policy applies the directory-input selector to a director
 --input: dot-directories are skipped at any depth, only known Markdown/text/code/\
 config extensions are kept, and .gitignore/.sagignore files apply without a .git \
 directory, with an unreadable or malformed rule file failing the build.  It is \
-refused for a JSONL --input; without it the walker is unchanged.";
+refused for a JSONL --input; without it the walker is unchanged.  --skip-invalid \
+also applies to a directory --input: a file that cannot be read or is not valid \
+UTF-8 is reported on stderr with a count, left out of the corpus and recorded in \
+the fingerprint, and the remaining files are indexed.  Without it the first such \
+file fails the build.  It is refused for a JSONL --input, and an empty or \
+otherwise invalid document still fails the build.";
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.
@@ -46,6 +57,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut force = false;
     let mut swap = false;
     let mut walk_policy = false;
+    let mut skip_invalid = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -105,6 +117,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             "--force" => force = true,
             "--swap" => swap = true,
             "--walk-policy" => walk_policy = true,
+            "--skip-invalid" => skip_invalid = true,
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -117,9 +130,28 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             input.display()
         ));
     }
+    if skip_invalid && input.is_file() {
+        return Err(format!(
+            "--skip-invalid needs a directory --input; {} is not a directory\n{USAGE}",
+            input.display()
+        ));
+    }
 
     let policy = walk_policy.then(sag2_index::walk::WalkPolicy::text);
-    let corpus = Corpus::load_with(&input, policy.as_ref())?;
+    let corpus = if skip_invalid {
+        Corpus::load_skipping(&input, policy.as_ref())?
+    } else {
+        Corpus::load_with(&input, policy.as_ref())?
+    };
+    // The issue report goes to stderr before the build: the build result then
+    // determines the exit status (0 only when the transaction committed), and
+    // a build failure still leaves the skipped inputs visible above its error.
+    for issue in &corpus.issues {
+        eprintln!("warning: skipped {issue}");
+    }
+    if !corpus.issues.is_empty() {
+        eprintln!("warning: {} input file(s) skipped", corpus.issues.len());
+    }
     let documents = corpus.documents();
     let options = IndexOptions {
         chunk_chars,

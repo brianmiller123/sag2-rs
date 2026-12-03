@@ -225,6 +225,71 @@ pub enum BuildStage {
     Committed,
 }
 
+/// One input file a tolerant build or corpus load could not read or decode.
+///
+/// [`build_tolerant`] and the CLI's `--skip-invalid` directory load record
+/// these and keep going instead of failing the whole batch; the fail-fast
+/// [`build`] returns the same failure as a [`BuildError`] instead.  `path` is
+/// the corpus row's path — relative to the source directory, the value
+/// `source_files.path` would carry if the row were indexed — and `reason` says
+/// why it was skipped.
+#[derive(Debug)]
+pub struct BuildIssue {
+    /// The corpus row's path, relative to the source directory.
+    pub path: PathBuf,
+    /// Why the file was skipped.
+    pub reason: BuildIssueReason,
+}
+
+impl std::fmt::Display for BuildIssue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.path.display(), self.reason)
+    }
+}
+
+/// Why a tolerant build or corpus load skipped one input.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BuildIssueReason {
+    /// The file could not be read.
+    Unreadable(std::io::Error),
+    /// The file's bytes are not valid UTF-8.
+    NotUtf8,
+}
+
+impl std::fmt::Display for BuildIssueReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildIssueReason::Unreadable(error) => write!(formatter, "cannot read: {error}"),
+            BuildIssueReason::NotUtf8 => write!(formatter, "not valid UTF-8"),
+        }
+    }
+}
+
+impl BuildIssueReason {
+    /// The whole-build failure this reason becomes when isolation is off.
+    fn into_build_error(self, path: PathBuf) -> BuildError {
+        match self {
+            BuildIssueReason::Unreadable(error) => BuildError::Io { path, error },
+            BuildIssueReason::NotUtf8 => BuildError::NotUtf8 { path },
+        }
+    }
+}
+
+/// The outcome of a tolerant build.
+///
+/// `statistics` is the value the fail-fast [`build`] returns for the same
+/// committed rows; `issues` lists the `source_dir` inputs the build skipped,
+/// sorted by path.  A materialised build, or one whose every input was
+/// readable, returns an empty list.
+#[derive(Debug)]
+pub struct BuildReport {
+    /// The statistics written to `index_statistics`.
+    pub statistics: Statistics,
+    /// Skipped inputs, sorted by path.
+    pub issues: Vec<BuildIssue>,
+}
+
 /// The optional progress and control surface of [`build_with`].
 pub struct BuildControl<'a> {
     /// The caller's pause/cancel handle, or `None` for an uncontrolled build.
@@ -350,6 +415,9 @@ pub fn build(
 /// [`BuildError::Cancelled`] with the transaction rolled back, so a rebuild
 /// leaves the previous artifact intact.  Progress events are monotonic in
 /// [`BuildStage`] and in their counts.
+///
+/// For a `source_dir` corpus, [`build_tolerant_with`] is the opt-in variant
+/// that returns the inputs it skipped instead of failing on the first one.
 pub fn build_with(
     path: &Path,
     corpus: &[Document<'_>],
@@ -359,6 +427,98 @@ pub fn build_with(
     dictionary: Option<&DictionaryAnalysis>,
     control: BuildControl<'_>,
 ) -> Result<Statistics, BuildError> {
+    build_inner(
+        path,
+        corpus,
+        fingerprint,
+        options,
+        versions,
+        dictionary,
+        control,
+        false,
+    )
+    .map(|report| report.statistics)
+}
+
+/// [`build`] with per-file failure isolation for a `source_dir` corpus.
+///
+/// A row whose file cannot be read or decoded as UTF-8 is recorded in the
+/// returned [`BuildReport::issues`] and left out of the index instead of
+/// aborting the build; every other row is indexed as usual.  The skipped row
+/// keeps its corpus position, so `document_id` for the later rows keeps the
+/// gap `position + 1` (exactly as a duplicate does) and the skipped row writes
+/// neither a `chunks` row nor a `source_files` row, nor any statistics input.
+///
+/// The mode is opt-in and only affects the `source_dir` read: a materialised
+/// build reads nothing, and a corpus-shape failure
+/// ([`BuildError::MissingPath`], [`BuildError::EmptyDocument`]), a chunking or
+/// analysis failure and a cancellation still fail the whole build.  The caller
+/// owns the fingerprint, so it must make a skipped input change the fingerprint
+/// when it is repaired or removed; otherwise the reused artifact keeps the
+/// previous rows.  The CLI's directory fingerprint records each skipped path
+/// for exactly this reason.
+///
+/// This is [`build_tolerant_with`] with an uncontrolled [`BuildControl`].
+pub fn build_tolerant(
+    path: &Path,
+    corpus: &[Document<'_>],
+    fingerprint: &str,
+    options: &IndexOptions,
+    versions: &RuntimeVersions,
+    dictionary: Option<&DictionaryAnalysis>,
+) -> Result<BuildReport, BuildError> {
+    build_tolerant_with(
+        path,
+        corpus,
+        fingerprint,
+        options,
+        versions,
+        dictionary,
+        BuildControl {
+            handle: None,
+            progress: &mut |_: BuildProgress| {},
+        },
+    )
+}
+
+/// [`build_tolerant`] with progress events, pause/resume and cancellation.
+///
+/// The control surface is the one of [`build_with`]: skipped rows are not in
+/// `documents_total`, the remaining rows report progress as usual, and a
+/// cancelled build drops the transaction exactly as the fail-fast path does.
+pub fn build_tolerant_with(
+    path: &Path,
+    corpus: &[Document<'_>],
+    fingerprint: &str,
+    options: &IndexOptions,
+    versions: &RuntimeVersions,
+    dictionary: Option<&DictionaryAnalysis>,
+    control: BuildControl<'_>,
+) -> Result<BuildReport, BuildError> {
+    build_inner(
+        path,
+        corpus,
+        fingerprint,
+        options,
+        versions,
+        dictionary,
+        control,
+        true,
+    )
+}
+
+/// The shared build body; `tolerate` turns an unreadable `source_dir` input
+/// into a [`BuildIssue`] instead of a [`BuildError`].
+fn build_inner(
+    path: &Path,
+    corpus: &[Document<'_>],
+    fingerprint: &str,
+    options: &IndexOptions,
+    versions: &RuntimeVersions,
+    dictionary: Option<&DictionaryAnalysis>,
+    control: BuildControl<'_>,
+    tolerate: bool,
+) -> Result<BuildReport, BuildError> {
     if !control.checkpoint() {
         return Err(BuildError::Cancelled);
     }
@@ -483,6 +643,9 @@ pub fn build_with(
     // collision risk.
     let mut seen: HashSet<[u8; 16]> = HashSet::new();
     let mut rows: Vec<CorpusRow> = Vec::new();
+    // Empty unless `tolerate` and a `source_dir` read fails; sorted by path
+    // before it is returned so the report is deterministic.
+    let mut issues: Vec<BuildIssue> = Vec::new();
     for (position, document) in corpus.iter().enumerate() {
         let title = py_strip(document.title);
         // A materialised build chunks the caller's text and borrows it; a
@@ -492,14 +655,21 @@ pub fn build_with(
             Some(source_dir) => {
                 let relative = document.path.ok_or(BuildError::MissingPath { position })?;
                 let file = source_dir.join(relative);
-                let bytes = fs::read(&file).map_err(|error| BuildError::Io {
-                    path: file.clone(),
-                    error,
-                })?;
-                let text = std::str::from_utf8(&bytes)
-                    .map_err(|_| BuildError::NotUtf8 { path: file.clone() })?
-                    .to_owned();
-                (Cow::Owned(text), Some(sha256_hex(&bytes)), Some(relative))
+                match read_source_file(&file) {
+                    Ok((text, digest)) => (Cow::Owned(text), Some(digest), Some(relative)),
+                    // Opt-in isolation (B5): record the input and keep the
+                    // other files.  The row keeps its position, so later rows
+                    // keep the same `document_id` and the artifact is a
+                    // deterministic partial corpus.
+                    Err(reason) if tolerate => {
+                        issues.push(BuildIssue {
+                            path: PathBuf::from(relative),
+                            reason,
+                        });
+                        continue;
+                    }
+                    Err(reason) => return Err(reason.into_build_error(file)),
+                }
             }
         };
         if title.is_empty() || py_strip(&text).is_empty() {
@@ -705,9 +875,12 @@ pub fn build_with(
         documents_total,
         chunks_done: chunk_id as usize,
     });
+    // The corpus loop visits rows in corpus order, which the CLI sorts by path,
+    // but the report's order is a contract of its own: sorted by path.
+    issues.sort_by(|left, right| left.path.cmp(&right.path));
     // P-8: the caller takes these statistics directly; `CorpusIndex::open` no
     // longer parses back the JSON row it just wrote.
-    Ok(statistics)
+    Ok(BuildReport { statistics, issues })
 }
 
 /// `build` into a temporary sibling that is then renamed over `path`.
@@ -1490,6 +1663,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Read one `source_dir` input as UTF-8 and hash its bytes.
+///
+/// The failure shape is [`BuildIssueReason`] so the caller can either fail the
+/// build (`into_build_error`) or record a [`BuildIssue`] and continue.
+fn read_source_file(file: &Path) -> Result<(String, String), BuildIssueReason> {
+    let bytes = fs::read(file).map_err(BuildIssueReason::Unreadable)?;
+    let digest = sha256_hex(&bytes);
+    let text = String::from_utf8(bytes).map_err(|_| BuildIssueReason::NotUtf8)?;
+    Ok((text, digest))
 }
 
 /// The duplicate key of a document: the first 16 bytes of the SHA-256 of its
@@ -2605,5 +2789,140 @@ mod tests {
             fs::read(wal_of(&beside)).expect("read the -wal"),
             wal_before
         );
+    }
+
+    /// The opt-in per-file isolation: two readable inputs and one non-UTF-8
+    /// input produce a committed index of the two, one typed issue, and the
+    /// skipped row's position as a gap.  The fail-fast build still refuses the
+    /// same corpus, so the default path is unchanged.
+    #[test]
+    fn a_tolerant_build_skips_undecodable_inputs_and_reports_them() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("source");
+        fs::create_dir_all(&source).expect("source directory");
+        fs::write(source.join("a.md"), "alpha beta\n").expect("write a");
+        fs::write(source.join("bad.md"), [0xff, 0xfe]).expect("write the undecodable file");
+        fs::write(source.join("z.md"), "gamma delta\n").expect("write z");
+        let corpus = [
+            Document {
+                title: "A",
+                text: "ignored",
+                path: Some("a.md"),
+                idx: DocumentIdx::Absent,
+            },
+            Document {
+                title: "Bad",
+                text: "ignored",
+                path: Some("bad.md"),
+                idx: DocumentIdx::Absent,
+            },
+            Document {
+                title: "Z",
+                text: "ignored",
+                path: Some("z.md"),
+                idx: DocumentIdx::Absent,
+            },
+        ];
+        let mut options = materialised(512);
+        options.source_dir = Some(source.clone());
+
+        let default_path = directory.path().join("default.sqlite");
+        match build(
+            &default_path,
+            &corpus,
+            "fixture",
+            &options,
+            &RUNTIME_VERSIONS,
+            None,
+        ) {
+            Err(BuildError::NotUtf8 { path }) => assert_eq!(path, source.join("bad.md")),
+            other => panic!(
+                "the default build fails on the undecodable file, got {:?}",
+                other.map(|_| ())
+            ),
+        }
+
+        let path = directory.path().join("tolerant.sqlite");
+        let report = build_tolerant(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None)
+            .expect("the tolerant build commits the readable files");
+        assert_eq!(report.statistics.total, 2);
+        assert_eq!(report.statistics.document_count, 2);
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].path, Path::new("bad.md"));
+        assert!(matches!(report.issues[0].reason, BuildIssueReason::NotUtf8));
+
+        let db = Connection::open(&path).expect("open");
+        let document_ids: Vec<i64> = db
+            .prepare("SELECT document_id FROM chunks ORDER BY id")
+            .expect("statement")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("values");
+        // The skipped row was position 1, so `z.md` keeps `document_id` 3.
+        assert_eq!(document_ids, [1, 3]);
+        let sources: Vec<String> = db
+            .prepare("SELECT path FROM source_files ORDER BY document_id")
+            .expect("statement")
+            .query_map([], |row| row.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("values");
+        assert_eq!(sources, ["a.md", "z.md"]);
+    }
+
+    /// A missing file is the I/O-reason variant, and the report is sorted by
+    /// path rather than by corpus position.
+    #[test]
+    fn a_tolerant_build_sorts_its_issues_by_path() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let source = directory.path().join("source");
+        fs::create_dir_all(&source).expect("source directory");
+        fs::write(source.join("a-bad.md"), [0xff]).expect("write the undecodable file");
+        fs::write(source.join("good.md"), "the only indexed document\n").expect("write good");
+        // Corpus order: the missing file, the undecodable file, the good one.
+        let corpus = [
+            Document {
+                title: "Missing",
+                text: "ignored",
+                path: Some("z-missing.md"),
+                idx: DocumentIdx::Absent,
+            },
+            Document {
+                title: "Bad",
+                text: "ignored",
+                path: Some("a-bad.md"),
+                idx: DocumentIdx::Absent,
+            },
+            Document {
+                title: "Good",
+                text: "ignored",
+                path: Some("good.md"),
+                idx: DocumentIdx::Absent,
+            },
+        ];
+        let mut options = materialised(512);
+        options.source_dir = Some(source);
+        let path = directory.path().join("index.sqlite");
+        let report = build_tolerant(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None)
+            .expect("the tolerant build commits the readable file");
+
+        assert_eq!(report.statistics.total, 1);
+        let issues: Vec<(&Path, &BuildIssueReason)> = report
+            .issues
+            .iter()
+            .map(|issue| (issue.path.as_path(), &issue.reason))
+            .collect();
+        assert_eq!(
+            issues.iter().map(|(path, _)| *path).collect::<Vec<_>>(),
+            [Path::new("a-bad.md"), Path::new("z-missing.md")]
+        );
+        assert!(matches!(issues[0].1, BuildIssueReason::NotUtf8));
+        assert!(matches!(issues[1].1, BuildIssueReason::Unreadable(_)));
+        let db = Connection::open(&path).expect("open");
+        let document_id: i64 = db
+            .query_row("SELECT document_id FROM chunks", [], |row| row.get(0))
+            .expect("the single chunk");
+        assert_eq!(document_id, 3);
     }
 }
