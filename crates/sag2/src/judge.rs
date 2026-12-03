@@ -16,7 +16,7 @@
 //! string inside the payload), and `estimated_input_tokens`.
 
 #[cfg(feature = "tiktoken")]
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(feature = "tiktoken")]
 use std::sync::Mutex;
 use std::time::Duration;
@@ -474,6 +474,29 @@ pub struct RoundUsage {
     pub output_tokens: usize,
     /// Per-batch detail, in request order.
     pub batches: Vec<BatchDetail>,
+    /// Candidates omitted under [`Oversized::Skip`], in input order.  Empty
+    /// under the default [`Oversized::Error`], so a round that fails or scores
+    /// everything reports the same usage as before; the Gate C-2 JSON builder
+    /// (`sag2-cli`) names its fields explicitly and does not read this one.
+    pub skipped_ids: Vec<i64>,
+}
+
+/// What [`BatchedJudge`] does with a candidate that alone exceeds
+/// [`CONTEXT_BUDGET`].
+///
+/// [`Oversized::Error`] is the reference's behaviour (`sag2.py:868-871`) and
+/// the default: the round fails with [`JudgeError::Contract`].  The opt-in
+/// [`Oversized::Skip`] leaves the candidate out of every request and reports
+/// its id on [`RoundUsage::skipped_ids`], so one table-shaped chunk cannot
+/// abort a search (SAG-Wiki `models.rs:372-377`).
+#[cfg(feature = "tiktoken")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Oversized {
+    /// Fail the round (the reference's behaviour and the default).
+    #[default]
+    Error,
+    /// Omit the candidate and score the rest of the round.
+    Skip,
 }
 
 /// One `usage["batches"]` entry: the per-round detail plus its hop
@@ -512,6 +535,7 @@ pub struct BatchedJudge<T: Transport> {
     transport: T,
     model: String,
     encoding: Mutex<CoreBPE>,
+    oversized: Oversized,
 }
 
 #[cfg(feature = "tiktoken")]
@@ -533,7 +557,14 @@ impl<T: Transport> BatchedJudge<T> {
             encoding: Mutex::new(
                 tiktoken_rs::o200k_base().expect("the embedded o200k_base asset is valid"),
             ),
+            oversized: Oversized::Error,
         }
+    }
+
+    /// Replace the default [`Oversized::Error`] policy.
+    pub fn with_oversized(mut self, oversized: Oversized) -> Self {
+        self.oversized = oversized;
+        self
     }
 
     /// The transport, so a fixture can read back the payloads it was given.
@@ -713,7 +744,7 @@ impl<T: Transport> Judge for BatchedJudge<T> {
     ) -> Result<(Vec<Candidate>, RoundUsage), JudgeError> {
         let state = self.state(query, evidence, context);
         let state_tokens = self.token_count(&state) + STATE_OVERHEAD;
-        let judgments = candidates.len();
+        let mut skipped_ids: Vec<i64> = Vec::new();
         let mut batches: Vec<(Vec<(String, Value)>, usize)> = Vec::new();
         let mut questions: Vec<(String, Value)> = Vec::new();
         let mut estimated = state_tokens;
@@ -722,14 +753,24 @@ impl<T: Transport> Judge for BatchedJudge<T> {
             let question = question(candidate).to_value();
             let tokens = self.token_count(&compact_json(&question)) + QUESTION_OVERHEAD;
             if state_tokens + tokens > CONTEXT_BUDGET {
-                return Err(JudgeError::Contract {
-                    detail: format!(
-                        "Jev candidate {} exceeds {CONTEXT_BUDGET}-token context budget ({}); \
-                         source text was not truncated",
-                        candidate.hit.id,
-                        state_tokens + tokens
-                    ),
-                });
+                match self.oversized {
+                    Oversized::Error => {
+                        return Err(JudgeError::Contract {
+                            detail: format!(
+                                "Jev candidate {} exceeds {CONTEXT_BUDGET}-token context budget \
+                                 ({}); source text was not truncated",
+                                candidate.hit.id,
+                                state_tokens + tokens
+                            ),
+                        });
+                    }
+                    // SAG-Wiki `models.rs:372-377`: one oversized passage
+                    // cannot be scored; leaving it out keeps the query alive.
+                    Oversized::Skip => {
+                        skipped_ids.push(candidate.hit.id);
+                        continue;
+                    }
+                }
             }
             if estimated + tokens > BATCH_BUDGET {
                 batches.push((std::mem::take(&mut questions), estimated));
@@ -791,8 +832,13 @@ impl<T: Transport> Judge for BatchedJudge<T> {
             });
         }
 
-        let mut scored = Vec::with_capacity(candidates.len());
+        let judgments = candidates.len() - skipped_ids.len();
+        let skipped: HashSet<i64> = skipped_ids.iter().copied().collect();
+        let mut scored = Vec::with_capacity(judgments);
         for candidate in candidates {
+            if skipped.contains(&candidate.hit.id) {
+                continue;
+            }
             let key = format!("candidate_{}", candidate.hit.id);
             let (score, model) = answers.remove(&key).ok_or_else(|| JudgeError::Contract {
                 detail: format!("Jev returned no answer for candidate {}", candidate.hit.id),
@@ -811,6 +857,7 @@ impl<T: Transport> Judge for BatchedJudge<T> {
                 input_tokens: details.iter().map(|detail| detail.input_tokens).sum(),
                 output_tokens: details.iter().map(|detail| detail.output_tokens).sum(),
                 batches: details,
+                skipped_ids,
             },
         ))
     }
