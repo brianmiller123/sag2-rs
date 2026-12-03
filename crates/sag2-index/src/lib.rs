@@ -574,7 +574,7 @@ impl CorpusIndex {
         }
         let patterns = scope::patterns(key.excludes())?;
         let rows = self.pool.session()?.source_files()?;
-        let resolved = scope::resolve(key.paths(), &patterns, &rows);
+        let resolved = scope::resolve(key.paths(), &patterns, &rows, self.source_dir.as_deref());
         self.scope_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

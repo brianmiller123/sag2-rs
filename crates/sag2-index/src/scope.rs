@@ -9,6 +9,9 @@
 //!
 //! * each `--path` is a file or a directory prefix (a value matches a stored
 //!   path equal to it, or a stored path that continues it at a `/` boundary);
+//!   a directory build stores relative paths while a JSONL build may store
+//!   absolute ones verbatim, so a request is also tried as the source-root
+//!   absolute spelling;
 //! * each `--exclude` is a glob over the stored path (`*` does not cross `/`;
 //!   `**` does);
 //! * a scope covering every stored document means "no filter" (`None`), while
@@ -48,8 +51,11 @@ impl ScopeKey {
     /// Canonicalise a request against the handle's source tree (if any).
     ///
     /// An absolute path under the source tree is reduced to its relative form,
-    /// because `source_files.path` stores the value the builder was given.  A
-    /// `.` path is the whole tree.
+    /// which keeps `/root/a` and `a` on one cache entry.  A `.` path is the
+    /// whole tree.  Resolution tries both the relative spelling and its
+    /// source-root absolute form, because `source_files.path` stores whatever
+    /// the builder was given (relative for a directory corpus, verbatim for a
+    /// JSONL one).
     pub(crate) fn new(paths: &[String], excludes: &[String], source_dir: Option<&Path>) -> Self {
         let mut paths: Vec<String> = paths
             .iter()
@@ -135,6 +141,26 @@ fn path_within(stored: &str, scope: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether `stored` is selected by one `--path` value in either stored shape.
+///
+/// A key is canonicalised to the source-root-relative spelling, but the same
+/// document is stored relative by a directory build and verbatim (often
+/// absolute) by a JSONL build.  Trying the source-root absolute spelling as
+/// well means an absolute request matches an absolute stored row, and a
+/// relative request matches either shape.  A request that is already absolute
+/// is matched directly by [`path_within`] first, so this only adds a
+/// candidate.
+fn path_matches(stored: &str, scope: &str, source_dir: Option<&Path>) -> bool {
+    if path_within(stored, scope) {
+        return true;
+    }
+    let Some(root) = source_dir else {
+        return false;
+    };
+    let absolute = root.join(scope).to_string_lossy().replace('\\', "/");
+    path_within(stored, &absolute)
+}
+
 /// Whether an exclude pattern matches the stored path.
 fn excluded(pattern: &Pattern, stored: &str) -> bool {
     pattern.matches_with(
@@ -156,11 +182,16 @@ pub(crate) fn resolve(
     paths: &[String],
     excludes: &[Pattern],
     rows: &[(i64, String)],
+    source_dir: Option<&Path>,
 ) -> Option<Arc<[i64]>> {
     let mut ids: Vec<i64> = Vec::new();
     for (document_id, stored) in rows {
         let stored = stored.replace('\\', "/");
-        if !paths.is_empty() && !paths.iter().any(|scope| path_within(&stored, scope)) {
+        if !paths.is_empty()
+            && !paths
+                .iter()
+                .any(|scope| path_matches(&stored, scope, source_dir))
+        {
             continue;
         }
         if excludes.iter().any(|pattern| excluded(pattern, &stored)) {
@@ -235,7 +266,7 @@ mod tests {
         let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
         let excludes: Vec<String> = excludes.iter().map(|value| (*value).to_owned()).collect();
         let patterns = patterns(&excludes).expect("valid patterns");
-        resolve(&paths, &patterns, rows).map(|ids| ids.to_vec())
+        resolve(&paths, &patterns, rows, None).map(|ids| ids.to_vec())
     }
 
     fn rows() -> Vec<(i64, String)> {
