@@ -110,6 +110,16 @@ pub fn sqlite_version() -> &'static str {
 /// The tokeniser memo capacity (`sag2.py:69` `lru_cache(maxsize=8192)`).
 const TOKEN_CACHE_ENTRIES: usize = 8192;
 
+/// The byte budget of the tokeniser memo (the reference's
+/// `TOKEN_CACHE_MAX_BYTES`, `text.rs:31`).
+const TOKEN_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Inputs longer than this many UTF-8 bytes bypass the memo (the reference's
+/// `TOKEN_CACHE_MAX_INPUT_BYTES`, `text.rs:32`): a multi-megabyte query is
+/// tokenised once per call instead of being copied into the cache key and
+/// retained until the entry cap evicts it.
+const TOKEN_CACHE_MAX_INPUT_BYTES: usize = 8192;
+
 /// One memo key: the index's analysis identity plus the input text.
 ///
 /// The identity is the analysis profile id and dictionary fingerprint the index
@@ -121,21 +131,37 @@ struct TokenCacheKey {
     text: String,
 }
 
-/// A bounded memo over the query-side tokeniser.
+/// The reference's per-entry accounting (`text.rs:39-41`): the source text,
+/// the `Vec<String>`'s inline headers and each token's own bytes.
+fn entry_bytes(key: &TokenCacheKey, tokens: &[String]) -> usize {
+    key.text.len() + std::mem::size_of_val(tokens) + tokens.iter().map(String::len).sum::<usize>()
+}
+
+/// A memo over the query-side tokeniser, bounded by entry count and bytes.
 ///
 /// The token vector is a pure function of `(profile, dictionary, text)`, so a
 /// hit is bit-identical to an uncached call; eviction is FIFO because the cache
-/// only affects how often the pipeline runs, never what it returns.
+/// only affects how often the pipeline runs, never what it returns.  Inputs
+/// above [`TOKEN_CACHE_MAX_INPUT_BYTES`] are never inserted, and the total
+/// entry bytes stay within the budget.
 struct TokenCache {
     capacity: usize,
+    max_bytes: usize,
+    bytes: usize,
     entries: HashMap<TokenCacheKey, Arc<Vec<String>>>,
     order: VecDeque<TokenCacheKey>,
 }
 
 impl TokenCache {
     fn new(capacity: usize) -> Self {
+        TokenCache::with_limits(capacity, TOKEN_CACHE_MAX_BYTES)
+    }
+
+    fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         TokenCache {
             capacity,
+            max_bytes,
+            bytes: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -149,13 +175,22 @@ impl TokenCache {
         if self.capacity == 0 || self.entries.contains_key(&key) {
             return;
         }
+        let bytes = entry_bytes(&key, &tokens);
+        // A single entry larger than the whole budget would evict everything
+        // and then still be over it, so it is not retained at all.
+        if bytes > self.max_bytes {
+            return;
+        }
+        self.bytes += bytes;
         self.entries.insert(key.clone(), tokens);
         self.order.push_back(key);
-        while self.entries.len() > self.capacity {
+        while self.entries.len() > self.capacity || self.bytes > self.max_bytes {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            self.entries.remove(&oldest);
+            if let Some(tokens) = self.entries.remove(&oldest) {
+                self.bytes -= entry_bytes(&oldest, &tokens);
+            }
         }
     }
 }
@@ -285,6 +320,16 @@ impl CorpusIndex {
     /// failure is the dictionary itself; a cached hit returns the same vector
     /// the pipeline produced and allocates nothing beyond the key.
     pub(crate) fn tokenize(&self, text: &str) -> Result<Arc<Vec<String>>, AnalysisError> {
+        // The reference's large-input bypass (`text.rs:59`): tokenising from
+        // the bytes avoids copying the input into a cache key it would never
+        // be evicted from under the entry cap alone.
+        if text.len() > TOKEN_CACHE_MAX_INPUT_BYTES {
+            return Ok(Arc::new(sag2_core::tokenize_with_segmenter(
+                self.profile,
+                text,
+                self.dictionary.as_deref(),
+            )?));
+        }
         let key = TokenCacheKey {
             identity: Arc::clone(&self.token_identity),
             text: text.to_owned(),
@@ -407,7 +452,7 @@ impl CorpusIndex {
 mod tests {
     use super::{
         open_recorded, CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, QueryOptions,
-        RebuildPolicy,
+        RebuildPolicy, TokenCache, TokenCacheKey, TOKEN_CACHE_MAX_INPUT_BYTES,
     };
 
     #[test]
@@ -443,5 +488,74 @@ mod tests {
 
         let reopened = open_recorded(&path, None, QueryOptions::default()).expect("reopen");
         assert!(reopened.pool_is_warm(), "a read-only open warms the pool");
+    }
+
+    #[test]
+    fn token_cache_evicts_on_bytes_and_skips_oversized_entries() {
+        let key = |text: &str| TokenCacheKey {
+            identity: std::sync::Arc::from("identity"),
+            text: text.to_owned(),
+        };
+        // Each entry is `1 (key text) + size_of::<String>() (inline header) +
+        // 24 (token)`.
+        let entry = 1 + std::mem::size_of::<String>() + 24;
+        let mut cache = TokenCache::with_limits(8, 3 * entry - 1);
+        cache.put(key("a"), std::sync::Arc::new(vec!["x".repeat(24)]));
+        cache.put(key("b"), std::sync::Arc::new(vec!["y".repeat(24)]));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.bytes, 2 * entry);
+
+        // The third entry takes the total over the budget, so the oldest goes.
+        cache.put(key("c"), std::sync::Arc::new(vec!["z".repeat(24)]));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.bytes, 2 * entry);
+        assert!(!cache.entries.contains_key(&key("a")));
+
+        // A single entry above the whole budget is not retained.
+        cache.put(key("d"), std::sync::Arc::new(vec!["w".repeat(3 * entry)]));
+        assert!(!cache.entries.contains_key(&key("d")));
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn token_cache_bypasses_inputs_above_the_limit() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let corpus = [Document {
+            title: "Anchor",
+            text: "the anchor document with words",
+            path: None,
+            idx: DocumentIdx::Absent,
+        }];
+        let (index, _) = CorpusIndex::open(
+            &path,
+            &corpus,
+            "fixture",
+            IndexOptions {
+                profile: Profile::Sag2ZhV1,
+                rebuild: RebuildPolicy::Always,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the fixture index");
+
+        index
+            .query_terms("anchor words")
+            .expect("tokenise a cacheable input");
+        assert_eq!(index.token_cache.lock().unwrap().entries.len(), 1);
+
+        let large = "anchor ".repeat(TOKEN_CACHE_MAX_INPUT_BYTES / "anchor ".len() + 1);
+        assert!(large.len() > TOKEN_CACHE_MAX_INPUT_BYTES);
+        let first = index.query_terms(&large).expect("tokenise the large input");
+        let second = index
+            .query_terms(&large)
+            .expect("tokenise the large input again");
+        assert_eq!(first, second, "the bypass must not change the token stream");
+        assert!(!first.is_empty());
+        assert_eq!(
+            index.token_cache.lock().unwrap().entries.len(),
+            1,
+            "an input above the bypass limit must not be retained"
+        );
     }
 }
