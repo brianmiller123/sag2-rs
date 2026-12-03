@@ -12,6 +12,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rusqlite::{Connection, Transaction};
 use sag2_core::{
@@ -209,6 +210,13 @@ pub fn build(
         options.source_dir.as_deref(),
     );
     let mut db = Connection::open(path)?;
+    // A concurrent writer in rollback-journal mode holds `RESERVED`/`EXCLUSIVE`
+    // for the length of its transaction, and SQLite's default is to fail the
+    // colliding statement immediately with `SQLITE_BUSY`.  Wait up to five
+    // seconds instead (the reference sets the same timeout on its main
+    // connection, `W/core/src/store.rs:441`); past that the raw error still
+    // reaches the caller through `BuildError::Sqlite`.
+    db.busy_timeout(Duration::from_secs(5))?;
     // Build-only pragmas (P-4): this connection writes one covering
     // transaction and is then dropped.  `journal_mode=TRUNCATE` makes that
     // transaction recoverable: the rollback pre-images live in the journal file
@@ -1738,6 +1746,49 @@ mod tests {
             snapshots.push((chunks, fts, statistics));
         }
         assert_eq!(snapshots[0], snapshots[1]);
+    }
+
+    /// The build connection waits for a concurrent writer instead of failing
+    /// the first colliding statement with `SQLITE_BUSY`.
+    ///
+    /// A second connection holds `EXCLUSIVE` for 400 ms; the build's first
+    /// schema read blocks on it and must still succeed.  Without
+    /// `busy_timeout` the read reports `database is locked` immediately.
+    #[test]
+    fn a_contended_build_waits_for_the_write_lock() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let corpus = [Document {
+            title: "Anchor",
+            text: "the anchor document",
+            path: None,
+            idx: DocumentIdx::Absent,
+        }];
+        let options = materialised(512);
+        build(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None).expect("seed build");
+
+        let (ready_sender, ready) = std::sync::mpsc::channel();
+        let locked = path.clone();
+        let holder = std::thread::spawn(move || {
+            let db = Connection::open(&locked).expect("holder opens");
+            db.busy_timeout(Duration::from_secs(5))
+                .expect("holder timeout");
+            db.execute_batch("BEGIN EXCLUSIVE").expect("holder locks");
+            ready_sender.send(()).expect("holder ready");
+            std::thread::sleep(Duration::from_millis(400));
+            db.execute_batch("COMMIT").expect("holder commits");
+        });
+        ready.recv().expect("the holder acquired the lock");
+
+        let started = std::time::Instant::now();
+        build(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None)
+            .expect("a contended build waits for the lock instead of failing with SQLITE_BUSY");
+        let waited = started.elapsed();
+        holder.join().expect("holder thread");
+        assert!(
+            waited >= Duration::from_millis(100),
+            "the build returned in {waited:?} and never waited for the lock"
+        );
     }
 
     #[test]
