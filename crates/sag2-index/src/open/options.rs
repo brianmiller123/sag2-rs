@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use sag2_core::{Profile, DEFAULT_CHUNK_CHARS};
+use sag2_core::{ChunkProfile, Profile, DEFAULT_CHUNK_CHARS};
 
 use crate::build::BuildError;
 
@@ -68,6 +68,13 @@ pub struct IndexOptions {
     /// Persisted as `rust_index_metadata.analysis`; opening an index under a
     /// different profile is refused rather than silently re-tokenised.
     pub profile: Profile,
+    /// Opt-in chunking strategies ([`sag2_core::ChunkProfile`]).
+    ///
+    /// [`ChunkProfile::DEFAULT`](sag2_core::ChunkProfile::DEFAULT) is the
+    /// certified `chunking.py` layout.  Any other value is encoded in
+    /// `metadata.signature`'s `chunk_policy` field, so an index built with one
+    /// is never mistaken for the reference layout.
+    pub chunk_profile: ChunkProfile,
     /// The lindera dictionary directory a Japanese `profile` needs.
     ///
     /// The directory holds a compiled ipadic (`metadata.json`, `char_def.bin`,
@@ -127,6 +134,7 @@ impl Default for IndexOptions {
             index_workers: default_index_workers(),
             source_dir: None,
             profile: Profile::Sag2ZhV1,
+            chunk_profile: ChunkProfile::DEFAULT,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Strict,
             force: false,

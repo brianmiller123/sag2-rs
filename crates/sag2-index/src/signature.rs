@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use sag2_core::ChunkProfile;
 use sag2_json::{compact_json, Value};
 
 /// `sag2.py:34` `INDEX_SCHEMA`.
@@ -35,6 +36,21 @@ const FIELDS: [&str; 6] = [
 /// embedded.  `Path::resolve` in `pathlib` never fails on a missing tail, so
 /// the lexical fallback mirrors it.
 pub fn signature(fingerprint: &str, chunk_chars: usize, source_dir: Option<&Path>) -> String {
+    signature_with(fingerprint, chunk_chars, source_dir, ChunkProfile::DEFAULT)
+}
+
+/// [`signature`] for an opt-in [`ChunkProfile`].
+///
+/// The profile is encoded inside the existing `chunk_policy` field, so the
+/// array shape is unchanged and the default profile's bytes are exactly
+/// [`signature`]'s.  An index built with another profile therefore differs only
+/// in that field and [`changed_field`] names it `"chunk_policy"`.
+pub fn signature_with(
+    fingerprint: &str,
+    chunk_chars: usize,
+    source_dir: Option<&Path>,
+    chunk_profile: ChunkProfile,
+) -> String {
     let mut fields = vec![
         Value::Str(fingerprint.to_owned()),
         Value::Int(chunk_chars as i64),
@@ -43,12 +59,31 @@ pub fn signature(fingerprint: &str, chunk_chars: usize, source_dir: Option<&Path
             Some(path) => Value::Str(resolve(path).to_string_lossy().into_owned()),
             None => Value::Null,
         },
-        Value::Str(CHUNK_POLICY.to_owned()),
+        Value::Str(chunk_policy(chunk_profile)),
     ];
     if source_dir.is_none() {
         fields.push(Value::Str("plain-text-default".to_owned()));
     }
     compact_json(&Value::Array(fields))
+}
+
+/// The `chunk_policy` value for `profile`: the certified name, plus one stable
+/// `+<name>` suffix per opt-in bit.
+pub fn chunk_policy(profile: ChunkProfile) -> String {
+    let mut policy = CHUNK_POLICY.to_owned();
+    if profile.contains(ChunkProfile::TABLES) {
+        policy.push_str("+tables");
+    }
+    if profile.contains(ChunkProfile::FORMULAS) {
+        policy.push_str("+formulas");
+    }
+    if profile.contains(ChunkProfile::BOUNDED) {
+        policy.push_str("+bounded");
+    }
+    if profile.contains(ChunkProfile::RESOURCES) {
+        policy.push_str("+resources");
+    }
+    policy
 }
 
 /// `Path.resolve()` (`pathlib`): absolute, symlinks resolved where they exist.
@@ -129,7 +164,11 @@ pub fn changed_field(expected: &str, stored: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_field, fingerprint, has_expected_format, signature, CHUNK_POLICY};
+    use sag2_core::ChunkProfile;
+
+    use super::{
+        changed_field, fingerprint, has_expected_format, signature, signature_with, CHUNK_POLICY,
+    };
 
     #[test]
     fn matches_the_reference_signature_bytes() {
@@ -139,6 +178,32 @@ mod tests {
             "[\"fixture\",2200,5,null,\"desktop-sentences-v1\",\"plain-text-default\"]"
         );
         assert!(signature("fix", 10000, None).contains(CHUNK_POLICY));
+    }
+
+    #[test]
+    fn an_opt_in_chunk_profile_changes_only_the_policy_field() {
+        let default = signature("fixture", 2200, None);
+        let structured = signature_with("fixture", 2200, None, ChunkProfile::STRUCTURED);
+        assert_eq!(
+            default,
+            "[\"fixture\",2200,5,null,\"desktop-sentences-v1\",\"plain-text-default\"]"
+        );
+        assert_eq!(
+            structured,
+            "[\"fixture\",2200,5,null,\"desktop-sentences-v1+tables+formulas\",\"plain-text-default\"]"
+        );
+        assert_eq!(changed_field(&default, &structured), "chunk_policy");
+        assert!(has_expected_format(&structured));
+        let bounded = signature_with("fixture", 2200, None, ChunkProfile::BOUNDED);
+        assert_eq!(
+            bounded,
+            "[\"fixture\",2200,5,null,\"desktop-sentences-v1+bounded\",\"plain-text-default\"]"
+        );
+        let resources = signature_with("fixture", 2200, None, ChunkProfile::RESOURCES);
+        assert_eq!(
+            resources,
+            "[\"fixture\",2200,5,null,\"desktop-sentences-v1+resources\",\"plain-text-default\"]"
+        );
     }
 
     #[test]

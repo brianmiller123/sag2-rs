@@ -524,6 +524,7 @@ fn gate_d_index(
                 index_workers: 1,
                 source_dir: source_dir.clone(),
                 profile: Profile::Sag2ZhV1,
+                chunk_profile: Default::default(),
                 dictionary_dir: None,
                 rebuild: sag2_index::RebuildPolicy::Always,
                 force: false,

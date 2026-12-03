@@ -106,9 +106,9 @@ pub use judge::{
 };
 pub use sag2_index::{
     default_index_workers, inspect, open_readonly, open_recorded, AnalysisError, BuildError,
-    ChunkError, CorpusIndex, DictionaryAnalysis, Document, DocumentIdx, ExpansionError,
-    ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Hit, IndexOptions, Language,
-    OpenAction, OpenError, OpenOutcome, Profile, PruningDecision, QueryError, QueryMode,
+    ChunkError, ChunkProfile, CorpusIndex, DictionaryAnalysis, Document, DocumentIdx,
+    ExpansionError, ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Hit, IndexOptions,
+    Language, OpenAction, OpenError, OpenOutcome, Profile, PruningDecision, QueryError, QueryMode,
     QueryOptions, RebuildPolicy, RebuildReason, Retrieval, SearchPagination, Seed, Selected,
     SqliteError, Statistics, StatisticsError, ANALYSIS_DICT_KEY, ANALYSIS_DICT_NONE, ANALYSIS_KEY,
     MIN_CHUNK_CHARS,

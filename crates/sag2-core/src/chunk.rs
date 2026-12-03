@@ -52,6 +52,78 @@ pub fn utf16_length(text: &str) -> usize {
 /// `chunking.py:66`: a chunk target below this raises `ValueError`.
 pub const MIN_CHUNK_CHARS: usize = 2;
 
+/// Bounded-profile cap on line breaks and sentence/line boundaries
+/// (`W/core/src/text.rs:17-18`, `:480-490`).
+pub const MAX_INDEX_STRUCTURE_ITEMS: usize = 131_072;
+
+/// Bounded-profile cap on one heading, in UTF-16 code units
+/// (`W/core/src/text.rs:583-585`).
+pub const MAX_INDEX_HEADING_UTF16: usize = 16 * 1024;
+
+/// Bounded-profile hard-cut width in UTF-16 code units
+/// (`W/core/src/text.rs:410-430`, `:445`: pieces of at most 64 Ki units).
+pub const MAX_INDEX_UNIT_UTF16: usize = 64 * 1024;
+
+/// A display formula up to this many UTF-16 code units stays one atom; a
+/// larger one falls back to ordinary splitting (`W/core/src/text.rs:655-682`).
+pub const MAX_FORMULA_ATOM_UTF16: usize = 256 * 1024;
+
+/// The bounded profile's byte budget for the content of one document
+/// (`W/core/src/store.rs:2392-2463` charges prepared structures against a
+/// per-file permit; this is the single-file ceiling).
+pub const MAX_INDEX_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Opt-in chunking strategies.
+///
+/// The empty profile is the certified `chunking.py` layout, byte for byte.
+/// Every bit changes chunk boundaries or content, so no bit is on by default
+/// and a non-default profile is signed differently
+/// (`sag2_index::signature_with`): an index built with one is never mistaken
+/// for the reference layout.
+///
+/// The bits are independent: a caller may combine, for example,
+/// `ChunkProfile::STRUCTURED.union(ChunkProfile::BOUNDED)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChunkProfile {
+    bits: u8,
+}
+
+impl ChunkProfile {
+    /// The certified `chunking.py` layout (no opt-in behaviour).
+    pub const DEFAULT: Self = Self { bits: 0 };
+    /// Pipe tables become row batches that repeat the header (S2-2).
+    pub const TABLES: Self = Self { bits: 1 };
+    /// Display formulas become atomic chunks (S2-7).
+    pub const FORMULAS: Self = Self { bits: 2 };
+    /// Oversized sentences/lines are hard-cut and structure caps are enforced
+    /// (S2-3).
+    pub const BOUNDED: Self = Self { bits: 4 };
+    /// `data:` URIs, `<svg>` blocks and image targets/definitions are excluded
+    /// while their original offsets are kept (S2-5).
+    pub const RESOURCES: Self = Self { bits: 8 };
+    /// Table and formula awareness (S2-2 + S2-7).
+    pub const STRUCTURED: Self = Self {
+        bits: Self::TABLES.bits | Self::FORMULAS.bits,
+    };
+
+    /// The union of two profiles.
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            bits: self.bits | other.bits,
+        }
+    }
+
+    /// Whether every bit of `other` is set in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+
+    /// Whether this is the certified default layout.
+    pub const fn is_default(self) -> bool {
+        self.bits == 0
+    }
+}
+
 /// Why [`chunk_document`] refused its arguments.
 ///
 /// The reference raises `ValueError` for the same input (`chunking.py:66`); the
@@ -64,6 +136,11 @@ pub enum ChunkError {
         /// The target that was requested.
         target: usize,
     },
+    /// The bounded profile refused input over one of its resource limits.
+    ResourceLimit {
+        /// Which limit was crossed.
+        what: &'static str,
+    },
 }
 
 impl std::fmt::Display for ChunkError {
@@ -73,6 +150,9 @@ impl std::fmt::Display for ChunkError {
                 formatter,
                 "chunk target must be at least two characters (chunking.py:66), got {target}"
             ),
+            ChunkError::ResourceLimit { what } => {
+                write!(formatter, "index text exceeds the resource limit: {what}")
+            }
         }
     }
 }
@@ -96,23 +176,47 @@ pub fn chunk_document(
     target: usize,
     path: Option<&str>,
 ) -> Result<Vec<Chunk>, ChunkError> {
+    chunk_document_with(source, target, path, ChunkProfile::DEFAULT)
+}
+
+/// [`chunk_document`] under an opt-in [`ChunkProfile`].
+///
+/// [`ChunkProfile::DEFAULT`] produces the certified `chunking.py` chunks.
+/// Every other profile changes at least one span or content, so the index
+/// signature must carry the profile (`sag2_index::signature_with`).
+pub fn chunk_document_with(
+    source: &str,
+    target: usize,
+    path: Option<&str>,
+    profile: ChunkProfile,
+) -> Result<Vec<Chunk>, ChunkError> {
     if target < MIN_CHUNK_CHARS {
         return Err(ChunkError::TargetTooSmall { target });
     }
-    let (characters, blocks) = split_blocks(source, path);
-    Ok(group_chunks(&characters, &blocks, target))
+    let (characters, blocks) = split_blocks(source, path, profile)?;
+    group_chunks(&characters, &blocks, target, profile)
 }
 
 /// `chunking.py:63-118`: the characters and the flushed blocks.
 ///
 /// Split out of [`chunk_document`] so the equivalence test can hand the same
 /// blocks to the old two-pass grouping without duplicating the Markdown pass.
-fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
+///
+/// Opt-in profiles extend the same line walk: pipe tables and display formulas
+/// become their own [`Block`] kinds, and the embedded-resource profile splits
+/// a block into the allowed ranges around payloads after it is built (so every
+/// emitted offset still indexes the unfiltered document).
+fn split_blocks(
+    source: &str,
+    path: Option<&str>,
+    profile: ChunkProfile,
+) -> Result<(Vec<char>, Vec<Block>), ChunkError> {
     let file = path
         .filter(|value| !value.is_empty())
         .unwrap_or("document.md");
     let suffix = suffix_lower(file);
     let markdown = suffix == ".md" || suffix == ".markdown";
+    let resources = markdown || matches!(suffix.as_str(), ".html" | ".htm");
     let code = CODE_SUFFIXES.contains(&suffix.as_str())
         || matches!(
             file_name(file),
@@ -136,6 +240,14 @@ fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
     }
     lines.push((start, length));
 
+    if profile.contains(ChunkProfile::BOUNDED)
+        && lines.len().saturating_sub(1) > MAX_INDEX_STRUCTURE_ITEMS
+    {
+        return Err(ChunkError::ResourceLimit {
+            what: "line breaks",
+        });
+    }
+
     let mut blocks: Vec<Block> = Vec::new();
     let mut headings: Vec<String> = Vec::new();
     let mut first: Option<usize> = None;
@@ -149,10 +261,60 @@ fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
                 start: 0,
                 end: length,
                 code,
+                kind: BlockKind::Text,
             });
         }
     } else {
-        for (line_index, &(line_start, line_end)) in lines.iter().enumerate() {
+        let specials =
+            if profile.contains(ChunkProfile::TABLES) || profile.contains(ChunkProfile::FORMULAS) {
+                special_blocks(&characters, &lines, profile)
+            } else {
+                Vec::new()
+            };
+        let mut remaining = specials.into_iter().peekable();
+        let mut line_index = 0_usize;
+        while line_index < lines.len() {
+            if remaining.peek().map(Special::start_line) == Some(line_index) {
+                let special = remaining.next().expect("peeked above");
+                if line_index > 0 {
+                    flush(
+                        &characters,
+                        &lines,
+                        &mut blocks,
+                        &headings,
+                        &mut first,
+                        line_index - 1,
+                        false,
+                    );
+                }
+                let heading = joined_heading(&headings);
+                let next_line = special.end_line() + 1;
+                match special {
+                    Special::Table {
+                        start,
+                        end,
+                        header,
+                        rows,
+                        ..
+                    } => blocks.push(Block {
+                        heading,
+                        start,
+                        end,
+                        code: false,
+                        kind: BlockKind::Table(TableBlock { header, rows }),
+                    }),
+                    Special::Formula { start, end, .. } => blocks.push(Block {
+                        heading,
+                        start,
+                        end,
+                        code: false,
+                        kind: BlockKind::Atom,
+                    }),
+                }
+                line_index = next_line;
+                continue;
+            }
+            let (line_start, line_end) = lines[line_index];
             let line = &characters[line_start..line_end];
             if front {
                 if line_index > 0
@@ -161,6 +323,7 @@ fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
                 {
                     front = false;
                 }
+                line_index += 1;
                 continue;
             }
             if let Some(marker) = fence_match(line) {
@@ -199,10 +362,17 @@ fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
                         }
                     }
                 }
+                line_index += 1;
                 continue;
             }
             if fence.is_some() {
+                line_index += 1;
                 continue;
+            }
+            if profile.contains(ChunkProfile::BOUNDED)
+                && heading_exceeds_cap(&characters, line_start, line_end)
+            {
+                return Err(ChunkError::ResourceLimit { what: "heading" });
             }
             if let Some((level, heading)) = heading_match(line) {
                 if line_index > 0 {
@@ -233,6 +403,7 @@ fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
             } else if first.is_none() {
                 first = Some(line_index);
             }
+            line_index += 1;
         }
         flush(
             &characters,
@@ -245,19 +416,382 @@ fn split_blocks(source: &str, path: Option<&str>) -> (Vec<char>, Vec<Block>) {
         );
     }
 
-    (characters, blocks)
+    if profile.contains(ChunkProfile::BOUNDED) && blocks.len() > MAX_INDEX_STRUCTURE_ITEMS {
+        return Err(ChunkError::ResourceLimit {
+            what: "structure items",
+        });
+    }
+    if profile.contains(ChunkProfile::RESOURCES) && resources {
+        let excluded = excluded_ranges(&characters);
+        if !excluded.is_empty() {
+            blocks = exclude_blocks(&characters, blocks, &excluded);
+        }
+    }
+
+    Ok((characters, blocks))
+}
+
+/// One table or formula found by [`special_blocks`], as line indices and
+/// character offsets into the original document.
+enum Special {
+    Table {
+        start_line: usize,
+        end_line: usize,
+        start: usize,
+        end: usize,
+        /// The header line including its break, so `source_content_from`
+        /// joins it to the first row with the existing newline instead of a
+        /// synthetic paragraph gap.
+        header: (usize, usize),
+        rows: Vec<(usize, usize)>,
+    },
+    Formula {
+        start_line: usize,
+        end_line: usize,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl Special {
+    fn start_line(&self) -> usize {
+        match self {
+            Special::Table { start_line, .. } | Special::Formula { start_line, .. } => *start_line,
+        }
+    }
+
+    fn end_line(&self) -> usize {
+        match self {
+            Special::Table { end_line, .. } | Special::Formula { end_line, .. } => *end_line,
+        }
+    }
+}
+
+/// Find the opt-in atoms before the block walk: pipe tables (S2-2) and display
+/// formulas (S2-7), skipping front matter and fenced code exactly like the
+/// main walk.  A formula over [`MAX_FORMULA_ATOM_UTF16`] is consumed as
+/// ordinary lines so it falls back to normal splitting.
+fn special_blocks(
+    characters: &[char],
+    lines: &[(usize, usize)],
+    profile: ChunkProfile,
+) -> Vec<Special> {
+    let mut specials = Vec::new();
+    let mut front = range_equals_stripped(characters, lines[0].0, lines[0].1, "---");
+    let mut fence: Option<String> = None;
+    let mut index = 0_usize;
+    while index < lines.len() {
+        let (line_start, line_end) = lines[index];
+        let line = &characters[line_start..line_end];
+        if front {
+            if index > 0
+                && (range_equals_stripped(characters, line_start, line_end, "---")
+                    || range_equals_stripped(characters, line_start, line_end, "..."))
+            {
+                front = false;
+            }
+            index += 1;
+            continue;
+        }
+        if let Some(marker) = fence_match(line) {
+            match &fence {
+                None => fence = Some(marker),
+                Some(open) => {
+                    let open_char = open.chars().next().expect("fence marker");
+                    let marker_char = marker.chars().next().expect("fence marker");
+                    if open_char == marker_char && marker.chars().count() >= open.chars().count() {
+                        fence = None;
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if fence.is_some() {
+            index += 1;
+            continue;
+        }
+        if profile.contains(ChunkProfile::TABLES) {
+            if let Some((end_line, header, rows)) = table_at(characters, lines, index) {
+                specials.push(Special::Table {
+                    start_line: index,
+                    end_line,
+                    start: line_start,
+                    end: lines[end_line].1,
+                    header,
+                    rows,
+                });
+                index = end_line + 1;
+                continue;
+            }
+        }
+        if profile.contains(ChunkProfile::FORMULAS) {
+            if let Some((end_line, atom_start, atom_end)) = formula_at(characters, lines, index) {
+                if utf16_len_range(characters, atom_start, atom_end) <= MAX_FORMULA_ATOM_UTF16 {
+                    specials.push(Special::Formula {
+                        start_line: index,
+                        end_line,
+                        start: atom_start,
+                        end: atom_end,
+                    });
+                }
+                index = end_line + 1;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    specials
+}
+
+/// A pipe table starting at `index`: header row, delimiter row, then contiguous
+/// data rows.  Returns the last line, the header span (including the break
+/// before the delimiter) and the data-row spans.
+fn table_at(
+    characters: &[char],
+    lines: &[(usize, usize)],
+    index: usize,
+) -> Option<(usize, (usize, usize), Vec<(usize, usize)>)> {
+    if index + 1 >= lines.len() {
+        return None;
+    }
+    if !is_pipe_row(characters, lines[index].0, lines[index].1)
+        || !is_table_delimiter(characters, lines[index + 1].0, lines[index + 1].1)
+    {
+        return None;
+    }
+    let mut last = index + 1;
+    let mut rows = Vec::new();
+    let mut row = index + 2;
+    while row < lines.len() && is_pipe_row(characters, lines[row].0, lines[row].1) {
+        rows.push(lines[row]);
+        last = row;
+        row += 1;
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    // The header includes the line break up to the delimiter line's start.
+    Some((last, (lines[index].0, lines[index + 1].0), rows))
+}
+
+/// A display formula starting at `index`: `$$...$$`, `\[...\]` or a
+/// `\begin{...}` environment (`W/core/src/text.rs` / `math.rs`).  Returns the
+/// last line and the delimiter-to-line-end span.
+fn formula_at(
+    characters: &[char],
+    lines: &[(usize, usize)],
+    index: usize,
+) -> Option<(usize, usize, usize)> {
+    let (line_start, line_end) = lines[index];
+    let mut start = line_start;
+    while start < line_end && is_space(characters[start]) {
+        start += 1;
+    }
+    if start == line_end {
+        return None;
+    }
+    let (open_len, close): (usize, String) = if starts_with(characters, start, "$$") {
+        (2, "$$".to_owned())
+    } else if starts_with(characters, start, "\\[") {
+        (2, "\\]".to_owned())
+    } else if starts_with(characters, start, "\\begin{") {
+        let env_start = start + "\\begin{".chars().count();
+        let mut env_end = env_start;
+        while env_end < characters.len() && characters[env_end] != '}' {
+            env_end += 1;
+        }
+        if env_end >= characters.len() {
+            return None;
+        }
+        let environment: String = characters[env_start..env_end].iter().collect();
+        if !matches!(
+            environment.as_str(),
+            "equation" | "align" | "alignat" | "gather" | "multline"
+        ) {
+            return None;
+        }
+        (env_end + 1 - start, format!("\\end{{{environment}}}"))
+    } else {
+        return None;
+    };
+    let close_at = find(characters, start + open_len, &close)?;
+    let mut last_line = index;
+    while last_line + 1 < lines.len() && lines[last_line + 1].0 <= close_at {
+        last_line += 1;
+    }
+    let end = lines[last_line].1;
+    if close_at >= end {
+        return None;
+    }
+    // The atom ends at the line end so prose sharing the closing line is not
+    // dropped from the index; only the leading delimiter moves the start.
+    Some((last_line, start, end))
+}
+
+/// `true` when the trimmed line starts and ends with `|` (a pipe-table row).
+fn is_pipe_row(characters: &[char], start: usize, end: usize) -> bool {
+    let (start, end) = trimmed_bounds(characters, start, end);
+    end > start + 1 && characters[start] == '|' && characters[end - 1] == '|'
+}
+
+/// `| --- | :---: |` style delimiter row.
+fn is_table_delimiter(characters: &[char], start: usize, end: usize) -> bool {
+    let (start, end) = trimmed_bounds(characters, start, end);
+    if end <= start + 1 || characters[start] != '|' || characters[end - 1] != '|' {
+        return false;
+    }
+    let mut cells = 0_usize;
+    let mut cell_start = start + 1;
+    for index in start + 1..end {
+        if characters[index] != '|' {
+            continue;
+        }
+        if !is_delimiter_cell(characters, cell_start, index) {
+            return false;
+        }
+        cells += 1;
+        cell_start = index + 1;
+    }
+    cells > 0
+}
+
+fn is_delimiter_cell(characters: &[char], start: usize, end: usize) -> bool {
+    let (start, end) = trimmed_bounds(characters, start, end);
+    let mut dashes = 0_usize;
+    for character in &characters[start..end] {
+        match character {
+            '-' => dashes += 1,
+            ':' => {}
+            _ => return false,
+        }
+    }
+    dashes > 0
+}
+
+/// Trim spaces from a range, returning its code-point bounds.
+fn trimmed_bounds(characters: &[char], start: usize, end: usize) -> (usize, usize) {
+    let mut start = start;
+    let mut end = end;
+    while start < end && is_space(characters[start]) {
+        start += 1;
+    }
+    while end > start && is_space(characters[end - 1]) {
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// `characters[at..]` starts with the ASCII/Unicode `text`.
+fn starts_with(characters: &[char], at: usize, text: &str) -> bool {
+    let mut offset = 0_usize;
+    for expected in text.chars() {
+        if characters.get(at + offset) != Some(&expected) {
+            return false;
+        }
+        offset += 1;
+    }
+    true
+}
+
+/// The first index at or after `from` where `text` occurs.
+fn find(characters: &[char], from: usize, text: &str) -> Option<usize> {
+    let needle: Vec<char> = text.chars().collect();
+    if needle.is_empty() {
+        return Some(from);
+    }
+    let mut index = from;
+    while index + needle.len() <= characters.len() {
+        if characters[index..index + needle.len()] == needle[..] {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The `" / "`-joined non-empty heading path.
+fn joined_heading(headings: &[String]) -> String {
+    headings
+        .iter()
+        .filter(|heading| !heading.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Whether a line that starts like an ATX heading is over the bounded profile's
+/// heading cap.  Checked before [`heading_match`], whose backtracking would
+/// otherwise rescan a long line quadratically before the cap could reject it.
+fn heading_exceeds_cap(characters: &[char], start: usize, end: usize) -> bool {
+    let mut index = start;
+    while index < end && index - start < 3 && is_space(characters[index]) {
+        index += 1;
+    }
+    if index == start + 3 && index < end && is_space(characters[index]) {
+        return false;
+    }
+    let hash_start = index;
+    while index < end && characters[index] == '#' && index - hash_start < 6 {
+        index += 1;
+    }
+    index > hash_start
+        && index < end
+        && is_space(characters[index])
+        && utf16_len_range(characters, start, end) > MAX_INDEX_HEADING_UTF16
 }
 
 /// `chunking.py:120-178`: sentence grouping, the 80-token overlap pass and the
 /// content assembly.
-fn group_chunks(characters: &[char], blocks: &[Block], target: usize) -> Vec<Chunk> {
+fn group_chunks(
+    characters: &[char],
+    blocks: &[Block],
+    target: usize,
+    profile: ChunkProfile,
+) -> Result<Vec<Chunk>, ChunkError> {
     let overlap = if target >= 160 { 80 } else { 0 };
     let limit = target - if overlap > 0 { overlap + 2 } else { 0 };
+    let bounded = profile.contains(ChunkProfile::BOUNDED);
+    let mut budget = Budget::new(MAX_INDEX_BUDGET_BYTES);
+    let mut structures = 0_usize;
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut units: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut chunk_length = 0_usize;
     for block in blocks {
-        let sentences = sentence_ranges(characters, block.start, block.end, block.code);
+        match &block.kind {
+            BlockKind::Table(table) if profile.contains(ChunkProfile::TABLES) => {
+                structures = charge_structures(structures, table.rows.len(), bounded)?;
+                emit_table_chunks(
+                    &mut chunks,
+                    &mut units,
+                    characters,
+                    block,
+                    table,
+                    limit,
+                    bounded,
+                );
+                // A table never merges with prose on either side.
+                chunk_length = limit;
+                continue;
+            }
+            BlockKind::Atom if profile.contains(ChunkProfile::FORMULAS) => {
+                structures = charge_structures(structures, 1, bounded)?;
+                chunks.push(Chunk {
+                    heading: block.heading.clone(),
+                    spans: vec![(block.start, block.end)],
+                    content: String::new(),
+                });
+                units.push(Vec::new());
+                chunk_length = limit;
+                continue;
+            }
+            _ => {}
+        }
+        let mut sentences = sentence_ranges(characters, block.start, block.end, block.code);
+        if bounded {
+            sentences = split_oversized_units(characters, &sentences);
+            structures = charge_structures(structures, sentences.len(), bounded)?;
+        }
         // Group boundaries are sentence starts, so each group covers a whole
         // run of `sentences`; `size` is that run's UTF-16 length, accumulated
         // here instead of rescanning the group.
@@ -317,7 +851,23 @@ fn group_chunks(characters: &[char], blocks: &[Block], target: usize) -> Vec<Chu
     }
 
     for chunk_index in (1..chunks.len()).rev() {
-        if overlap == 0 || chunks[chunk_index - 1].heading != chunks[chunk_index].heading {
+        if overlap == 0
+            || chunks[chunk_index - 1].heading != chunks[chunk_index].heading
+            || units[chunk_index - 1].is_empty()
+            || units[chunk_index].is_empty()
+        {
+            continue;
+        }
+        // The reference always prepends at least one sentence, which would
+        // double a hard-cut 64 Ki piece.  Bounded mode drops the prefix when
+        // either side already owns a unit over the body budget, so a piece
+        // that cannot fit stays one bounded chunk.
+        if bounded
+            && units[chunk_index - 1]
+                .iter()
+                .chain(units[chunk_index].iter())
+                .any(|&(start, end)| utf16_len_range(characters, start, end) > limit)
+        {
             continue;
         }
         let mut prefix: Vec<(usize, usize)> = Vec::new();
@@ -350,8 +900,157 @@ fn group_chunks(characters: &[char], blocks: &[Block], target: usize) -> Vec<Chu
         }
         chunk.content = source_content_from(characters, &merged);
         chunk.spans = merged;
+        if bounded {
+            budget.charge(chunk.content.len())?;
+        }
     }
-    chunks
+    Ok(chunks)
+}
+
+/// Emit one chunk per row batch, each repeating the table header.
+///
+/// The header span includes its line break, so [`source_content_from`]
+/// concatenates `header\nrows` without a synthetic paragraph gap.  The second
+/// span is the batch's rows, which is the citation a reader highlights.
+fn emit_table_chunks(
+    chunks: &mut Vec<Chunk>,
+    units: &mut Vec<Vec<(usize, usize)>>,
+    characters: &[char],
+    block: &Block,
+    table: &TableBlock,
+    limit: usize,
+    bounded: bool,
+) {
+    let rows: Vec<(usize, usize)> = if bounded {
+        table
+            .rows
+            .iter()
+            .flat_map(|row| split_oversized_units(characters, &[*row]))
+            .collect()
+    } else {
+        table.rows.clone()
+    };
+    let header_size = utf16_len_range(characters, table.header.0, table.header.1);
+    let mut row_index = 0_usize;
+    while row_index < rows.len() {
+        let (first_start, mut batch_end) = rows[row_index];
+        let mut size = header_size + utf16_len_range(characters, first_start, batch_end);
+        row_index += 1;
+        while row_index < rows.len() {
+            let (row_start, row_end) = rows[row_index];
+            let row_size = utf16_len_range(characters, row_start, row_end);
+            if size + row_size > limit {
+                break;
+            }
+            batch_end = row_end;
+            size += row_size;
+            row_index += 1;
+        }
+        chunks.push(Chunk {
+            heading: block.heading.clone(),
+            spans: vec![table.header, (first_start, batch_end)],
+            content: String::new(),
+        });
+        units.push(Vec::new());
+    }
+}
+
+/// Charge `add` structures against the bounded-profile cap.
+fn charge_structures(count: usize, add: usize, bounded: bool) -> Result<usize, ChunkError> {
+    if !bounded {
+        return Ok(count);
+    }
+    let count = count.checked_add(add).ok_or(ChunkError::ResourceLimit {
+        what: "structure items",
+    })?;
+    if count > MAX_INDEX_STRUCTURE_ITEMS {
+        return Err(ChunkError::ResourceLimit {
+            what: "sentence boundaries",
+        });
+    }
+    Ok(count)
+}
+
+/// A byte budget for the content the bounded profile produces.
+struct Budget {
+    used: usize,
+    limit: usize,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), ChunkError> {
+        let what = "byte budget";
+        self.used = self
+            .used
+            .checked_add(bytes)
+            .ok_or(ChunkError::ResourceLimit { what })?;
+        if self.used > self.limit {
+            return Err(ChunkError::ResourceLimit { what });
+        }
+        Ok(())
+    }
+}
+
+/// Hard-cut every unit longer than [`MAX_INDEX_UNIT_UTF16`] at its last
+/// whitespace, so one minified line or blob cannot become an unbounded chunk.
+/// A unit with no whitespace at the cap is cut at the cap.  A CRLF pair is
+/// kept together.
+fn split_oversized_units(characters: &[char], units: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut result = Vec::with_capacity(units.len());
+    for &(start, end) in units {
+        if utf16_len_range(characters, start, end) <= MAX_INDEX_UNIT_UTF16 {
+            result.push((start, end));
+            continue;
+        }
+        let mut cursor = start;
+        while cursor < end {
+            let mut width = 0_usize;
+            let mut piece_end = cursor;
+            while piece_end < end {
+                let unit = if characters[piece_end] as u32 >= 0x1_0000 {
+                    2
+                } else {
+                    1
+                };
+                if width + unit > MAX_INDEX_UNIT_UTF16 {
+                    break;
+                }
+                width += unit;
+                piece_end += 1;
+            }
+            if piece_end >= end {
+                result.push((cursor, end));
+                break;
+            }
+            let mut cut = piece_end;
+            let mut index = piece_end;
+            let mut found = false;
+            while index > cursor + 1 {
+                index -= 1;
+                if is_space(characters[index]) {
+                    cut = index + 1;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                cut = piece_end;
+            }
+            if cut > cursor && cut < end && characters[cut - 1] == '\r' && characters[cut] == '\n' {
+                cut -= 1;
+            }
+            if cut <= cursor {
+                cut = piece_end;
+            }
+            result.push((cursor, cut));
+            cursor = cut;
+        }
+    }
+    result
 }
 
 /// One flushed Markdown block (`chunking.py:88-93`).
@@ -360,6 +1059,24 @@ struct Block {
     start: usize,
     end: usize,
     code: bool,
+    kind: BlockKind,
+}
+
+/// How the opt-in profiles treat a block.
+enum BlockKind {
+    /// Ordinary prose or code: sentence grouping.
+    Text,
+    /// A display formula: one chunk, no overlap.
+    Atom,
+    /// A pipe table: header plus row batches.
+    Table(TableBlock),
+}
+
+struct TableBlock {
+    /// Header line including its break.
+    header: (usize, usize),
+    /// Data-row ranges, each excluding its break.
+    rows: Vec<(usize, usize)>,
 }
 
 /// One emitted group of whole sentences (`chunking.py:126-140`).
@@ -391,20 +1108,227 @@ fn flush(
     let start = lines[first_index].0;
     let end = lines[last].1;
     if !is_blank(&characters[start..end]) {
-        let heading = headings
-            .iter()
-            .filter(|heading| !heading.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" / ");
         blocks.push(Block {
-            heading,
+            heading: joined_heading(headings),
             start,
             end,
             code,
+            kind: BlockKind::Text,
         });
     }
     *first = None;
+}
+
+/// The character ranges the embedded-resource profile removes: `data:` URIs,
+/// `<svg>...</svg>` blocks, Markdown image destinations (keeping the alt text)
+/// and reference definitions.
+///
+/// Ranges are half-open code-point offsets into `characters`; nothing is
+/// deleted, so every span emitted after the exclusion still indexes the
+/// unfiltered document.
+fn excluded_ranges(characters: &[char]) -> Vec<(usize, usize)> {
+    let length = characters.len();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0_usize;
+    while index < length {
+        if starts_with_ascii_case(characters, index, "data:")
+            && (index == 0 || !characters[index - 1].is_ascii_alphanumeric())
+        {
+            let mut end = index + 5;
+            while end < length && !is_resource_end(characters[end]) {
+                end += 1;
+            }
+            ranges.push((index, end));
+            index = end;
+            continue;
+        }
+        if starts_with_ascii_case(characters, index, "<svg")
+            && (index + 4 == length
+                || is_space(characters[index + 4])
+                || characters[index + 4] == '>')
+        {
+            let end = match find_ascii_case(characters, index + 4, "</svg>") {
+                Some(at) => at + 6,
+                None => line_end_at(characters, index),
+            };
+            ranges.push((index, end));
+            index = end;
+            continue;
+        }
+        if characters[index] == '!' && characters.get(index + 1) == Some(&'[') {
+            if let Some(alt_end) = find_char(characters, index + 2, ']') {
+                if characters.get(alt_end + 1) == Some(&'(') {
+                    if let Some(target_end) = find_char(characters, alt_end + 2, ')') {
+                        // Keep `![alt]`; drop the destination parentheses.
+                        ranges.push((alt_end + 1, target_end + 1));
+                        index = target_end + 1;
+                        continue;
+                    }
+                } else if characters.get(alt_end + 1) == Some(&'[') {
+                    if let Some(label_end) = find_char(characters, alt_end + 2, ']') {
+                        ranges.push((alt_end + 1, label_end + 1));
+                        index = label_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if is_line_start(characters, index) {
+            if let Some(end) = reference_definition_end(characters, index) {
+                ranges.push((index, end));
+                index = end;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Replace each block that overlaps an excluded range with the allowed text
+/// segments around it.  A table or formula that contains a payload is no
+/// longer an atom; its lines become ordinary text segments.
+fn exclude_blocks(
+    characters: &[char],
+    blocks: Vec<Block>,
+    excluded: &[(usize, usize)],
+) -> Vec<Block> {
+    let mut result = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if !range_overlaps(block.start, block.end, excluded) {
+            result.push(block);
+            continue;
+        }
+        for (start, end) in allowed_segments(block.start, block.end, excluded) {
+            if end <= start || is_blank(&characters[start..end]) {
+                continue;
+            }
+            result.push(Block {
+                heading: block.heading.clone(),
+                start,
+                end,
+                code: block.code,
+                kind: BlockKind::Text,
+            });
+        }
+    }
+    result
+}
+
+/// The complement of `excluded` inside `[start, end)`.
+fn allowed_segments(start: usize, end: usize, excluded: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut segments = Vec::new();
+    let mut cursor = start;
+    for &(excluded_start, excluded_end) in excluded {
+        if excluded_end <= cursor {
+            continue;
+        }
+        if excluded_start >= end {
+            break;
+        }
+        if excluded_start > cursor {
+            segments.push((cursor, excluded_start.min(end)));
+        }
+        cursor = cursor.max(excluded_end);
+        if cursor >= end {
+            break;
+        }
+    }
+    if cursor < end {
+        segments.push((cursor, end));
+    }
+    segments
+}
+
+fn range_overlaps(start: usize, end: usize, excluded: &[(usize, usize)]) -> bool {
+    excluded
+        .iter()
+        .any(|&(excluded_start, excluded_end)| excluded_start < end && excluded_end > start)
+}
+
+/// A `data:` URI ends at whitespace or a delimiter, whichever comes first.
+fn is_resource_end(character: char) -> bool {
+    is_space(character) || matches!(character, ')' | '"' | '\'' | '>' | ']' | '}' | '<')
+}
+
+fn starts_with_ascii_case(characters: &[char], at: usize, text: &str) -> bool {
+    let mut offset = 0_usize;
+    for expected in text.chars() {
+        let Some(&actual) = characters.get(at + offset) else {
+            return false;
+        };
+        if actual.to_ascii_lowercase() != expected.to_ascii_lowercase() {
+            return false;
+        }
+        offset += 1;
+    }
+    true
+}
+
+fn find_ascii_case(characters: &[char], from: usize, text: &str) -> Option<usize> {
+    let mut index = from;
+    while index < characters.len() {
+        if starts_with_ascii_case(characters, index, text) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn find_char(characters: &[char], from: usize, wanted: char) -> Option<usize> {
+    let mut index = from;
+    while index < characters.len() {
+        if characters[index] == wanted {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn line_end_at(characters: &[char], from: usize) -> usize {
+    let mut end = from;
+    while end < characters.len() && characters[end] != '\n' && characters[end] != '\r' {
+        end += 1;
+    }
+    end
+}
+
+fn is_line_start(characters: &[char], index: usize) -> bool {
+    index == 0 || matches!(characters[index - 1], '\n' | '\r')
+}
+
+/// A `[label]: target` reference definition runs to its line end.
+fn reference_definition_end(characters: &[char], index: usize) -> Option<usize> {
+    let mut cursor = index;
+    let mut spaces = 0_usize;
+    while cursor < characters.len() && spaces < 3 && matches!(characters[cursor], ' ' | '\t') {
+        cursor += 1;
+        spaces += 1;
+    }
+    if characters.get(cursor) != Some(&'[') {
+        return None;
+    }
+    let mut close = cursor + 1;
+    while close < characters.len() && !matches!(characters[close], ']' | '\n' | '\r') {
+        close += 1;
+    }
+    if characters.get(close) != Some(&']') || characters.get(close + 1) != Some(&':') {
+        return None;
+    }
+    Some(line_end_at(characters, close + 2))
 }
 
 /// `chunking.py:22-51` `sentence_ranges`.
@@ -775,6 +1699,234 @@ mod tests {
         assert_eq!(chunks[0].spans, vec![(4, 10), (10011, 10018)]);
     }
 
+    /// The exact default output this fixture produced before the opt-in
+    /// profiles existed.  The opt-in profiles must not move a default span or
+    /// content byte: this is the chunk-level Gate D3 guard.
+    #[test]
+    fn default_profile_keeps_the_pre_change_fixture() {
+        let source = "# Guide\nIntro sentence. Second sentence.\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n\n$$ y = f(x) $$ (1)\n\n![alt text](data:image/png;base64,AAAA)\n\nTail sentence.\n";
+        let expected = vec![
+            Chunk {
+                heading: "Guide".to_owned(),
+                spans: vec![(8, 40)],
+                content: "Intro sentence. Second sentence.".to_owned(),
+            },
+            Chunk {
+                heading: "Guide".to_owned(),
+                spans: vec![(8, 40), (42, 99), (101, 119)],
+                content: "Intro sentence. Second sentence.\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n\n$$ y = f(x) $$ (1)".to_owned(),
+            },
+            Chunk {
+                heading: "Guide".to_owned(),
+                spans: vec![(42, 99), (101, 119), (121, 160), (162, 176)],
+                content: "| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n\n$$ y = f(x) $$ (1)\n\n![alt text](data:image/png;base64,AAAA)\n\nTail sentence.".to_owned(),
+            },
+        ];
+        assert_eq!(
+            chunk_document(source, 160, Some("guide.md")).expect("a valid target"),
+            expected
+        );
+        assert_eq!(
+            chunk_document_with(source, 160, Some("guide.md"), ChunkProfile::DEFAULT)
+                .expect("a valid target"),
+            expected
+        );
+    }
+
+    #[test]
+    fn table_profile_repeats_the_header_for_each_row_batch() {
+        let source = "# Guide\nIntro.\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n| gamma | 3 |\n\nTail.\n";
+        let chunks = chunk_document_with(source, 40, Some("guide.md"), ChunkProfile::TABLES)
+            .expect("a valid target");
+        let characters: Vec<char> = source.chars().collect();
+        let rows = ["| alpha | 1 |", "| beta | 2 |", "| gamma | 3 |"];
+        assert_eq!(chunks.len(), 5, "{chunks:?}");
+        assert_eq!(chunks[0].content, "Intro.");
+        assert_eq!(chunks[4].content, "Tail.");
+        for (chunk, row) in chunks[1..4].iter().zip(rows) {
+            assert_eq!(chunk.heading, "Guide");
+            assert_eq!(chunk.content, format!("| Name | Value |\n{row}"));
+            assert_eq!(chunk.spans.len(), 2, "header plus one row group");
+            let header: String = characters[chunk.spans[0].0..chunk.spans[0].1]
+                .iter()
+                .collect();
+            let cited: String = characters[chunk.spans[1].0..chunk.spans[1].1]
+                .iter()
+                .collect();
+            assert_eq!(header, "| Name | Value |\n");
+            assert_eq!(cited, row, "the citation covers exactly the cited row");
+        }
+    }
+
+    #[test]
+    fn table_profile_keeps_a_small_table_in_one_batch() {
+        let source = "# G\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let chunks = chunk_document_with(source, 2200, Some("guide.md"), ChunkProfile::TABLES)
+            .expect("a valid target");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].spans.len(), 2, "header plus both rows");
+        assert_eq!(
+            chunks[0].content, "| A | B |\n| 1 | 2 |\n| 3 | 4 |",
+            "the delimiter row is not indexed"
+        );
+    }
+
+    #[test]
+    fn formula_profile_keeps_a_display_formula_as_one_atom() {
+        let source = "# Math\nbefore.\n\n$$ y = f(x) $$ (1)\n\nafter.\n";
+        let chunks = chunk_document_with(source, 20, Some("guide.md"), ChunkProfile::FORMULAS)
+            .expect("a valid target");
+        assert_eq!(chunks.len(), 3, "{chunks:?}");
+        assert_eq!(chunks[0].content, "before.");
+        assert_eq!(chunks[1].heading, "Math");
+        assert_eq!(chunks[1].content, "$$ y = f(x) $$ (1)");
+        assert_eq!(chunks[1].spans.len(), 1, "an atom gets no overlap prefix");
+        assert_eq!(chunks[2].content, "after.");
+    }
+
+    #[test]
+    fn formula_profile_recognises_environment_blocks() {
+        let source = "# Math\n\\begin{align}\na &= b\n\\end{align}\n\ntail.\n";
+        let chunks = chunk_document_with(source, 20, Some("guide.md"), ChunkProfile::FORMULAS)
+            .expect("a valid target");
+        assert_eq!(chunks.len(), 2, "{chunks:?}");
+        assert_eq!(chunks[0].content, "\\begin{align}\na &= b\n\\end{align}");
+        assert_eq!(chunks[1].content, "tail.");
+    }
+
+    #[test]
+    fn an_oversized_formula_falls_back_to_regular_splitting() {
+        // Longer than `MAX_FORMULA_ATOM_UTF16`, so it is not one atom; normal
+        // sentence grouping produces several chunks instead.
+        let body = "x. ".repeat(100_000);
+        let source = format!("# Math\n$$\n{body}\n$$\n");
+        let chunks = chunk_document_with(&source, 2200, Some("guide.md"), ChunkProfile::FORMULAS)
+            .expect("a valid target");
+        assert!(chunks.len() > 1, "{:?}", chunks.len());
+    }
+
+    #[test]
+    fn bounded_profile_splits_an_oversized_unit_at_whitespace() {
+        let source = format!("# H\n{}", "word ".repeat(40_000));
+        let chunks = chunk_document_with(&source, 2200, Some("guide.md"), ChunkProfile::BOUNDED)
+            .expect("a valid target");
+        assert!(chunks.len() >= 4, "{} chunks", chunks.len());
+        for chunk in &chunks {
+            assert!(
+                utf16_length(&chunk.content) <= MAX_INDEX_UNIT_UTF16,
+                "piece is {} units",
+                utf16_length(&chunk.content)
+            );
+        }
+        let default = chunk_document(&source, 2200, Some("guide.md")).expect("a valid target");
+        assert_eq!(default.len(), 1);
+        assert!(utf16_length(&default[0].content) > MAX_INDEX_UNIT_UTF16);
+    }
+
+    #[test]
+    fn bounded_profile_rejects_too_many_line_breaks() {
+        let source = "\n".repeat(MAX_INDEX_STRUCTURE_ITEMS + 1);
+        assert_eq!(
+            chunk_document_with(&source, 2200, Some("guide.md"), ChunkProfile::BOUNDED),
+            Err(ChunkError::ResourceLimit {
+                what: "line breaks"
+            })
+        );
+    }
+
+    #[test]
+    fn bounded_profile_rejects_an_oversized_heading() {
+        let source = format!("# {}\nbody.", "x".repeat(MAX_INDEX_HEADING_UTF16 + 1));
+        assert_eq!(
+            chunk_document_with(&source, 2200, Some("guide.md"), ChunkProfile::BOUNDED),
+            Err(ChunkError::ResourceLimit { what: "heading" })
+        );
+    }
+
+    #[test]
+    fn bounded_budget_and_structure_charges_are_checked() {
+        let mut budget = Budget::new(10);
+        budget.charge(6).expect("inside the budget");
+        assert_eq!(
+            budget.charge(5),
+            Err(ChunkError::ResourceLimit {
+                what: "byte budget"
+            })
+        );
+        assert_eq!(
+            charge_structures(MAX_INDEX_STRUCTURE_ITEMS, 1, true),
+            Err(ChunkError::ResourceLimit {
+                what: "sentence boundaries"
+            })
+        );
+        assert_eq!(
+            charge_structures(usize::MAX, 1, true),
+            Err(ChunkError::ResourceLimit {
+                what: "structure items"
+            })
+        );
+        assert!(charge_structures(MAX_INDEX_STRUCTURE_ITEMS, 1, false).is_ok());
+    }
+
+    #[test]
+    fn resource_profile_excludes_data_uris_and_svg_blocks() {
+        let source = "# R\nalt text ![diagram](data:image/png;base64,AAAA) tail.\n\n<svg width=\"1\"><path d=\"M0\"/></svg>\n\nAfter.\n";
+        let chunks = chunk_document_with(source, 512, Some("guide.md"), ChunkProfile::RESOURCES)
+            .expect("a valid target");
+        let characters: Vec<char> = source.chars().collect();
+        for chunk in &chunks {
+            assert!(!chunk.content.contains("data:image"), "{chunk:?}");
+            assert!(!chunk.content.contains("<svg"), "{chunk:?}");
+            assert!(!chunk.content.contains("base64"), "{chunk:?}");
+            assert_eq!(
+                source_content_from(&characters, &chunk.spans),
+                chunk.content,
+                "spans must still index the unfiltered text"
+            );
+        }
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk.content.contains("![diagram]")),
+            "the alt text stays: {chunks:?}"
+        );
+        assert!(chunks.iter().any(|chunk| chunk.content.contains("After.")));
+
+        let default = chunk_document(source, 512, Some("guide.md")).expect("a valid target");
+        assert!(default
+            .iter()
+            .any(|chunk| chunk.content.contains("data:image")));
+    }
+
+    #[test]
+    fn resource_profile_excludes_image_targets_and_definitions() {
+        let source = "# G\n![alt](pic.png)\n\n![ref][id]\n\n[id]: target \"title\"\n";
+        let chunks = chunk_document_with(source, 512, Some("guide.md"), ChunkProfile::RESOURCES)
+            .expect("a valid target");
+        for chunk in &chunks {
+            assert!(!chunk.content.contains("pic.png"), "{chunk:?}");
+            assert!(!chunk.content.contains("target"), "{chunk:?}");
+        }
+        assert!(chunks.iter().any(|chunk| chunk.content.contains("![alt]")));
+        assert!(chunks.iter().any(|chunk| chunk.content.contains("![ref]")));
+    }
+
+    #[test]
+    fn resource_profile_leaves_plain_files_and_other_profiles_alone() {
+        let source = "![alt](pic.png)";
+        let plain = chunk_document_with(source, 512, Some("note.txt"), ChunkProfile::RESOURCES)
+            .expect("a valid target");
+        assert_eq!(plain[0].content, source, "only markdown/html is filtered");
+        let default = chunk_document(source, 512, Some("guide.md")).expect("a valid target");
+        assert_eq!(default[0].content, source);
+
+        // A word that merely ends in `data:` is not a URI scheme.
+        let prose = "metadata: not a resource";
+        let chunks = chunk_document_with(prose, 512, Some("guide.md"), ChunkProfile::RESOURCES)
+            .expect("a valid target");
+        assert_eq!(chunks[0].content, prose);
+    }
+
     #[test]
     fn target_below_two_is_the_reference_value_error() {
         // `chunking.py:66` raises ValueError; the port reports it, and neither
@@ -802,7 +1954,8 @@ mod tests {
             target >= 2,
             "chunk target must be at least two characters (chunking.py:66)"
         );
-        let (characters, blocks) = split_blocks(source, path);
+        let (characters, blocks) = split_blocks(source, path, ChunkProfile::DEFAULT)
+            .expect("the default profile is unbounded");
         let overlap = if target >= 160 { 80 } else { 0 };
         let limit = target - if overlap > 0 { overlap + 2 } else { 0 };
         let mut chunks: Vec<Chunk> = Vec::new();

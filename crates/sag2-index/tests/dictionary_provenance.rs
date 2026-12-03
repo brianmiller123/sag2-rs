@@ -36,6 +36,7 @@ fn options(profile: Profile) -> IndexOptions {
         index_workers: 1,
         source_dir: None,
         profile,
+        chunk_profile: Default::default(),
         dictionary_dir: None,
         rebuild: RebuildPolicy::Always,
         force: false,
