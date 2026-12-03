@@ -18,6 +18,19 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Added
 
+- Judge round concurrency and deadlines: `BatchedJudge::with_concurrency(n)` holds at most
+  `n` batches in flight and merges answers and `RoundUsage::batches` in request order, so the
+  first failing batch in that order is the round's error whatever the completion order
+  (`n = 0` is treated as one); `BatchedJudge::with_deadline(Duration)` starts no further batch
+  once the round's budget is spent, after the batches in flight finish.
+  `HttpTransport::with_retry_total` and `JudgeConfig::retry_total` (600 s by default, SAG-Wiki's
+  `retry_total_secs`) bound one HTTP request — its attempts and the delays between them — past
+  which no attempt starts and the request ends. Both limits report
+  `JudgeError::Deadline { limit }` (the bench classifies it as `judge_deadline`), and a
+  concurrent round's canceller still ends every worker's in-flight request and delay. The
+  default concurrency stays 1 — the sequential reference loop byte for byte, so its payloads
+  and answers are unchanged — no round has a deadline unless `with_deadline` sets one, and
+  `ReplayTransport`/Gate C are unaffected (`4f63152`) (`#sagwiki-B14`).
 - `IndexOptions::incremental`, `sag2_index::update_from_directory` /
   `UpdateReport`, `sag2-cli build --incremental` and `sag2-cli update` — the
   opt-in per-document incremental mode (S3-4,
