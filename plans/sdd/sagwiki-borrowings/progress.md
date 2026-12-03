@@ -121,6 +121,17 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
 - Wave 3c in flight: B22 (`sag2-server` HTTP API), B16 (incremental mode). Then the chunk-profile CLI
   flag, delivery docs/CHANGELOG, final gates and acceptance.
 
+## Wave 3c merges
+- B22 `4ab9eaf`/`9932c39` merged `56cc906`: `crates/sag2-server` (library + binary), read-only
+  `POST /v1/search` (`fast` BM25 / `deep` judged, 409 without a judge), `GET /v1/status`,
+  `GET /v1/folders`; std TCP + `httparse` + `serde_json` (no new downloads); materialised
+  `paths`/`exclude` -> 400; loopback/no-auth assumption documented. Merge deduped the duplicate
+  `source_files` accessor (tool version kept). `sag2-server` 10/10, `tools` 9/9, build_search 21/21.
+- Build flags `ffd13fa`/`07627ce` merged `c680a93`: `build --chunk-profile` (tables/formulas/bounded/
+  resources/structured/all; default unchanged) and `build --source-dir` (contentless CLI build so
+  read/grep/list/MCP work). `build_search` 25/25, CLI bin 43/43, skill drift test green.
+- B16 (incremental) still in flight; delivery docs/CHANGELOG and the final gates/QC/acceptance follow.
+
 ## B8 / B18 result
 - B8 `3c4dab6` merged `d2efd99`: `line_column` (1-based, code-point columns) + `Hit::line_column`
   + CLI `--with-line-columns` (fifth field; default line unchanged). `chunk` 12/12, `a_hit_cites` 1/1,
