@@ -98,6 +98,9 @@ impl ChunkProfile {
     /// Oversized sentences/lines are hard-cut and structure caps are enforced
     /// (S2-3).
     pub const BOUNDED: Self = Self { bits: 4 };
+    /// `data:` URIs, `<svg>` blocks and image targets/definitions are excluded
+    /// while their original offsets are kept (S2-5).
+    pub const RESOURCES: Self = Self { bits: 8 };
     /// Table and formula awareness (S2-2 + S2-7).
     pub const STRUCTURED: Self = Self {
         bits: Self::TABLES.bits | Self::FORMULAS.bits,
@@ -213,6 +216,7 @@ fn split_blocks(
         .unwrap_or("document.md");
     let suffix = suffix_lower(file);
     let markdown = suffix == ".md" || suffix == ".markdown";
+    let resources = markdown || matches!(suffix.as_str(), ".html" | ".htm");
     let code = CODE_SUFFIXES.contains(&suffix.as_str())
         || matches!(
             file_name(file),
@@ -261,9 +265,13 @@ fn split_blocks(
             });
         }
     } else {
-        let mut remaining = special_blocks(&characters, &lines, profile)
-            .into_iter()
-            .peekable();
+        let specials =
+            if profile.contains(ChunkProfile::TABLES) || profile.contains(ChunkProfile::FORMULAS) {
+                special_blocks(&characters, &lines, profile)
+            } else {
+                Vec::new()
+            };
+        let mut remaining = specials.into_iter().peekable();
         let mut line_index = 0_usize;
         while line_index < lines.len() {
             if remaining.peek().map(Special::start_line) == Some(line_index) {
@@ -412,6 +420,12 @@ fn split_blocks(
         return Err(ChunkError::ResourceLimit {
             what: "structure items",
         });
+    }
+    if profile.contains(ChunkProfile::RESOURCES) && resources {
+        let excluded = excluded_ranges(&characters);
+        if !excluded.is_empty() {
+            blocks = exclude_blocks(&characters, blocks, &excluded);
+        }
     }
 
     Ok((characters, blocks))
@@ -1105,6 +1119,218 @@ fn flush(
     *first = None;
 }
 
+/// The character ranges the embedded-resource profile removes: `data:` URIs,
+/// `<svg>...</svg>` blocks, Markdown image destinations (keeping the alt text)
+/// and reference definitions.
+///
+/// Ranges are half-open code-point offsets into `characters`; nothing is
+/// deleted, so every span emitted after the exclusion still indexes the
+/// unfiltered document.
+fn excluded_ranges(characters: &[char]) -> Vec<(usize, usize)> {
+    let length = characters.len();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut index = 0_usize;
+    while index < length {
+        if starts_with_ascii_case(characters, index, "data:")
+            && (index == 0 || !characters[index - 1].is_ascii_alphanumeric())
+        {
+            let mut end = index + 5;
+            while end < length && !is_resource_end(characters[end]) {
+                end += 1;
+            }
+            ranges.push((index, end));
+            index = end;
+            continue;
+        }
+        if starts_with_ascii_case(characters, index, "<svg")
+            && (index + 4 == length
+                || is_space(characters[index + 4])
+                || characters[index + 4] == '>')
+        {
+            let end = match find_ascii_case(characters, index + 4, "</svg>") {
+                Some(at) => at + 6,
+                None => line_end_at(characters, index),
+            };
+            ranges.push((index, end));
+            index = end;
+            continue;
+        }
+        if characters[index] == '!' && characters.get(index + 1) == Some(&'[') {
+            if let Some(alt_end) = find_char(characters, index + 2, ']') {
+                if characters.get(alt_end + 1) == Some(&'(') {
+                    if let Some(target_end) = find_char(characters, alt_end + 2, ')') {
+                        // Keep `![alt]`; drop the destination parentheses.
+                        ranges.push((alt_end + 1, target_end + 1));
+                        index = target_end + 1;
+                        continue;
+                    }
+                } else if characters.get(alt_end + 1) == Some(&'[') {
+                    if let Some(label_end) = find_char(characters, alt_end + 2, ']') {
+                        ranges.push((alt_end + 1, label_end + 1));
+                        index = label_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if is_line_start(characters, index) {
+            if let Some(end) = reference_definition_end(characters, index) {
+                ranges.push((index, end));
+                index = end;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Replace each block that overlaps an excluded range with the allowed text
+/// segments around it.  A table or formula that contains a payload is no
+/// longer an atom; its lines become ordinary text segments.
+fn exclude_blocks(
+    characters: &[char],
+    blocks: Vec<Block>,
+    excluded: &[(usize, usize)],
+) -> Vec<Block> {
+    let mut result = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if !range_overlaps(block.start, block.end, excluded) {
+            result.push(block);
+            continue;
+        }
+        for (start, end) in allowed_segments(block.start, block.end, excluded) {
+            if end <= start || is_blank(&characters[start..end]) {
+                continue;
+            }
+            result.push(Block {
+                heading: block.heading.clone(),
+                start,
+                end,
+                code: block.code,
+                kind: BlockKind::Text,
+            });
+        }
+    }
+    result
+}
+
+/// The complement of `excluded` inside `[start, end)`.
+fn allowed_segments(start: usize, end: usize, excluded: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut segments = Vec::new();
+    let mut cursor = start;
+    for &(excluded_start, excluded_end) in excluded {
+        if excluded_end <= cursor {
+            continue;
+        }
+        if excluded_start >= end {
+            break;
+        }
+        if excluded_start > cursor {
+            segments.push((cursor, excluded_start.min(end)));
+        }
+        cursor = cursor.max(excluded_end);
+        if cursor >= end {
+            break;
+        }
+    }
+    if cursor < end {
+        segments.push((cursor, end));
+    }
+    segments
+}
+
+fn range_overlaps(start: usize, end: usize, excluded: &[(usize, usize)]) -> bool {
+    excluded
+        .iter()
+        .any(|&(excluded_start, excluded_end)| excluded_start < end && excluded_end > start)
+}
+
+/// A `data:` URI ends at whitespace or a delimiter, whichever comes first.
+fn is_resource_end(character: char) -> bool {
+    is_space(character) || matches!(character, ')' | '"' | '\'' | '>' | ']' | '}' | '<')
+}
+
+fn starts_with_ascii_case(characters: &[char], at: usize, text: &str) -> bool {
+    let mut offset = 0_usize;
+    for expected in text.chars() {
+        let Some(&actual) = characters.get(at + offset) else {
+            return false;
+        };
+        if actual.to_ascii_lowercase() != expected.to_ascii_lowercase() {
+            return false;
+        }
+        offset += 1;
+    }
+    true
+}
+
+fn find_ascii_case(characters: &[char], from: usize, text: &str) -> Option<usize> {
+    let mut index = from;
+    while index < characters.len() {
+        if starts_with_ascii_case(characters, index, text) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn find_char(characters: &[char], from: usize, wanted: char) -> Option<usize> {
+    let mut index = from;
+    while index < characters.len() {
+        if characters[index] == wanted {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn line_end_at(characters: &[char], from: usize) -> usize {
+    let mut end = from;
+    while end < characters.len() && characters[end] != '\n' && characters[end] != '\r' {
+        end += 1;
+    }
+    end
+}
+
+fn is_line_start(characters: &[char], index: usize) -> bool {
+    index == 0 || matches!(characters[index - 1], '\n' | '\r')
+}
+
+/// A `[label]: target` reference definition runs to its line end.
+fn reference_definition_end(characters: &[char], index: usize) -> Option<usize> {
+    let mut cursor = index;
+    let mut spaces = 0_usize;
+    while cursor < characters.len() && spaces < 3 && matches!(characters[cursor], ' ' | '\t') {
+        cursor += 1;
+        spaces += 1;
+    }
+    if characters.get(cursor) != Some(&'[') {
+        return None;
+    }
+    let mut close = cursor + 1;
+    while close < characters.len() && !matches!(characters[close], ']' | '\n' | '\r') {
+        close += 1;
+    }
+    if characters.get(close) != Some(&']') || characters.get(close + 1) != Some(&':') {
+        return None;
+    }
+    Some(line_end_at(characters, close + 2))
+}
+
 /// `chunking.py:22-51` `sentence_ranges`.
 fn sentence_ranges(
     characters: &[char],
@@ -1640,6 +1866,65 @@ mod tests {
             })
         );
         assert!(charge_structures(MAX_INDEX_STRUCTURE_ITEMS, 1, false).is_ok());
+    }
+
+    #[test]
+    fn resource_profile_excludes_data_uris_and_svg_blocks() {
+        let source = "# R\nalt text ![diagram](data:image/png;base64,AAAA) tail.\n\n<svg width=\"1\"><path d=\"M0\"/></svg>\n\nAfter.\n";
+        let chunks = chunk_document_with(source, 512, Some("guide.md"), ChunkProfile::RESOURCES)
+            .expect("a valid target");
+        let characters: Vec<char> = source.chars().collect();
+        for chunk in &chunks {
+            assert!(!chunk.content.contains("data:image"), "{chunk:?}");
+            assert!(!chunk.content.contains("<svg"), "{chunk:?}");
+            assert!(!chunk.content.contains("base64"), "{chunk:?}");
+            assert_eq!(
+                source_content_from(&characters, &chunk.spans),
+                chunk.content,
+                "spans must still index the unfiltered text"
+            );
+        }
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk.content.contains("![diagram]")),
+            "the alt text stays: {chunks:?}"
+        );
+        assert!(chunks.iter().any(|chunk| chunk.content.contains("After.")));
+
+        let default = chunk_document(source, 512, Some("guide.md")).expect("a valid target");
+        assert!(default
+            .iter()
+            .any(|chunk| chunk.content.contains("data:image")));
+    }
+
+    #[test]
+    fn resource_profile_excludes_image_targets_and_definitions() {
+        let source = "# G\n![alt](pic.png)\n\n![ref][id]\n\n[id]: target \"title\"\n";
+        let chunks = chunk_document_with(source, 512, Some("guide.md"), ChunkProfile::RESOURCES)
+            .expect("a valid target");
+        for chunk in &chunks {
+            assert!(!chunk.content.contains("pic.png"), "{chunk:?}");
+            assert!(!chunk.content.contains("target"), "{chunk:?}");
+        }
+        assert!(chunks.iter().any(|chunk| chunk.content.contains("![alt]")));
+        assert!(chunks.iter().any(|chunk| chunk.content.contains("![ref]")));
+    }
+
+    #[test]
+    fn resource_profile_leaves_plain_files_and_other_profiles_alone() {
+        let source = "![alt](pic.png)";
+        let plain = chunk_document_with(source, 512, Some("note.txt"), ChunkProfile::RESOURCES)
+            .expect("a valid target");
+        assert_eq!(plain[0].content, source, "only markdown/html is filtered");
+        let default = chunk_document(source, 512, Some("guide.md")).expect("a valid target");
+        assert_eq!(default[0].content, source);
+
+        // A word that merely ends in `data:` is not a URI scheme.
+        let prose = "metadata: not a resource";
+        let chunks = chunk_document_with(prose, 512, Some("guide.md"), ChunkProfile::RESOURCES)
+            .expect("a valid target");
+        assert_eq!(chunks[0].content, prose);
     }
 
     #[test]

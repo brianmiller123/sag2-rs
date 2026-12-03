@@ -80,6 +80,9 @@ pub fn chunk_policy(profile: ChunkProfile) -> String {
     if profile.contains(ChunkProfile::BOUNDED) {
         policy.push_str("+bounded");
     }
+    if profile.contains(ChunkProfile::RESOURCES) {
+        policy.push_str("+resources");
+    }
     policy
 }
 
@@ -195,6 +198,11 @@ mod tests {
         assert_eq!(
             bounded,
             "[\"fixture\",2200,5,null,\"desktop-sentences-v1+bounded\",\"plain-text-default\"]"
+        );
+        let resources = signature_with("fixture", 2200, None, ChunkProfile::RESOURCES);
+        assert_eq!(
+            resources,
+            "[\"fixture\",2200,5,null,\"desktop-sentences-v1+resources\",\"plain-text-default\"]"
         );
     }
 
