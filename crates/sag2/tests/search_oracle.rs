@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sag2::{
-    search, Answer, BatchedJudge, CancelToken, Candidate, CorpusIndex, FatalReason, Hit, Judge,
-    JudgeError, OracleJudge, Payload, QueryMode, Response, RoundUsage, SearchContext, SearchError,
-    SearchOptions, Transport, TransportKind,
+    search, Answer, BatchedJudge, CancelToken, Candidate, CorpusIndex, FatalReason, FinalRanking,
+    Hit, Judge, JudgeError, OracleJudge, Payload, QueryMode, Response, RoundUsage, SearchContext,
+    SearchError, SearchOptions, SearchResult, TraceEntry, Transport, TransportKind, Usage,
 };
 use sag2_index::{Document, IndexOptions, Profile, RebuildPolicy};
 use sag2_json::Value;
@@ -110,6 +110,66 @@ fn candidate(id: i64, title: &str, content: &str) -> Candidate {
 }
 
 #[test]
+fn the_default_ranking_still_applies_dpp() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let judge = BatchedJudge::new(OracleJudge::new());
+    let relevance = search(
+        &index,
+        &judge,
+        "Anchor",
+        &SearchOptions {
+            final_ranking: FinalRanking::Relevance,
+            ..SearchOptions::default()
+        },
+    )
+    .expect("search");
+    let mut expected = relevance.candidates.clone();
+    sag2::rank_dpp(&mut expected, &index.statistics().diversity_idf).expect("dpp");
+
+    let default = search(&index, &judge, "Anchor", &SearchOptions::default()).expect("search");
+    let ids = |candidates: &[Candidate]| -> Vec<i64> {
+        candidates.iter().map(|item| item.hit.id).collect()
+    };
+    assert_eq!(
+        ids(&default.candidates),
+        ids(&expected),
+        "the default result is still DPP(relevance order)"
+    );
+}
+
+#[test]
+fn relevance_ranking_is_the_judge_order_and_stable() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let judge = BatchedJudge::new(OracleJudge::new());
+    let options = SearchOptions {
+        final_ranking: FinalRanking::Relevance,
+        ..SearchOptions::default()
+    };
+    let first = search(&index, &judge, "Anchor", &options).expect("search");
+    let second = search(&index, &judge, "Anchor", &options).expect("search");
+
+    let judged: Vec<i64> = first
+        .trace
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            TraceEntry::Judge(trace) => Some(trace.scores.iter().map(|score| score.id).collect()),
+            TraceEntry::Retrieval(_) => None,
+        })
+        .expect("the loop ends with a judge round");
+    let ids: Vec<i64> = first.candidates.iter().map(|item| item.hit.id).collect();
+    assert_eq!(
+        ids,
+        judged[..ids.len()],
+        "Relevance is `ranked(retained)[:candidate_k]`, untouched"
+    );
+    let again: Vec<i64> = second.candidates.iter().map(|item| item.hit.id).collect();
+    assert_eq!(ids, again, "the relevance order is stable across runs");
+}
+
+#[test]
 fn max_hops_zero_still_scores_one_round() {
     let directory = tempfile::tempdir().expect("temp dir");
     let index = open_index(directory.path());
@@ -126,6 +186,7 @@ fn max_hops_zero_still_scores_one_round() {
             context: None,
             query_mode: sag2::QueryMode::Lexical,
             scope: None,
+            final_ranking: FinalRanking::Dpp,
             cancel: None,
         },
     )
@@ -276,6 +337,7 @@ fn propagated_failure(index: &CorpusIndex, failure: JudgeError) -> JudgeError {
             context: None,
             query_mode: QueryMode::Lexical,
             scope: None,
+            final_ranking: FinalRanking::Dpp,
             cancel: None,
         },
     );

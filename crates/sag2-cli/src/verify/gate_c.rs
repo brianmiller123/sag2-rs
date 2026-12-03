@@ -567,6 +567,7 @@ fn search_options(case: &SearchCase) -> sag2::SearchOptions {
         context: case.context.as_ref().map(search_context),
         query_mode: sag2::QueryMode::Lexical,
         scope: None,
+        final_ranking: sag2::FinalRanking::Dpp,
         cancel: None,
     }
 }
@@ -1273,6 +1274,7 @@ mod tests {
             context: case.context.as_ref().map(search_context),
             query_mode: sag2::QueryMode::Lexical,
             scope: None,
+            final_ranking: sag2::FinalRanking::Dpp,
             cancel: None,
         };
         sag2::search(&index, &judge, &case.query, &search_options).expect("search");
