@@ -42,6 +42,17 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
 - Fix round: `feat/sagwiki-fixes1` on `fix-audit-t1` from `71a931e` (one commit per finding).
   F-001/F-002 are blocking; F-003..F-006 fixed now; targeted re-review follows on the fix delta.
 
+- Targeted re-review `Batch1QcRe`: **Approve** (all six findings resolved, 0 new; `qc.md` revalidated,
+  committed `043b5b9`). Out-of-delta note: `README.md:565-568` still carries the old
+  `SAG2_DICT_DIR` refusal claim (pre-existing) -> fix in a later doc pass.
+
+## Batch 2 wave 2a
+- B2 `e45e1fe` opt-in `build_swap`/`open_swap` + CLI `build --swap`; temp-sibling + rename;
+  old-handle contract documented (open reader keeps the old inode; cold handle refuses `IndexReplaced`);
+  hot-journal falls back to the in-place recovery path; POSIX-only. Merged `526b05d`.
+  Tests: `build_swap` 7/7, `hot_journal` 8/8, `index_replaced` 4/4, CLI `build_search` 13/13 (agent run;
+  PM re-ran `build_swap` 7/7).
+- B9+B1 (`PerFileScope`) in progress on `feat/sagwiki-b9b1`.
+
 ## Next
-- Merge the fix round, targeted re-review (`## Revalidation` in `qc.md`), then Batch 2 wave 2a:
-  B9+B1 (retrieval shape/scope) and B2 (atomic swap), per `plans/sdd/sagwiki-borrowings/batch-2-design.md`.
+- Merge B9+B1, then Batch 2 wave 2b: B10-B13, B15 (search/judge/CLI) and B7/B8/B19/B20 + B18 measure.
