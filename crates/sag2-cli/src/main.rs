@@ -11,6 +11,7 @@ mod grep;
 mod options;
 mod read;
 mod search;
+mod update;
 mod verify;
 
 use std::process::ExitCode;
@@ -24,13 +25,15 @@ fn usage() -> String {
          {}\n  \
          {}\n  \
          {}\n  \
+         {}\n  \
          verify --gate A|B|C|D [--fixtures ...] [--golden <dir>]\n\n\
          Run `sag2-cli <command> --help` for a command's options.",
         build::USAGE,
         search::USAGE,
         explore::USAGE,
         read::USAGE,
-        grep::USAGE
+        grep::USAGE,
+        update::USAGE
     )
 }
 
@@ -48,6 +51,7 @@ fn main() -> ExitCode {
         "explore" => explore::run(&args[1..]),
         "read" => read::run(&args[1..]),
         "grep" => grep::run(&args[1..]),
+        "update" => update::run(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             return ExitCode::SUCCESS;

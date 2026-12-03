@@ -290,6 +290,7 @@ pub(super) fn built(fixture: &str) -> (tempfile::TempDir, PathBuf, Option<PathBu
             profile: Profile::Sag2ZhV1,
             chunk_profile: Default::default(),
             dictionary_dir: None,
+            incremental: false,
             rebuild: sag2_index::RebuildPolicy::Always,
             force: false,
         },

@@ -56,6 +56,7 @@ fn build_documents(
             profile,
             chunk_profile: Default::default(),
             dictionary_dir: None,
+            incremental: false,
             rebuild: RebuildPolicy::Always,
             force: false,
         },

@@ -89,6 +89,25 @@ pub struct IndexOptions {
     /// Requires the `lindera` feature; without it such a profile is
     /// [`AnalysisError::DictionaryUnsupported`](crate::AnalysisError::DictionaryUnsupported).
     pub dictionary_dir: Option<PathBuf>,
+    /// Build the opt-in incremental schema.
+    ///
+    /// When the build is contentless ([`Self::source_dir`] is `Some`), this
+    /// creates `chunk_fts` with `contentless_delete=1`, so a row's FTS entry
+    /// can be deleted by rowid.  That is the precondition for
+    /// [`update_from_directory`](crate::update_from_directory), which deletes
+    /// and re-inserts only the documents a directory delta changes.
+    ///
+    /// The option only selects the **schema a build creates**.  It is not part
+    /// of `metadata.signature`, so a default build and an incremental build of
+    /// the same corpus have the same signature and read back identically; a
+    /// reuse decision never upgrades an existing default artifact.  A build
+    /// with this set and no `source_dir` is refused
+    /// ([`BuildError::IncrementalNeedsSourceDir`](crate::BuildError::IncrementalNeedsSourceDir)):
+    /// the materialised layout stores its text and does not need a
+    /// per-document delete.  Rebuilding with this flag over an existing
+    /// non-incremental index replaces its `chunk_fts` table, so the result is
+    /// updatable; without a rebuild, `update` refuses the old artifact.
+    pub incremental: bool,
     /// How hard the open may try to make the index match the corpus.
     pub rebuild: RebuildPolicy,
     /// Build inside a database this build does not own (`--force`).
@@ -123,6 +142,9 @@ impl IndexOptions {
                 },
             )));
         }
+        if self.incremental && self.source_dir.is_none() {
+            return Err(OpenError::Build(BuildError::IncrementalNeedsSourceDir));
+        }
         Ok(())
     }
 }
@@ -136,6 +158,7 @@ impl Default for IndexOptions {
             profile: Profile::Sag2ZhV1,
             chunk_profile: ChunkProfile::DEFAULT,
             dictionary_dir: None,
+            incremental: false,
             rebuild: RebuildPolicy::Strict,
             force: false,
         }

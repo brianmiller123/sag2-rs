@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use sag2_core::{
     chunk_document_with, diversity_tokens, tokenize_with_segmenter, utf16_length, AnalysisError,
     ChunkError, ChunkProfile, DictionaryAnalysis, Profile,
@@ -26,7 +26,8 @@ use sag2_json::{compact_json, Object, Value};
 use sha2::{Digest, Sha256};
 
 use crate::open::{
-    hot_journal_beside, refuse_wal, wal_beside_message, wal_mode_message, IndexOptions,
+    check_versions, chunks_layout, hot_journal_beside, inspect, ownership, refuse_wal,
+    wal_beside_message, wal_mode_message, ChunksLayout, IndexOptions, OpenError, Ownership,
     RuntimeVersions,
 };
 use crate::signature::signature_with;
@@ -141,6 +142,52 @@ pub enum BuildError {
         /// file name).
         error: std::io::Error,
     },
+    /// [`IndexOptions::incremental`](crate::IndexOptions::incremental) was set
+    /// without a `source_dir`.
+    ///
+    /// The incremental schema needs the contentless layout: its per-document
+    /// delete works on `source_files.path` and rebuilds chunk text from the
+    /// tree.  A materialised build stores its text and has no path map.
+    IncrementalNeedsSourceDir,
+    /// The target is not an opt-in incremental index, so it cannot be updated
+    /// in place.
+    ///
+    /// Its `chunks` table is not the contentless layout, or its `chunk_fts`
+    /// table was created without `contentless_delete=1`, or it has no
+    /// `source_files` path map.  Build it with
+    /// [`IndexOptions::incremental`](crate::IndexOptions::incremental) (and a
+    /// `source_dir`) first; a rebuild is the only way to change the layout.
+    NotIncremental,
+    /// An update was asked for with options the index was not built with.
+    ///
+    /// `field` is the [`changed_field`](crate::changed_field) name of the
+    /// signature component that differs; `stored` and `requested` are that
+    /// component's values, so the caller can repeat the build's option.
+    SignatureMismatch {
+        /// The signature component that differs.
+        field: &'static str,
+        /// The value in the index.
+        stored: String,
+        /// The value the update would produce.
+        requested: String,
+    },
+    /// The existing index could not be inspected, is foreign, or records
+    /// another runtime.
+    ///
+    /// This wraps the open-side vocabulary ([`OpenError`](crate::OpenError)):
+    /// a missing file, a hot journal, a foreign database, a drifted schema or
+    /// an incompatible version key.
+    Index(Box<crate::OpenError>),
+    /// An FTS5 shadow table does not decode as this build's SQLite wrote it.
+    ///
+    /// [`update_from_directory`] reads `chunk_fts_docsize` to recompute the
+    /// BM25 averages; a blob that is not one varint per column means the index
+    /// is corrupt, so the update is refused rather than writing another
+    /// averages record over it.
+    CorruptFts {
+        /// The shadow table that failed.
+        table: &'static str,
+    },
 }
 impl std::fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -172,6 +219,29 @@ impl std::fmt::Display for BuildError {
             BuildError::Swap { path, error } => {
                 write!(formatter, "cannot swap {}: {error}", path.display())
             }
+            BuildError::IncrementalNeedsSourceDir => write!(
+                formatter,
+                "the incremental schema needs a source_dir (contentless) build"
+            ),
+            BuildError::NotIncremental => write!(
+                formatter,
+                "the index is not an opt-in incremental index (contentless_delete=1 \
+                 with a source_files path map); build it with the incremental option \
+                 first, because changing the layout needs a rebuild"
+            ),
+            BuildError::SignatureMismatch {
+                field,
+                stored,
+                requested,
+            } => write!(
+                formatter,
+                "the index was built with another {field}: it records {stored}, the \
+                 update would write {requested}; repeat the build's option"
+            ),
+            BuildError::Index(error) => write!(formatter, "{error}"),
+            BuildError::CorruptFts { table } => {
+                write!(formatter, "the FTS5 shadow table {table} is corrupt")
+            }
         }
     }
 }
@@ -187,6 +257,12 @@ impl From<rusqlite::Error> for BuildError {
 impl From<AnalysisError> for BuildError {
     fn from(error: AnalysisError) -> Self {
         BuildError::Analysis(error)
+    }
+}
+
+impl From<OpenError> for BuildError {
+    fn from(error: OpenError) -> Self {
+        BuildError::Index(Box::new(error))
     }
 }
 
@@ -529,6 +605,10 @@ fn build_inner(
         |path, wal| BuildError::WalBeside { path, wal },
         |path| BuildError::WalMode { path },
     )?;
+    let contentless = options.source_dir.is_some();
+    if options.incremental && !contentless {
+        return Err(BuildError::IncrementalNeedsSourceDir);
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|error| BuildError::Io {
@@ -598,11 +678,21 @@ fn build_inner(
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS metadata (signature TEXT NOT NULL)")?;
     let tx = db.transaction()?;
-    let contentless = options.source_dir.is_some();
     if contentless {
         // The `content=''` FTS table and `source_files` replace the
-        // materialised `content`/`full_doc` columns (`sag2.py:243-252`).
-        tx.execute_batch(
+        // materialised `content`/`full_doc` columns (`sag2.py:243-252`).  The
+        // opt-in incremental layout differs in exactly one token:
+        // `contentless_delete=1` lets a row's FTS entry be deleted by rowid,
+        // which the per-document update needs.  The statement order (chunks,
+        // chunk_fts, source_files) is what keeps a default build's artifact
+        // bytes identical to earlier releases, so it is preserved here; only
+        // the FTS statement text changes, and only when the flag is set.
+        let fts_statement = if options.incremental {
+            "CREATE VIRTUAL TABLE chunk_fts USING fts5(title,heading,body,content='',contentless_delete=1);"
+        } else {
+            "CREATE VIRTUAL TABLE chunk_fts USING fts5(title,heading,body,content='');"
+        };
+        tx.execute_batch(&format!(
             "DROP TABLE IF EXISTS chunks;
              DROP TABLE IF EXISTS chunk_fts;
              DROP TABLE IF EXISTS source_files;
@@ -610,9 +700,9 @@ fn build_inner(
              title TEXT NOT NULL, heading TEXT NOT NULL, \
              start_char INTEGER NOT NULL, end_char INTEGER NOT NULL, \
              spans TEXT NOT NULL, characters INTEGER NOT NULL, source_id TEXT NOT NULL);
-             CREATE VIRTUAL TABLE chunk_fts USING fts5(title,heading,body,content='');
-             CREATE TABLE source_files (document_id INTEGER PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL);",
-        )?;
+             {fts_statement}
+             CREATE TABLE source_files (document_id INTEGER PRIMARY KEY, path TEXT NOT NULL, sha256 TEXT NOT NULL);"
+        ))?;
     } else {
         tx.execute_batch(
             "DROP TABLE IF EXISTS chunks;
@@ -1068,6 +1158,658 @@ fn swap_journal(path: &Path) -> PathBuf {
 fn discard_swap(temporary: &Path) {
     let _ = fs::remove_file(temporary);
     let _ = fs::remove_file(swap_journal(temporary));
+}
+
+/// The outcome of [`update_from_directory`].
+#[derive(Debug)]
+pub struct UpdateReport {
+    /// The statistics the rewritten `index_statistics` row holds, equal to the
+    /// value a full build of the same final corpus returns.
+    pub statistics: Statistics,
+    /// The corpus fingerprint the rewritten `metadata.signature` records.
+    pub fingerprint: String,
+    /// Documents in the deduplicated corpus after the update.
+    pub documents: usize,
+    /// Files the update added (new keepers).
+    pub added: usize,
+    /// Files the update re-chunked in place (same `document_id`).
+    pub updated: usize,
+    /// Documents the update deleted: vanished paths and files that became a
+    /// later duplicate of an earlier path.
+    pub removed: usize,
+    /// Files whose stored `sha256` still matches, so their chunks were kept.
+    pub unchanged: usize,
+}
+
+/// One document already recorded in `source_files`.
+struct IndexedSource {
+    document_id: i64,
+    sha256: String,
+}
+
+/// One added or replaced keeper whose chunks the update writes.
+struct SourceChange {
+    /// The file's position in the sorted tree walk; it becomes `source_id`,
+    /// the value a full build writes for the same path.
+    position: usize,
+    relative: String,
+    title: String,
+    text: String,
+    sha256: String,
+    /// The reused id for a replaced document, or the freshly allocated id for
+    /// an added one.
+    document_id: i64,
+    /// Whether `document_id` already owns `chunks`/`source_files` rows.
+    replaced: bool,
+}
+
+/// One keeper of the deduplicated corpus; the statistics pass tokenises the
+/// title and counts the row, so it needs nothing else.
+struct CorpusKeeper {
+    relative: String,
+    title: String,
+}
+
+/// Apply a directory delta to an opt-in incremental index in place
+/// (S3-4 of `reviews/2026-12-03-sagwiki-vs-sag2rs/slice-3-index-lifecycle.md`).
+///
+/// The index must have been built with
+/// [`IndexOptions::incremental`](crate::IndexOptions::incremental) and a
+/// `source_dir`: its `chunks` table has the contentless layout, its
+/// `chunk_fts` was created with `contentless_delete=1`, and `source_files`
+/// records one `(document_id, path, sha256)` row per indexed document.  A
+/// default (non-incremental) artifact is refused with
+/// [`BuildError::NotIncremental`]; changing the layout needs a rebuild.
+///
+/// # What it does
+///
+/// Every regular file below `source_dir` is read (a tree walk sorted by path
+/// component, symlinks followed, the same walk `sag2-cli build --input <dir>`
+/// uses) and hashed.  The update then, inside one transaction:
+///
+/// * deletes a vanished path's FTS rows by rowid through its `chunks` rows,
+///   then its `chunks` and `source_files` rows;
+/// * re-chunks a file whose `sha256` changed and replaces its chunk set under
+///   the **same** `document_id`;
+/// * inserts a new file with `max(document_id) + 1` and chunk ids above
+///   `max(chunks.id)`, so an unchanged document's ids never move;
+/// * skips a file whose `sha256` matches (its chunks are not touched);
+/// * applies the build's duplicate rule (`title + "\n" + text`): a later
+///   duplicate is not indexed, so a file that becomes a duplicate is removed
+///   and a previously skipped duplicate that becomes the first occurrence is
+///   added;
+/// * recomputes `index_statistics` from the resulting corpus — `frequencies`
+///   from `fts5vocab`, `total`/`document_count` from `chunks`, and the title
+///   phrases, aliases and diversity idf from the whole keeper set — and
+///   rewrites `metadata.signature` and `rust_index_metadata`;
+/// * restores FTS5's persisted BM25 averages record (`N` and the per-column
+///   token totals) from the live `%_docsize` rows.  A `contentless_delete=1`
+///   delete writes a tombstone and leaves that record counting the removed
+///   documents, so without this `sag_stats` and every score would drift from a
+///   full rebuild; SQLite's `integrity-check` recomputes the same numbers and
+///   the tests pin the repair with it.  No FTS `optimize` runs: the tombstones
+///   are skipped by the query iterators, and merging every segment would give
+///   up the point of a partial update.
+///
+/// After a successful update the stored signature is the one
+/// [`open`](crate::open)/[`CorpusIndex::open`] computes for the same tree, so
+/// an open reuses the artifact instead of rebuilding it.  An unchanged tree
+/// touches nothing: when the stored signature already equals the expected one
+/// and no file changed, the call returns the loaded statistics without
+/// opening a write transaction, so a live handle's `(data_version,
+/// total_changes)` epoch does not move and no
+/// [`IndexReplaced`](crate::QueryError::IndexReplaced) fires.  A changed tree
+/// is a changed corpus: the signature's fingerprint moves, so a handle opened
+/// before the update is refused with `IndexReplaced` (its rows and statistics
+/// are the previous corpus), and a fresh open sees the new one.
+///
+/// # Fingerprint and identity
+///
+/// `fingerprint` is the corpus fingerprint the rewritten signature records.
+/// `None` derives it from the walk with this build's directory formula —
+/// `sha256` over the sorted `relpath\0sha256(bytes)\n` list, exactly what
+/// `sag2-cli build --input <dir>` writes — so a CLI-built index round-trips.
+/// A caller that owns a semantic fingerprint passes `Some(value)`; the
+/// preflight only requires the stored signature to differ from the expected
+/// one in that field, so any corpus identity can be carried forward.  After a
+/// partial update the ids no longer equal a fresh build's sequential
+/// `position + 1`: compare results by path, span and score, not by id.
+///
+/// # Transaction and failure
+///
+/// The walk, the decoding and the empty-document check run before the write
+/// transaction; the deletes, inserts, statistics and metadata rewrite run
+/// inside one `TRUNCATE`-journal transaction.  Any failure rolls every
+/// statement back — the previous index stays byte-identical and searchable —
+/// and a process killed mid-transaction leaves a hot journal the next
+/// write-capable open recovers.  The update is in place: unlike
+/// [`build_swap`] it does not write a sibling and rename, because copying the
+/// whole artifact would give up the point of a partial write.
+///
+/// # Limits
+///
+/// The walk is the unfiltered one, so an index built with `sag2-cli build
+/// --walk-policy` is not reproduced: the update would add the files the policy
+/// excluded.  Every file must be readable and valid UTF-8 (an incremental
+/// index has no `!unreadable` fingerprint marker to skip); the first failure
+/// aborts before any write.  A JSONL (materialised) corpus and a
+/// `--skip-invalid` build are therefore not updatable in place.
+pub fn update_from_directory(
+    path: &Path,
+    source_dir: &Path,
+    fingerprint: Option<&str>,
+    options: &IndexOptions,
+    versions: &RuntimeVersions,
+    dictionary: Option<&DictionaryAnalysis>,
+) -> Result<UpdateReport, BuildError> {
+    refuse_wal(
+        path,
+        |path, wal| BuildError::WalBeside { path, wal },
+        |path| BuildError::WalMode { path },
+    )?;
+    let existing = inspect(path)?;
+    if !existing.file_exists {
+        return Err(OpenError::MissingDatabase(path.to_owned()).into());
+    }
+    if let Some(journal) = &existing.hot_journal {
+        return Err(OpenError::HotJournal {
+            journal: journal.clone(),
+        }
+        .into());
+    }
+    let stored = existing
+        .signature
+        .clone()
+        .ok_or(OpenError::MissingSignature)?;
+    match ownership(path, &existing)? {
+        Ownership::Owned => {}
+        Ownership::Foreign(tables) => return Err(OpenError::NotAnIndex { tables }.into()),
+        Ownership::Drift(tables) => return Err(OpenError::SchemaDrift { tables }.into()),
+    }
+    let mut db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    if !matches!(chunks_layout(&db)?, ChunksLayout::Contentless) {
+        return Err(BuildError::NotIncremental);
+    }
+    let has_source_files: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_files')",
+        [],
+        |row| row.get(0),
+    )?;
+    let fts_statement: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunk_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let deletable = fts_statement.is_some_and(|statement| {
+        statement
+            .chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>()
+            .contains("contentless_delete=1")
+    });
+    if !has_source_files || !deletable {
+        return Err(BuildError::NotIncremental);
+    }
+    // The provenance the build certified: another tokenizer, profile or
+    // dictionary would produce a different token stream, so it is refused
+    // rather than mixed into the existing rows.
+    let metadata = existing
+        .rust_metadata
+        .as_ref()
+        .ok_or(OpenError::MissingVersionKey("format_version"))?;
+    check_versions(
+        metadata,
+        versions,
+        options.profile,
+        dictionary.map(DictionaryAnalysis::fingerprint),
+    )?;
+
+    let mut indexed: BTreeMap<String, IndexedSource> = BTreeMap::new();
+    {
+        let mut statement = db.prepare("SELECT document_id, path, sha256 FROM source_files")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            indexed.insert(
+                row.get(1)?,
+                IndexedSource {
+                    document_id: row.get(0)?,
+                    sha256: row.get(2)?,
+                },
+            );
+        }
+    }
+    let mut next_document = indexed
+        .values()
+        .map(|source| source.document_id)
+        .max()
+        .unwrap_or(0)
+        + 1;
+
+    let mut files = Vec::new();
+    collect_source_files(source_dir, &mut files)?;
+    files.sort();
+    let mut digest = Sha256::new();
+    let mut seen: HashSet<[u8; 16]> = HashSet::new();
+    let mut keepers: Vec<CorpusKeeper> = Vec::new();
+    let mut changes: Vec<SourceChange> = Vec::new();
+    let mut removed_ids: Vec<i64> = Vec::new();
+    let mut term_frequencies: BTreeMap<String, i64> = BTreeMap::new();
+    let mut added = 0_usize;
+    let mut updated = 0_usize;
+    let mut removed = 0_usize;
+    let mut unchanged = 0_usize;
+    for (position, file) in files.iter().enumerate() {
+        let relative = file
+            .strip_prefix(source_dir)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .into_owned();
+        let title = file
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| relative.clone());
+        let bytes = fs::read(file).map_err(|error| BuildError::Io {
+            path: file.clone(),
+            error,
+        })?;
+        let sha256 = sha256_hex(&bytes);
+        let text =
+            String::from_utf8(bytes).map_err(|_| BuildError::NotUtf8 { path: file.clone() })?;
+        digest.update(relative.as_bytes());
+        digest.update([0]);
+        digest.update(sha256.as_bytes());
+        digest.update(b"\n");
+        let title = py_strip(&title);
+        if title.is_empty() || py_strip(&text).is_empty() {
+            return Err(BuildError::EmptyDocument { position });
+        }
+        // The build's duplicate rule: the first corpus-order occurrence of
+        // `title + "\n" + text` is indexed, a later one is not.  The walk is
+        // sorted like the build's corpus, so this is the same keeper.
+        if !seen.insert(full_doc_digest(title, &text)) {
+            if let Some(source) = indexed.remove(&relative) {
+                removed_ids.push(source.document_id);
+                removed += 1;
+            }
+            continue;
+        }
+        keepers.push(CorpusKeeper {
+            relative: relative.clone(),
+            title: title.to_owned(),
+        });
+        for term in diversity_tokens(&text).into_iter().collect::<BTreeSet<_>>() {
+            *term_frequencies.entry(term).or_insert(0) += 1;
+        }
+        match indexed.remove(&relative) {
+            Some(source) if source.sha256 == sha256 => unchanged += 1,
+            Some(source) => {
+                updated += 1;
+                changes.push(SourceChange {
+                    position,
+                    relative,
+                    title: title.to_owned(),
+                    text,
+                    sha256,
+                    document_id: source.document_id,
+                    replaced: true,
+                });
+            }
+            None => {
+                added += 1;
+                changes.push(SourceChange {
+                    position,
+                    relative,
+                    title: title.to_owned(),
+                    text,
+                    sha256,
+                    document_id: next_document,
+                    replaced: false,
+                });
+                next_document += 1;
+            }
+        }
+    }
+    for source in indexed.into_values() {
+        removed_ids.push(source.document_id);
+        removed += 1;
+    }
+
+    let fingerprint = match fingerprint {
+        Some(fingerprint) => fingerprint.to_owned(),
+        None => digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    };
+    let expected = signature_with(
+        &fingerprint,
+        options.chunk_chars,
+        Some(source_dir),
+        options.chunk_profile,
+    );
+    // Only the corpus fingerprint may differ: the other components are the
+    // analysis contract the stored rows were produced under.  A no-op update
+    // (same fingerprint, no changed file) is handled before any write.
+    if let Some(field) = crate::signature::changed_analysis_field(&expected, &stored) {
+        return Err(BuildError::SignatureMismatch {
+            field,
+            stored: crate::signature::field_value(&stored, field).unwrap_or(stored),
+            requested: crate::signature::field_value(&expected, field).unwrap_or(expected),
+        });
+    }
+    if changes.is_empty() && removed_ids.is_empty() && stored == expected {
+        if let Ok(statistics) = crate::statistics::load(&db, &stored) {
+            return Ok(UpdateReport {
+                statistics,
+                fingerprint,
+                documents: keepers.len(),
+                added,
+                updated,
+                removed,
+                unchanged,
+            });
+        }
+        // A missing or stale statistics row is repaired by the rewrite below.
+    }
+
+    db.execute_batch("PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY;")?;
+    let tx = db.transaction()?;
+    {
+        let mut delete_fts = tx.prepare(
+            "DELETE FROM chunk_fts WHERE rowid IN (SELECT id FROM chunks WHERE document_id=?)",
+        )?;
+        let mut delete_chunks = tx.prepare("DELETE FROM chunks WHERE document_id=?")?;
+        let mut delete_source = tx.prepare("DELETE FROM source_files WHERE document_id=?")?;
+        for document_id in &removed_ids {
+            delete_fts.execute(rusqlite::params![document_id])?;
+            delete_chunks.execute(rusqlite::params![document_id])?;
+            delete_source.execute(rusqlite::params![document_id])?;
+        }
+        for change in changes.iter().filter(|change| change.replaced) {
+            delete_fts.execute(rusqlite::params![change.document_id])?;
+            delete_chunks.execute(rusqlite::params![change.document_id])?;
+        }
+    }
+    let mut chunk_id: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) FROM chunks", [], |row| {
+        row.get(0)
+    })?;
+    let mut chunk_statement = tx.prepare("INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?)")?;
+    let mut fts_insert =
+        tx.prepare("INSERT INTO chunk_fts(rowid,title,heading,body) VALUES(?,?,?,?)")?;
+    let mut source_insert = tx.prepare("INSERT INTO source_files VALUES(?,?,?)")?;
+    let mut source_update = tx.prepare("UPDATE source_files SET sha256=? WHERE document_id=?")?;
+    for batch in changes.chunks(PREPARE_BATCH_DOCUMENTS) {
+        let rows: Vec<CorpusRow<'_>> = batch
+            .iter()
+            .map(|change| CorpusRow {
+                position: change.position,
+                statistics_title: py_strip(&change.title),
+                text: Cow::Borrowed(change.text.as_str()),
+                path: Some(change.relative.as_str()),
+                insert: Some(InsertRow {
+                    title: py_strip(&change.title),
+                    source_id: Cow::Owned(change.position.to_string()),
+                }),
+            })
+            .collect();
+        let (prepared_documents, _) = prepare_documents(
+            &rows,
+            options.chunk_chars,
+            options.chunk_profile,
+            options.index_workers,
+            options.profile,
+            dictionary,
+        )?;
+        for (prepared, change) in prepared_documents.into_iter().zip(batch) {
+            if change.replaced {
+                source_update.execute(rusqlite::params![&change.sha256, change.document_id])?;
+            } else {
+                source_insert.execute(rusqlite::params![
+                    change.document_id,
+                    &change.relative,
+                    &change.sha256
+                ])?;
+            }
+            for chunk in &prepared.chunks {
+                chunk_id += 1;
+                let start = chunk.spans.first().map_or(0, |span| span.0) as i64;
+                let end = chunk.spans.last().map_or(0, |span| span.1) as i64;
+                chunk_statement.execute(rusqlite::params![
+                    chunk_id,
+                    change.document_id,
+                    &prepared.title,
+                    &chunk.heading,
+                    start,
+                    end,
+                    spans_json(&chunk.spans),
+                    utf16_length(&chunk.content) as i64,
+                    &prepared.source_id
+                ])?;
+                fts_insert.execute(rusqlite::params![
+                    chunk_id,
+                    &prepared.title_tokens,
+                    &chunk.heading_tokens,
+                    &chunk.body_tokens
+                ])?;
+            }
+        }
+    }
+    drop(chunk_statement);
+    drop(fts_insert);
+    drop(source_insert);
+    drop(source_update);
+    // A contentless delete leaves the row's entries in the FTS segments until
+    // a merge; `sag_stats`/`sag_bm25` must not see them.  The repaired
+    // averages record fixes `N`/`avgdl`; the FTS iterators skip the tombstoned
+    // entries, so `df` and the per-row frequencies are already the live ones.
+    // No `optimize` here: that merge is linear in the index size and was the
+    // cost a partial update exists to avoid (S3-4).  The tests pin the result
+    // with SQLite's own `integrity-check`.
+    rewrite_fts_averages(&tx)?;
+
+    let total: i64 = tx.query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))?;
+    let document_count: i64 = tx.query_row(
+        "SELECT COUNT(DISTINCT document_id) FROM chunks",
+        [],
+        |row| row.get(0),
+    )?;
+    let statistics_rows: Vec<CorpusRow<'_>> = keepers
+        .iter()
+        .map(|keeper| CorpusRow {
+            position: 0,
+            statistics_title: py_strip(&keeper.title),
+            text: Cow::Borrowed(""),
+            path: Some(keeper.relative.as_str()),
+            insert: None,
+        })
+        .collect();
+    let statistics = load_statistics(
+        &tx,
+        &StatisticsInput {
+            corpus: &statistics_rows,
+            term_frequencies: &term_frequencies,
+            contentless: true,
+            signature: &expected,
+            profile: options.profile,
+            dictionary,
+            total,
+            document_count,
+        },
+    )?;
+    tx.execute("DELETE FROM metadata", [])?;
+    tx.execute("INSERT INTO metadata VALUES(?)", [&expected])?;
+    write_rust_metadata(
+        &tx,
+        versions,
+        options.profile,
+        dictionary.map(DictionaryAnalysis::fingerprint),
+    )?;
+    tx.commit()?;
+    Ok(UpdateReport {
+        statistics,
+        fingerprint,
+        documents: keepers.len(),
+        added,
+        updated,
+        removed,
+        unchanged,
+    })
+}
+
+/// Restore the FTS5 "averages" record to the live row set after a partial
+/// update.
+///
+/// # Why this exists
+///
+/// `sag_stats`/`sag_bm25` (`crates/sag2-rank-sys/vendor/sag_rank.c`) take
+/// `N` and `avgdl` from FTS5's `xRowCount` and `xColumnTotalSize`, which read
+/// the persisted **averages** record (`%_data` rowid 1: a varint row count
+/// followed by one varint token count per user column).  A normal FTS5 delete
+/// decrements that record, but a `contentless_delete=1` delete only writes a
+/// tombstone: `sqlite3Fts5StorageDelete` dispatches to
+/// `fts5StorageContentlessDelete`, which never touches `nTotalRow` or
+/// `aTotalSize`.  Without this repair an update that deletes one document and
+/// replaces another keeps counting their rows and tokens for ever, so `N` and
+/// `avgdl` diverge from a full rebuild (measured: 5 rows / 21 tokens instead of
+/// 3 / 13 in the fixture) and every score drifts.  `optimize` does not help:
+/// segment merges drop the tombstoned entries but never recompute the averages.
+///
+/// # How
+///
+/// `%_docsize` is the authoritative per-chunk token count: an insert writes one
+/// row per chunk (one varint per column), and a delete removes it, tombstones
+/// or not.  Summing its live rows therefore gives exactly the values a rebuild
+/// writes, and encoding them the way `sqlite3Fts5StorageSaveTotals` does restores
+/// the record.  SQLite's own `INSERT INTO chunk_fts(chunk_fts)
+/// VALUES('integrity-check')` recomputes both numbers from the index and
+/// compares them with this record, so the tests pin the repair with SQLite's
+/// checker rather than with a second implementation of ours.
+///
+/// The `'flush'` command is load-bearing: it persists FTS5's stale in-memory
+/// totals and clears `bTotalsValid`, so the transaction's own `xSync` at commit
+/// cannot overwrite the repaired record.
+///
+/// The format is the pinned [`SQLITE_VERSION`](crate::SQLITE_VERSION)
+/// (3.50.2, equal to the bundled amalgamation): `%_data` rowid 1 is
+/// `FTS5_AVERAGES_ROWID`, `%_docsize.sz` is `[varint per column]`, and both use
+/// `sqlite3Fts5BufferAppendVarint`'s encoding (implemented below).  This is the
+/// only place the crate reads or writes an FTS5 shadow table directly.
+fn rewrite_fts_averages(tx: &Transaction<'_>) -> Result<(), BuildError> {
+    tx.execute("INSERT INTO chunk_fts(chunk_fts) VALUES('flush')", [])?;
+    let columns: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('chunk_fts')",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut row_count: i64 = 0;
+    let mut sizes: Vec<i64> = vec![0; usize::try_from(columns).unwrap_or(0)];
+    {
+        let mut statement = tx.prepare("SELECT sz FROM chunk_fts_docsize")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let blob: Vec<u8> = row.get(0)?;
+            row_count += 1;
+            let mut offset = 0;
+            for size in &mut sizes {
+                let value = get_fts_varint(&blob, &mut offset).ok_or(BuildError::CorruptFts {
+                    table: "chunk_fts_docsize",
+                })?;
+                *size += value;
+            }
+        }
+    }
+    let mut record = Vec::new();
+    put_fts_varint(&mut record, row_count);
+    for size in sizes {
+        put_fts_varint(&mut record, size);
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO chunk_fts_data(id, block) VALUES(1, ?)",
+        rusqlite::params![record],
+    )?;
+    Ok(())
+}
+
+/// Read one SQLite varint (`sqlite3GetVarint`) from `bytes` at `offset`.
+fn get_fts_varint(bytes: &[u8], offset: &mut usize) -> Option<i64> {
+    let mut value: u64 = 0;
+    for index in 0..9 {
+        let byte = *bytes.get(*offset)?;
+        *offset += 1;
+        if index == 8 {
+            return Some(((value << 8) | u64::from(byte)) as i64);
+        }
+        value = (value << 7) | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return Some(value as i64);
+        }
+    }
+    None
+}
+
+/// Append `value` in SQLite's varint encoding (`sqlite3PutVarint`).
+fn put_fts_varint(record: &mut Vec<u8>, value: i64) {
+    let mut value = value as u64;
+    if value & 0xff00_0000_0000_0000 != 0 {
+        let mut buffer = [0_u8; 9];
+        buffer[8] = value as u8;
+        value >>= 8;
+        for index in (0..8).rev() {
+            buffer[index] = (value & 0x7f) as u8 | 0x80;
+            value >>= 7;
+        }
+        record.extend_from_slice(&buffer);
+        return;
+    }
+    let mut buffer = [0_u8; 10];
+    let mut length = 0;
+    loop {
+        buffer[length] = (value & 0x7f) as u8 | 0x80;
+        length += 1;
+        value >>= 7;
+        if value == 0 {
+            break;
+        }
+    }
+    // The least-significant group is written last and carries no continuation
+    // bit; the others keep it.  `& 0x7f` on the first byte and the reversed
+    // copy are `sqlite3PutVarint`'s exact output.
+    buffer[0] &= 0x7f;
+    record.extend(buffer[..length].iter().rev());
+}
+
+/// Every non-directory entry below `directory`, recursively, sorted.
+///
+/// The same walk `sag2-cli`'s directory corpus uses: entries are sorted per
+/// directory, a symlink to a directory is recursed into and a symlink to a
+/// file is read through (`Path::is_dir` and `fs::read` follow links), and the
+/// caller sorts the whole list by path component.
+fn collect_source_files(directory: &Path, files: &mut Vec<PathBuf>) -> Result<(), BuildError> {
+    let entries = fs::read_dir(directory).map_err(|error| BuildError::Io {
+        path: directory.to_owned(),
+        error,
+    })?;
+    let mut entries: Vec<PathBuf> = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()
+        .map_err(|error| BuildError::Io {
+            path: directory.to_owned(),
+            error,
+        })?;
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            collect_source_files(&entry, files)?;
+        } else {
+            files.push(entry);
+        }
+    }
+    Ok(())
 }
 
 /// One row of the corpus iteration `_load_statistics` performs
@@ -1729,6 +2471,7 @@ mod tests {
             profile: Profile::Sag2ZhV1,
             chunk_profile: ChunkProfile::DEFAULT,
             dictionary_dir: None,
+            incremental: false,
             rebuild: RebuildPolicy::Always,
             force: false,
         }
@@ -2208,6 +2951,7 @@ mod tests {
             profile: Profile::Sag2ZhV1,
             chunk_profile: ChunkProfile::DEFAULT,
             dictionary_dir: None,
+            incremental: false,
             rebuild: RebuildPolicy::Always,
             force: false,
         };
@@ -2291,6 +3035,7 @@ mod tests {
             profile: Profile::Sag2ZhV1,
             chunk_profile: ChunkProfile::DEFAULT,
             dictionary_dir: None,
+            incremental: false,
             rebuild: RebuildPolicy::Always,
             force: false,
         };
@@ -2370,6 +3115,7 @@ mod tests {
                 profile: Profile::Sag2ZhV1,
                 chunk_profile: ChunkProfile::DEFAULT,
                 dictionary_dir: None,
+                incremental: false,
                 rebuild: RebuildPolicy::Always,
                 force: false,
             };

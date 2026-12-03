@@ -23,7 +23,7 @@ use crate::options;
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-[--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid]\n\n\
+[--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid] [--incremental]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 16.  It \
 changes build throughput only, never the inserted rows.  --force lets the build add \
 the sag2 tables to an existing SQLite database that is not a sag2 index (a mistyped \
@@ -43,7 +43,14 @@ also applies to a directory --input: a file that cannot be read or is not valid 
 UTF-8 is reported on stderr with a count, left out of the corpus and recorded in \
 the fingerprint, and the remaining files are indexed.  Without it the first such \
 file fails the build.  It is refused for a JSONL --input, and an empty or \
-otherwise invalid document still fails the build.";
+otherwise invalid document still fails the build.  --incremental builds the opt-in \
+incremental layout for a directory --input: the contentless `source_files` path \
+map plus `chunk_fts` with `contentless_delete=1`, which `sag2-cli update` can \
+then patch document by document.  It is refused for a JSONL input and cannot be \
+combined with --walk-policy or --skip-invalid (the update re-walks the tree \
+unfiltered and needs every file readable).  The artifact's metadata.signature is \
+the same one a default build of the same tree writes, so the two layouts read \
+back identically; reads of this contentless index need --source-dir.";
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.
@@ -58,6 +65,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut swap = false;
     let mut walk_policy = false;
     let mut skip_invalid = false;
+    let mut incremental = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -118,6 +126,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             "--swap" => swap = true,
             "--walk-policy" => walk_policy = true,
             "--skip-invalid" => skip_invalid = true,
+            "--incremental" => incremental = true,
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -134,6 +143,27 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         return Err(format!(
             "--skip-invalid needs a directory --input; {} is not a directory\n{USAGE}",
             input.display()
+        ));
+    }
+    if incremental && input.is_file() {
+        return Err(format!(
+            "--incremental needs a directory --input; {} is not a directory\n{USAGE}",
+            input.display()
+        ));
+    }
+    if incremental && skip_invalid {
+        return Err(format!(
+            "--incremental and --skip-invalid cannot be combined: an incremental index records \
+             a path map `update` compares against the whole tree, and a skipped input has no \
+             digest to compare.  Fix or remove the unreadable file, or build without \
+             --incremental\n{USAGE}"
+        ));
+    }
+    if incremental && walk_policy {
+        return Err(format!(
+            "--incremental and --walk-policy cannot be combined: `update` re-walks the tree \
+             unfiltered, so the filtered-out files would be added on the first update.  Build \
+             without --walk-policy to use incremental mode\n{USAGE}"
         ));
     }
 
@@ -156,8 +186,13 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let options = IndexOptions {
         chunk_chars,
         index_workers,
+        // The incremental layout is the contentless one: `source_files` and
+        // `contentless_delete=1` are what `update` needs, so the build reads
+        // the tree itself instead of storing the loaded text.
+        source_dir: incremental.then(|| input.clone()),
         profile,
         dictionary_dir: options::dictionary_dir(profile, dictionary_dir),
+        incremental,
         rebuild: RebuildPolicy::OnCorpusChange,
         force,
         ..IndexOptions::default()
@@ -171,6 +206,9 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
 
     println!("index:       {}", opened.path().display());
     println!("profile:     {}", opened.profile());
+    if incremental {
+        println!("incremental: true");
+    }
     println!("fingerprint: {}", corpus.fingerprint);
     println!("documents:   {}", documents.len());
     println!("chunks:      {}", opened.statistics().total);

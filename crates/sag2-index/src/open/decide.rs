@@ -296,7 +296,7 @@ pub(super) fn check_dictionary(
     }
 }
 
-pub(super) fn check_versions(
+pub(crate) fn check_versions(
     metadata: &BTreeMap<String, String>,
     runtime: &RuntimeVersions,
     profile: Profile,

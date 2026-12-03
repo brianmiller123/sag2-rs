@@ -162,6 +162,51 @@ pub fn changed_field(expected: &str, stored: &str) -> &'static str {
         .unwrap_or("signature")
 }
 
+/// The rendered value of one signature field, for a mismatch report.
+///
+/// `field` is a [`changed_field`] name; the value is the JSON scalar as a
+/// string (a string field verbatim, `null` as `null`, an integer in decimal).
+/// `None` when `field` names no position or `signature` is not the array
+/// [`changed_field`] read, so a caller can already fall back to the whole
+/// string it was given.
+pub fn field_value(signature: &str, field: &str) -> Option<String> {
+    let index = FIELDS.iter().position(|name| *name == field)?;
+    let fields = serde_json::from_str::<Vec<serde_json::Value>>(signature).ok()?;
+    let value = fields.get(index)?;
+    Some(match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    })
+}
+
+/// The first **analysis** field (`chunk_chars` onward) two signatures disagree
+/// on, when the corpus fingerprint is expected to differ.
+///
+/// [`changed_field`] names the first difference in order, and the fingerprint
+/// is field 0, so an update — which is *supposed* to change the fingerprint —
+/// would mask a chunk-target or schema mismatch.  This comparison skips field
+/// 0 and reports the same names; a different array length or a value that is
+/// not the signature array is `"signature"`.  `None` means the two signatures
+/// agree on everything but the fingerprint.
+pub fn changed_analysis_field(expected: &str, stored: &str) -> Option<&'static str> {
+    let (Ok(expected), Ok(stored)) = (
+        serde_json::from_str::<Vec<serde_json::Value>>(expected),
+        serde_json::from_str::<Vec<serde_json::Value>>(stored),
+    ) else {
+        return Some("signature");
+    };
+    if expected.len() != stored.len() {
+        return Some("signature");
+    }
+    expected
+        .iter()
+        .zip(stored.iter())
+        .enumerate()
+        .skip(1)
+        .find(|(_, (left, right))| left != right)
+        .map(|(index, _)| FIELDS.get(index).copied().unwrap_or("signature"))
+}
+
 #[cfg(test)]
 mod tests {
     use sag2_core::ChunkProfile;

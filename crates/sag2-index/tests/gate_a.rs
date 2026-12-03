@@ -236,6 +236,7 @@ fn format_version_mismatch_is_refused_and_never_rebuilds() {
             profile: Profile::Sag2ZhV1,
             chunk_profile: Default::default(),
             dictionary_dir: None,
+            incremental: false,
             rebuild,
             force: false,
         };
@@ -279,6 +280,7 @@ fn foreign_database_is_refused_instead_of_dropped() {
         profile: Profile::Sag2ZhV1,
         chunk_profile: Default::default(),
         dictionary_dir: None,
+        incremental: false,
         rebuild: RebuildPolicy::Strict,
         force: false,
     };
@@ -328,6 +330,7 @@ fn signature_mismatch_follows_the_policy() {
         profile: Profile::Sag2ZhV1,
         chunk_profile: Default::default(),
         dictionary_dir: None,
+        incremental: false,
         rebuild: RebuildPolicy::Strict,
         force: false,
     };

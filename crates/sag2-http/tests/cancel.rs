@@ -547,6 +547,7 @@ fn open_index(directory: &Path) -> CorpusIndex {
             profile: Profile::Sag2ZhV1,
             chunk_profile: Default::default(),
             dictionary_dir: None,
+            incremental: false,
             rebuild: RebuildPolicy::Always,
             force: false,
         },

@@ -18,6 +18,34 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ### Added
 
+- `IndexOptions::incremental`, `sag2_index::update_from_directory` /
+  `UpdateReport`, `sag2-cli build --incremental` and `sag2-cli update` — the
+  opt-in per-document incremental mode (S3-4,
+  `reviews/2026-12-03-sagwiki-vs-sag2rs/slice-3-index-lifecycle.md`,
+  `#sagwiki-B16`).  `incremental` creates `chunk_fts` with
+  `contentless_delete=1` and nothing else changes: only the contentless
+  (`source_dir`) layout takes it, it is not part of `metadata.signature`, and
+  a default build's bytes and Gate D schema are unchanged.  An update walks
+  the tree, compares each file's `relpath\0sha256` with `source_files`,
+  deletes a vanished path's FTS rows through its `chunks.id` rows and then its
+  `chunks`/`source_files` rows, re-chunks a changed file under its existing
+  `document_id`, gives a new file `max(document_id) + 1` and chunk ids above
+  `max(chunks.id)`, skips a file whose digest still matches, and applies the
+  build's duplicate rule (a later duplicate is removed, a previously skipped
+  duplicate that becomes the first occurrence is added).  `index_statistics`
+  and the corpus signature are then rewritten in the same transaction, so a
+  failed update rolls back to a byte-identical, searchable artifact and an
+  unchanged tree writes nothing at all (a live handle's epoch does not move).
+  A `contentless_delete=1` delete only writes a tombstone and leaves FTS5's
+  persisted BM25 averages record counting the removed rows, so the update
+  restores that record from the live `%_docsize` rows; `sag_stats`/`avgdl`,
+  every score and `index_statistics` then equal a full rebuild of the final
+  corpus, which SQLite's own `integrity-check` verifies.  After a partial
+  update the ids no longer equal a fresh build's sequential `position + 1`, so
+  results are compared by path, span and score.  The walk is the unfiltered
+  directory walk and every file must be valid UTF-8, so an index built with
+  `--walk-policy` or `--skip-invalid` must be rebuilt instead; reads still
+  need `--source-dir`.
 - `.github/workflows/ci.yml` — the certification workflow, ten jobs: `fmt`, `clippy`,
   `msrv (1.88)`, `test` on Linux/macOS/Windows, the `feature matrix`, the `multilingual
   fixture`, `gates A-D` against the committed `golden/` fixtures, `bench determinism
