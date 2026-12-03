@@ -147,6 +147,17 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
   index; S-001 update ignores the stored chunk profile; S-002 `--incremental`/`--source-dir` precedence;
   S-003 server deep is library-only; S-004 ledger. Fix round `feat/sagwiki-qc4fix` in flight.
 
+## B14 and final gates
+- B14 `4f63152` merged `1e1359e`: `with_concurrency` (order-preserving slot merge), `with_deadline`,
+  `JudgeError::Deadline`, `HttpTransport::with_retry_total`/`JudgeConfig::retry_total` (600 s default),
+  cancellation fan-out. Changelog `f7250fc` merged `8a65529`.
+- QC4 fixes merged `bdb3c4c` (W-001 rebuild, stored chunk profile, flag conflict, server docs);
+  post-merge: index lib 107/107, incremental 8/8, build_search 29/29, server 10/10, oracle 16/16.
+- Final gates on `1e1359e`: A 221/221; B 0 failures; C 85/85 (242/242 payloads, 242/242 digests);
+  D 0 failures.
+- B14 QC `qc5.md`: **Approve** (0 warnings, 3 suggestions: stop dispatching after a failure, three
+  missing tests, doc precision). Fix round `feat/sagwiki-b14-fix` in flight; acceptance follows.
+
 ## B8 / B18 result
 - B8 `3c4dab6` merged `d2efd99`: `line_column` (1-based, code-point columns) + `Hit::line_column`
   + CLI `--with-line-columns` (fifth field; default line unchanged). `chunk` 12/12, `a_hit_cites` 1/1,
