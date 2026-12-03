@@ -13,6 +13,14 @@
 //! belongs to `sag2-index` through `rusqlite`'s `bundled` feature, and exactly
 //! one crate may own it. Only the opaque [`sqlite3`] handle is defined here so
 //! callers can pass a connection pointer through.
+//!
+//! The blob `sag_stats` returns is `avgdl` followed by one IDF per phrase,
+//! each a C `double` copied out with `memcpy` (`vendor/sag_rank.c:rankStats`),
+//! so it is in the host's **native** byte order.  Readers must decode with
+//! `f64::from_ne_bytes` — Python's `struct.unpack` default is native too — and
+//! a little-endian decode silently mis-scores a big-endian host.  The vendored
+//! C file itself is pinned by hash (see `vendor/PROVENANCE.md`), so the
+//! encoding is documented here rather than in that file.
 
 #![allow(non_camel_case_types)]
 

@@ -440,6 +440,12 @@ pub(crate) fn quoted_phrases(expression: &str) -> Vec<String> {
 }
 
 /// `struct.unpack(f"{len(blob) // 8}d", blob)[1:]` (`sag2.py:504`).
+///
+/// `sag_stats` builds the blob with `memcpy` from C `double`s
+/// (`vendor/sag_rank.c:rankStats`), so it is in the host's **native** byte
+/// order — the same order Python's `struct` default and the reference's
+/// `f64::from_ne_bytes` (`W/core/src/store.rs:2951`) use.  A little-endian
+/// decode was correct only on little-endian hosts.
 pub(crate) fn decode_idfs(blob: &[u8]) -> Result<Vec<f64>, QueryError> {
     if !blob.len().is_multiple_of(8) {
         return Err(QueryError::InvalidRankStats);
@@ -448,7 +454,7 @@ pub(crate) fn decode_idfs(blob: &[u8]) -> Result<Vec<f64>, QueryError> {
         .as_chunks::<8>()
         .0
         .iter()
-        .map(|bytes| f64::from_le_bytes(*bytes))
+        .map(|bytes| f64::from_ne_bytes(*bytes))
         .collect();
     Ok(values.get(1..).unwrap_or(&[]).to_vec())
 }
@@ -869,7 +875,8 @@ mod tests {
     fn idfs_skip_the_leading_double() {
         let mut blob = Vec::new();
         for value in [7.5_f64, 1.0, 2.0] {
-            blob.extend_from_slice(&value.to_le_bytes());
+            // Native order, as `sag_stats` writes the C `double`s.
+            blob.extend_from_slice(&value.to_ne_bytes());
         }
         assert_eq!(decode_idfs(&blob).expect("decodes"), vec![1.0, 2.0]);
         assert!(decode_idfs(&[0, 1, 2]).is_err());
