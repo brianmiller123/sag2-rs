@@ -53,10 +53,12 @@ pub use retrieve::{
     SAG_STATS_SQL,
 };
 pub use sag2_core::{
-    AnalysisError, ChunkError, DictionaryAnalysis, Language, Profile, QueryMode,
+    AnalysisError, ChunkError, ChunkProfile, DictionaryAnalysis, Language, Profile, QueryMode,
     DEFAULT_CHUNK_CHARS, MIN_CHUNK_CHARS,
 };
-pub use signature::{changed_field, signature, CHUNK_POLICY, INDEX_SCHEMA};
+pub use signature::{
+    changed_field, chunk_policy, signature, signature_with, CHUNK_POLICY, INDEX_SCHEMA,
+};
 pub use statistics::{Statistics, StatisticsError};
 impl std::fmt::Debug for CorpusIndex {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

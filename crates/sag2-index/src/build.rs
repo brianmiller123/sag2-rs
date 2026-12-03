@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, Transaction};
 use sag2_core::{
-    chunk_document, diversity_tokens, tokenize_with_segmenter, utf16_length, AnalysisError,
-    ChunkError, DictionaryAnalysis, Profile,
+    chunk_document_with, diversity_tokens, tokenize_with_segmenter, utf16_length, AnalysisError,
+    ChunkError, ChunkProfile, DictionaryAnalysis, Profile,
 };
 use sag2_json::{compact_json, Object, Value};
 use sha2::{Digest, Sha256};
@@ -29,7 +29,7 @@ use crate::open::{
     hot_journal_beside, refuse_wal, wal_beside_message, wal_mode_message, IndexOptions,
     RuntimeVersions,
 };
-use crate::signature::signature;
+use crate::signature::signature_with;
 use crate::statistics::Statistics;
 
 /// The corpus row's `idx` value, distinguishing a missing key from JSON null.
@@ -377,10 +377,11 @@ pub fn build_with(
             })?;
         }
     }
-    let expected = signature(
+    let expected = signature_with(
         fingerprint,
         options.chunk_chars,
         options.source_dir.as_deref(),
+        options.chunk_profile,
     );
     let mut db = Connection::open(path)?;
     // A concurrent writer in rollback-journal mode holds `RESERVED`/`EXCLUSIVE`
@@ -590,6 +591,7 @@ pub fn build_with(
         let (prepared_documents, batch_frequencies) = prepare_documents(
             batch,
             options.chunk_chars,
+            options.chunk_profile,
             options.index_workers,
             options.profile,
             dictionary,
@@ -992,10 +994,12 @@ fn metadata_needs_recreating(db: &Connection) -> Result<bool, rusqlite::Error> {
 fn prepare_row(
     row: &CorpusRow<'_>,
     chunk_chars: usize,
+    chunk_profile: ChunkProfile,
     profile: Profile,
     dictionary: Option<&DictionaryAnalysis>,
 ) -> Result<(Option<PreparedDocument>, BTreeSet<String>), BuildError> {
-    let chunks = chunk_document(&row.text, chunk_chars, row.path).map_err(BuildError::Chunk)?;
+    let chunks = chunk_document_with(&row.text, chunk_chars, row.path, chunk_profile)
+        .map_err(BuildError::Chunk)?;
     let terms: BTreeSet<String> = diversity_tokens(&row.text).into_iter().collect();
     // The deleted per-chunk pass was redundant only while every statistics
     // chunk's terms are whole-document terms.  Assert that premise in debug
@@ -1030,8 +1034,13 @@ fn prepare_row(
     // `document.md`.
     let chunks = match row.path {
         Some(_) => chunks,
-        None => chunk_document(&row.text, chunk_chars, Some(INSERT_CHUNK_PATH))
-            .map_err(BuildError::Chunk)?,
+        None => chunk_document_with(
+            &row.text,
+            chunk_chars,
+            Some(INSERT_CHUNK_PATH),
+            chunk_profile,
+        )
+        .map_err(BuildError::Chunk)?,
     };
     Ok((
         Some(PreparedDocument {
@@ -1079,6 +1088,7 @@ const PREPARE_BATCH_DOCUMENTS: usize = 256;
 fn prepare_documents(
     batch: &[CorpusRow<'_>],
     chunk_chars: usize,
+    chunk_profile: ChunkProfile,
     index_workers: usize,
     profile: Profile,
     dictionary: Option<&DictionaryAnalysis>,
@@ -1088,7 +1098,8 @@ fn prepare_documents(
         let mut documents = Vec::new();
         let mut frequencies = BTreeMap::new();
         for row in batch {
-            let (document, terms) = prepare_row(row, chunk_chars, profile, dictionary)?;
+            let (document, terms) =
+                prepare_row(row, chunk_chars, chunk_profile, profile, dictionary)?;
             documents.extend(document);
             for term in terms {
                 *frequencies.entry(term).or_insert(0) += 1;
@@ -1105,7 +1116,8 @@ fn prepare_documents(
                     let mut documents = Vec::new();
                     let mut frequencies: BTreeMap<String, i64> = BTreeMap::new();
                     for row in slice {
-                        let (document, terms) = prepare_row(row, chunk_chars, profile, dictionary)?;
+                        let (document, terms) =
+                            prepare_row(row, chunk_chars, chunk_profile, profile, dictionary)?;
                         documents.extend(document);
                         for term in terms {
                             *frequencies.entry(term).or_insert(0) += 1;
@@ -1531,10 +1543,79 @@ mod tests {
             index_workers: 1,
             source_dir: None,
             profile: Profile::Sag2ZhV1,
+            chunk_profile: ChunkProfile::DEFAULT,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
             force: false,
         }
+    }
+
+    #[test]
+    fn an_opt_in_chunk_profile_reaches_the_built_spans_and_signature() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let table = "# Guide\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let corpus = [Document {
+            title: "Guide",
+            text: table,
+            path: Some("guide.md"),
+            idx: DocumentIdx::Absent,
+        }];
+        let mut options = materialised(40);
+        let default_path = directory.path().join("default.sqlite");
+        build(
+            &default_path,
+            &corpus,
+            "fixture",
+            &options,
+            &RUNTIME_VERSIONS,
+            None,
+        )
+        .expect("default build");
+        options.chunk_profile = ChunkProfile::TABLES;
+        let table_path = directory.path().join("table.sqlite");
+        build(
+            &table_path,
+            &corpus,
+            "fixture",
+            &options,
+            &RUNTIME_VERSIONS,
+            None,
+        )
+        .expect("table build");
+
+        let read = |path: &std::path::Path| {
+            let db = Connection::open(path).expect("open");
+            let signature: String = db
+                .query_row("SELECT signature FROM metadata", [], |row| row.get(0))
+                .expect("signature");
+            let spans: Vec<String> = db
+                .prepare("SELECT spans FROM chunks ORDER BY id")
+                .expect("prepare")
+                .query_map([], |row| row.get(0))
+                .expect("query")
+                .collect::<Result<_, _>>()
+                .expect("spans");
+            (signature, spans)
+        };
+        let (default_signature, default_spans) = read(&default_path);
+        let (table_signature, table_spans) = read(&table_path);
+        assert_eq!(default_signature, crate::signature("fixture", 40, None));
+        assert_eq!(
+            table_signature,
+            crate::signature_with("fixture", 40, None, ChunkProfile::TABLES)
+        );
+        assert_ne!(
+            default_spans, table_spans,
+            "the table profile must change the stored spans"
+        );
+        assert!(
+            default_signature.contains("\"desktop-sentences-v1\""),
+            "{default_signature}"
+        );
+        assert!(
+            table_signature.contains("\"desktop-sentences-v1+tables\""),
+            "{table_signature}"
+        );
     }
 
     #[test]
@@ -1941,6 +2022,7 @@ mod tests {
             index_workers: 1,
             source_dir: Some(directory.path().to_owned()),
             profile: Profile::Sag2ZhV1,
+            chunk_profile: ChunkProfile::DEFAULT,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
             force: false,
@@ -2023,6 +2105,7 @@ mod tests {
             index_workers: 1,
             source_dir: Some(directory.path().to_owned()),
             profile: Profile::Sag2ZhV1,
+            chunk_profile: ChunkProfile::DEFAULT,
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
             force: false,
@@ -2101,6 +2184,7 @@ mod tests {
                 index_workers: workers,
                 source_dir: None,
                 profile: Profile::Sag2ZhV1,
+                chunk_profile: ChunkProfile::DEFAULT,
                 dictionary_dir: None,
                 rebuild: RebuildPolicy::Always,
                 force: false,

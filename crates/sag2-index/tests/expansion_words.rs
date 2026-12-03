@@ -45,6 +45,7 @@ fn open(profile: Profile, corpus: &[Document<'_>]) -> (tempfile::TempDir, Corpus
             index_workers: 1,
             source_dir: None,
             profile,
+            chunk_profile: Default::default(),
             dictionary_dir: None,
             rebuild: RebuildPolicy::Always,
             force: false,

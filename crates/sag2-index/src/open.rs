@@ -50,7 +50,7 @@ use sag2_core::{DictionaryAnalysis, Profile};
 
 use crate::build::{self, Document};
 use crate::pool::{QueryOptions, QueryPool};
-use crate::signature::{changed_field, resolve, signature, CHUNK_POLICY};
+use crate::signature::{changed_field, resolve, signature_with, CHUNK_POLICY};
 use crate::statistics::{self, Statistics};
 use crate::CorpusIndex;
 
@@ -284,10 +284,11 @@ pub fn open(
     let dictionary =
         DictionaryAnalysis::resolve(options.profile, options.dictionary_dir.as_deref())?
             .map(Arc::new);
-    let expected = signature(
+    let expected = signature_with(
         fingerprint,
         options.chunk_chars,
         options.source_dir.as_deref(),
+        options.chunk_profile,
     );
     let existing = inspect(path)?;
     let decision = decide_with_dictionary(
@@ -391,10 +392,11 @@ impl CorpusIndex {
         let dictionary =
             DictionaryAnalysis::resolve(options.profile, options.dictionary_dir.as_deref())?
                 .map(Arc::new);
-        let expected = signature(
+        let expected = signature_with(
             fingerprint,
             options.chunk_chars,
             options.source_dir.as_deref(),
+            options.chunk_profile,
         );
         let existing = inspect(path)?;
         let mut decision = decide_with_dictionary(
