@@ -831,9 +831,10 @@ impl<T: Transport> BatchedJudge<T> {
     /// and no thread is left behind.  Answers and [`RoundUsage::batches`] are
     /// merged in the original batch order, and the counters aggregate exactly
     /// as the sequential round's do; one batch failing ends the round with the
-    /// error of the earliest batch in that order, once the batches already in
-    /// flight have finished.  The default is `1`, the reference's sequential
-    /// loop, byte for byte.
+    /// error of the earliest batch in that order.  No worker starts another
+    /// batch once one has failed: the batches already in flight finish, and
+    /// the ones never claimed are not sent.  The default is `1`, the
+    /// reference's sequential loop, byte for byte.
     ///
     /// A `concurrency` of zero is treated as one.
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
@@ -932,7 +933,9 @@ impl<T: Transport> BatchedJudge<T> {
     /// own slot, so the merge is in request order whatever the completion
     /// order.  Once the deadline has passed no worker claims another batch:
     /// the batch's slot holds [`JudgeError::Deadline`], and the first such
-    /// slot (or the first failed batch before it) ends the round.
+    /// slot (or the first failed batch before it) ends the round.  Once any
+    /// batch has failed no worker claims another either: the batch in flight
+    /// finishes, and the remaining slots stay unfilled.
     fn score_batches_concurrently(
         &self,
         state: &str,
@@ -946,6 +949,10 @@ impl<T: Transport> BatchedJudge<T> {
         let workers = self.concurrency.min(count);
         let round = CONCURRENT_ROUND.with(|slot| slot.borrow().clone());
         let next = AtomicUsize::new(0);
+        // Latched by the first batch that fails (or by the deadline); workers
+        // stop pulling after it, so a provider failure cannot multiply the
+        // requests the sequential loop would not have sent.
+        let abort = AtomicBool::new(false);
         let queue: Mutex<Vec<Option<Batch>>> = Mutex::new(batches.into_iter().map(Some).collect());
         let results: Mutex<Vec<Option<Result<BatchOutcome, JudgeError>>>> =
             Mutex::new((0..count).map(|_| None).collect());
@@ -965,6 +972,9 @@ impl<T: Transport> BatchedJudge<T> {
                         })
                     });
                     loop {
+                        if abort.load(AtomicOrdering::Acquire) {
+                            break;
+                        }
                         let index = next.fetch_add(1, AtomicOrdering::Relaxed);
                         if index >= count {
                             break;
@@ -983,6 +993,9 @@ impl<T: Transport> BatchedJudge<T> {
                                 self.score_batch(state, batch.0, batch.1)
                             }
                         };
+                        if result.is_err() {
+                            abort.store(true, AtomicOrdering::Release);
+                        }
                         results
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
@@ -995,9 +1008,14 @@ impl<T: Transport> BatchedJudge<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut outcomes = Vec::with_capacity(count);
         // The earliest batch in request order decides the round, as the
-        // sequential loop's first failure does.
+        // sequential loop's first failure does.  Claims are made in index
+        // order, so the unfilled slots are a suffix: break at the first one.
         for result in results.drain(..) {
-            outcomes.push(result.expect("every batch was scored exactly once")?);
+            match result {
+                Some(Ok(outcome)) => outcomes.push(outcome),
+                Some(Err(error)) => return Err(error),
+                None => break,
+            }
         }
         Ok(outcomes)
     }
