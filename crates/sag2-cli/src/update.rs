@@ -3,6 +3,7 @@
 //! ```text
 //! sag2-cli update --index <path> --input <dir> [--profile <id>]
 //!                 [--dict-dir <path>] [--chunk-chars <n>] [--index-workers <n>]
+//!                 [--chunk-profile <spec>]
 //! ```
 //!
 //! The index must have been built by `sag2-cli build --incremental`, which
@@ -23,14 +24,14 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sag2::{DictionaryAnalysis, IndexOptions, Profile, RebuildPolicy};
+use sag2::{ChunkProfile, DictionaryAnalysis, IndexOptions, Profile, RebuildPolicy};
 
 use crate::options;
 
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli update --index <path> --input <dir> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] \
-[--chunk-chars <n>] [--index-workers <n>]\n\n\
+[--chunk-chars <n>] [--index-workers <n>] [--chunk-profile <spec>]\n\n\
 --index names an index built by `build --incremental`: the opt-in contentless \
 layout with contentless_delete=1 and a source_files path map.  The update \
 reads every file below --input, compares its sha256 with source_files (a \
@@ -38,14 +39,18 @@ vanished path is deleted, a changed file is re-chunked under its existing \
 document id, an unchanged file is skipped, and a new file is allocated above \
 the current maximum id), then rewrites index_statistics and the corpus \
 signature in one transaction.  A failed update rolls back and leaves the \
-previous index intact.  --chunk-chars and --profile must be the ones the index \
-was built with; the profile defaults to the index's recorded profile, and a \
-mismatch is refused, naming the stored value.  The walk is the unfiltered \
-directory walk of `build --input <dir>` without --walk-policy, and every input \
-must be valid UTF-8; an index built with --walk-policy or --skip-invalid must \
-be rebuilt instead.  The index's corpus fingerprint is re-derived from the \
-tree, so a later `build --incremental` over the same tree reuses the updated \
-artifact.  Opening a contentless index to search still needs --source-dir.";
+previous index intact.  --chunk-chars, --profile and --chunk-profile must be \
+the ones the index was built with; the profile and chunk profile default to the \
+values the index records, and a mismatch is refused, naming the stored and \
+requested values.  --chunk-profile accepts the same spec as `build` (a \
+comma-separated list of tables, formulas, bounded and resources, or structured \
+and all); pass it only when the index's signature cannot supply the layout.  \
+The walk is the unfiltered directory walk of `build --input <dir>` without \
+--walk-policy, and every input must be valid UTF-8; an index built with \
+--walk-policy or --skip-invalid must be rebuilt instead.  The index's corpus \
+fingerprint is re-derived from the tree, so a later `build --incremental` over \
+the same tree reuses the updated artifact.  Opening a contentless index to \
+search still needs --source-dir.";
 
 /// Run `update`.  Errors are returned as text; the caller prints them and
 /// exits with code 3.
@@ -56,6 +61,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut dictionary_dir: Option<PathBuf> = None;
     let mut chunk_chars = sag2::IndexOptions::default().chunk_chars;
     let mut index_workers = sag2::IndexOptions::default().index_workers;
+    let mut chunk_profile: Option<ChunkProfile> = None;
     let mut position = 0;
     while position < args.len() {
         match args[position].as_str() {
@@ -116,6 +122,10 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
                     return Err("--index-workers must be at least 1".to_owned());
                 }
             }
+            "--chunk-profile" => {
+                let text = options::value(args, &mut position, "--chunk-profile", USAGE)?;
+                chunk_profile = Some(crate::build::parse_chunk_profile(&text)?);
+            }
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         position += 1;
@@ -129,16 +139,47 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             input.display()
         ));
     }
-    // The profile the index records is the default: the update must reproduce
-    // the token stream the rows were built with.  An explicit --profile is
-    // passed through and checked by the update's provenance preflight.
+    // The profile and chunk layout the index records are the defaults: the
+    // update must reproduce the token stream and chunk boundaries the rows were
+    // built with.  An explicit flag is passed through and checked by the
+    // update's provenance preflight, which names the stored and requested
+    // values on a mismatch.
+    let existing = if profile.is_none() || chunk_profile.is_none() {
+        Some(
+            sag2_index::inspect(&index)
+                .map_err(|error| format!("cannot inspect {}: {error}", index.display()))?,
+        )
+    } else {
+        None
+    };
     let profile = match profile {
         Some(profile) => profile,
         None => {
-            let existing = sag2_index::inspect(&index)
-                .map_err(|error| format!("cannot inspect {}: {error}", index.display()))?;
-            sag2_index::recorded_profile(&existing)
+            let existing = existing.as_ref().expect("inspected above");
+            sag2_index::recorded_profile(existing)
                 .map_err(|error| format!("cannot read {}: {error}", index.display()))?
+        }
+    };
+    let chunk_profile = match chunk_profile {
+        Some(chunk_profile) => chunk_profile,
+        None => {
+            let signature = existing
+                .as_ref()
+                .and_then(|existing| existing.signature.as_deref())
+                .ok_or_else(|| {
+                    format!(
+                        "cannot read the chunk profile recorded in {}; pass --chunk-profile \
+                         with the value the index was built with",
+                        index.display()
+                    )
+                })?;
+            sag2::chunk_profile_from_signature(signature).ok_or_else(|| {
+                format!(
+                    "cannot read the chunk profile recorded in {}; pass --chunk-profile with \
+                     the value the index was built with",
+                    index.display()
+                )
+            })?
         }
     };
     let dictionary_dir = options::dictionary_dir(profile, dictionary_dir);
@@ -149,7 +190,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         index_workers,
         source_dir: Some(input.clone()),
         profile,
-        chunk_profile: sag2::ChunkProfile::DEFAULT,
+        chunk_profile,
         dictionary_dir,
         incremental: true,
         rebuild: RebuildPolicy::OnCorpusChange,

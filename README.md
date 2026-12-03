@@ -423,7 +423,7 @@ sag2-cli build --input <jsonl|dir> --output <index> \
                [--chunk-profile <spec>] [--source-dir <dir>] [--incremental]
 sag2-cli update --index <path> --input <dir> \
                 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] \
-                [--chunk-chars <n>] [--index-workers <n>]
+                [--chunk-chars <n>] [--index-workers <n>] [--chunk-profile <spec>]
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
                 [--source-dir <dir>]
@@ -668,7 +668,7 @@ it look as though a morphological one had been used.
 | `sag2-cli` | `verify --gate A\|B\|C\|D` (replay of the golden retrieve/search cases and the tokenizer/chunk/index gates), `build` (corpus to index), `update` (per-document delta for an opt-in incremental index), `search` (query one index) and `explore` (related documents for one index document) |
 | `sag2-unicode-tool` | unpublished generator: rewrites `crates/sag2-core/data/unicode/*.bin` from the exporter's `golden/unicode_*.bin.gz`. `sag2-core` ships that output, so a `cargo package`d crate builds without `golden/` |
 | `sag2-http` | the judge over HTTP: `HttpTransport` implements `Transport` with the reference's retry matrix, backoff and cancel channel, and reads the endpoint and key from `JEV_*`; `ReplayTransport` replays the request journal that `golden/journal/` holds and `verify --gate C --fixtures journal` certifies |
-| `sag2-server` | read-only local HTTP search API over one index: `POST /v1/search` (`fast` BM25, `deep` judged), `GET /v1/status` and `GET /v1/folders`; one thread per connection, unauthenticated and meant for a loopback bind |
+| `sag2-server` | read-only local HTTP search API over one index: `POST /v1/search` (`fast` BM25, `deep` judged), `GET /v1/status` and `GET /v1/folders`; the shipped binary is fast-only (`deep` answers `409` and needs a library embedding with `Server::with_judge`), one thread per connection, unauthenticated and meant for a loopback bind |
 
 `sag2-json`, `sag2-rank-sys`, `sag2-core`, `sag2-index`, `sag2`, `sag2-cli`,
 `sag2-http` and `sag2-server` are publishable: their edges go through `[workspace.dependencies]`

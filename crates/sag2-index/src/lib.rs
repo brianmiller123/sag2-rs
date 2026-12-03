@@ -59,7 +59,8 @@ pub use sag2_core::{
     DEFAULT_CHUNK_CHARS, MIN_CHUNK_CHARS,
 };
 pub use signature::{
-    changed_field, chunk_policy, signature, signature_with, CHUNK_POLICY, INDEX_SCHEMA,
+    changed_field, chunk_policy, chunk_profile_from_signature, signature, signature_with,
+    CHUNK_POLICY, INDEX_SCHEMA,
 };
 pub use statistics::{Statistics, StatisticsError};
 impl std::fmt::Debug for CorpusIndex {
