@@ -445,11 +445,18 @@ fn retrieval_trace(
 /// The index identity a [`search`] pins for its whole run.
 ///
 /// A rebuild can land between two hops, so the hop that retrieves and the
-/// judge round that scores it could otherwise describe two corpora.  The pin
-/// carries the facts the reader pool compares when it observes a write - the
-/// corpus signature and the recorded provenance (`rust_index_metadata`) - and
-/// every hop boundary re-reads them from the file, so the search refuses what
-/// the pool would refuse even when no query runs between the hops.
+/// judge round that scores it could otherwise describe two corpora.  Every hop
+/// boundary re-reads two facts from the file — the corpus `signature` and the
+/// recorded provenance (`rust_index_metadata`) — so a search that spans a
+/// rebuild is refused even when no query runs between the hops.
+///
+/// This is narrower than the reader pool's identity check, which also compares
+/// the `index_statistics` row at query time: a same-signature statistics change
+/// from a stale caller-supplied fingerprint is the pool's to catch, not this
+/// pin's.  A file whose journal is hot inspects as an empty identity
+/// (`signature: None`, no provenance) rather than as a read failure, so the pin
+/// does not itself refuse such a file; the first query reports what opening it
+/// finds.
 ///
 /// Re-reading the identity opens the file read-only once per boundary; the
 /// metadata tables are small, so the cost does not follow the corpus size.
@@ -461,9 +468,10 @@ struct Generation {
 impl Generation {
     /// The identity of `index` at search start.
     ///
-    /// A file that cannot be read as an index at all is reported as
-    /// [`SearchError::IndexChanged`]: the search must not run unpinned, and a
-    /// mid-write file is exactly the state the pin exists to refuse.
+    /// An `inspect` failure — a file SQLite cannot read as a database — is
+    /// reported as [`SearchError::IndexChanged`]: the search must not run
+    /// unpinned.  A hot journal is not such a failure; it inspects as an empty
+    /// identity, per [`Generation`].
     fn pin(index: &CorpusIndex) -> Result<Self, SearchError> {
         let existing = sag2_index::inspect(index.path()).map_err(|_| SearchError::IndexChanged)?;
         Ok(Generation {

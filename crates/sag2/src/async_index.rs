@@ -310,6 +310,11 @@ impl AsyncIndex {
     /// round in flight ([`Judge::canceller`]) — that round only, so the same
     /// judge serves the next search; a judge that returns no handle runs its
     /// round to the end and keeps the permit until it does.
+    ///
+    /// A tripped [`SearchOptions::cancel`] token arrives as
+    /// `AsyncError::Search(SearchError::Cancelled)` from the blocking search;
+    /// [`AsyncError::Cancelled`] means the blocking task itself was aborted or
+    /// panicked, and does not report a token.
     pub async fn search(
         &self,
         judge: Arc<dyn Judge>,
@@ -345,6 +350,10 @@ impl AsyncIndex {
 /// flight ([`Judge::canceller`]), that round only, as [`AsyncIndex::search`]
 /// does.  This free function has no backpressure of its own: use
 /// [`AsyncIndex::search`] when many tasks share one index.
+///
+/// A tripped [`SearchOptions::cancel`] token arrives as
+/// `AsyncError::Search(SearchError::Cancelled)`; [`AsyncError::Cancelled`]
+/// means the blocking task itself was aborted or panicked.
 pub async fn search(
     index: Arc<CorpusIndex>,
     judge: Arc<dyn Judge>,

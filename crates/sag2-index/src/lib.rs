@@ -450,6 +450,8 @@ impl CorpusIndex {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::{
         open_recorded, CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, QueryOptions,
         RebuildPolicy, TokenCache, TokenCacheKey, TOKEN_CACHE_MAX_INPUT_BYTES,
@@ -488,6 +490,65 @@ mod tests {
 
         let reopened = open_recorded(&path, None, QueryOptions::default()).expect("reopen");
         assert!(reopened.pool_is_warm(), "a read-only open warms the pool");
+    }
+
+    /// `inspect` waits for a concurrent writer's commit lock instead of
+    /// reading a valid, unchanged index as an immediate `SQLITE_BUSY`.
+    ///
+    /// A second connection holds `EXCLUSIVE` for 400 ms; `inspect`'s first
+    /// `sqlite_master` read blocks on it, then succeeds.  Without the busy
+    /// timeout the search's generation pin would collapse that lock into
+    /// `SearchError::IndexChanged` before any query ran.
+    #[test]
+    fn an_inspected_index_waits_for_the_write_lock() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let corpus = [Document {
+            title: "Anchor",
+            text: "the anchor document with words",
+            path: None,
+            idx: DocumentIdx::Absent,
+        }];
+        let (built, _) = CorpusIndex::open(
+            &path,
+            &corpus,
+            "fixture",
+            IndexOptions {
+                profile: Profile::Sag2ZhV1,
+                rebuild: RebuildPolicy::Always,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("build the fixture index");
+        drop(built);
+
+        let (ready_sender, ready) = std::sync::mpsc::channel();
+        let locked = path.clone();
+        let holder = std::thread::spawn(move || {
+            let db = rusqlite::Connection::open(&locked).expect("holder opens");
+            db.busy_timeout(Duration::from_secs(5))
+                .expect("holder timeout");
+            db.execute_batch("BEGIN EXCLUSIVE").expect("holder locks");
+            ready_sender.send(()).expect("holder ready");
+            std::thread::sleep(Duration::from_millis(400));
+            db.execute_batch("COMMIT").expect("holder commits");
+        });
+        ready.recv().expect("the holder acquired the lock");
+
+        let started = std::time::Instant::now();
+        let existing = crate::inspect(&path)
+            .expect("a contended inspect waits for the lock instead of failing with SQLITE_BUSY");
+        let waited = started.elapsed();
+        holder.join().expect("holder thread");
+        assert!(existing.file_exists, "the fixture index is on disk");
+        assert!(
+            existing.signature.is_some(),
+            "the fixture records a signature"
+        );
+        assert!(
+            waited >= Duration::from_millis(100),
+            "inspect returned in {waited:?} and never waited for the lock"
+        );
     }
 
     #[test]

@@ -50,5 +50,6 @@ that same pipeline. Nothing in `search` writes to the index.
 | `SAG2_DICT_DIR` | Ambient dictionary directory; consulted only for a profile that segments with a dictionary. |
 | `SAG2_LOG` | Log level for the run: `off`, `error`, `warn`, `info`, `debug` or `trace`; unset or misspelt means `warn`. |
 
-A `--dict-dir` (or `SAG2_DICT_DIR`) passed to a dictionary-free profile is
-refused with `AnalysisError::DictionaryUnused`, not ignored.
+An explicit `--dict-dir` passed to a dictionary-free profile is refused with
+`AnalysisError::DictionaryUnused`; `SAG2_DICT_DIR` is consulted only for a
+profile that segments with a dictionary and is ignored otherwise.

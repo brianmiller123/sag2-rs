@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
@@ -571,6 +572,13 @@ pub fn inspect(path: &Path) -> Result<ExistingIndex, OpenError> {
 /// ownership check can name the copy it came from.
 fn read_index_facts(path: &Path) -> Result<ExistingIndex, rusqlite::Error> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // The same five-second wait every pool reader installs
+    // (`pool.rs::Reader::open`): a rebuild's commit lock must not turn a valid,
+    // unchanged index into an immediate `SQLITE_BUSY`, which `inspect` callers
+    // (the generation pin included) would otherwise read as a changed file.
+    // It goes on before the first statement, because the read-only open itself
+    // can race a rebuild.
+    db.busy_timeout(Duration::from_secs(5))?;
     let tables: BTreeSet<String> = db
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")?
         .query_map([], |row| row.get::<_, String>(0))?
