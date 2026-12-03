@@ -203,6 +203,55 @@ fn an_empty_query_reports_no_hits_on_both_paths() {
 }
 
 #[test]
+fn the_query_character_cap_bounds_the_search_command() {
+    // 2001 characters are refused before any index work: the path below does
+    // not exist, so reaching the open would print a different failure.
+    let too_long = "a".repeat(2001);
+    let refused = run(&[
+        "search",
+        "--index",
+        "does-not-exist.sqlite",
+        "--query",
+        &too_long,
+    ]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    let error = stderr(&refused);
+    assert!(
+        error.contains("the query is 2001 characters; the limit is 2000"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("cannot open"),
+        "the cap runs before the index open: {error}"
+    );
+
+    // Exactly 2000 characters is accepted and searched normally.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let index = directory.path().join("de.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        index.to_str().expect("index path"),
+        "--profile",
+        "multilingual-v1-de",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+
+    let at_cap = "a".repeat(2000);
+    let accepted = run(&[
+        "search",
+        "--index",
+        index.to_str().expect("index path"),
+        "--query",
+        &at_cap,
+    ]);
+    assert_eq!(accepted.status.code(), Some(0), "{}", stderr(&accepted));
+}
+
+#[test]
 fn refused_open_exits_three_with_the_typed_error() {
     let directory = tempfile::tempdir().expect("temp dir");
     let corpus = write_corpus(directory.path());
@@ -887,4 +936,179 @@ fn with_line_columns_appends_a_derived_citation_and_the_default_is_unchanged() {
         1,
         "the sixth sentence's candidate is cited once: {judged_lines:?}"
     );
+}
+
+/// The `--json` report's key set, its request context and its null source
+/// fields on a materialised index (which stores no `source_files` row).
+#[test]
+fn json_search_reports_the_documented_hit_shape() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let index = directory.path().join("de.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        index.to_str().expect("index path"),
+        "--profile",
+        "multilingual-v1-de",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+
+    let searched = run(&[
+        "search",
+        "--index",
+        index.to_str().expect("index path"),
+        "--query",
+        "Straße",
+        "--limit",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(searched.status.code(), Some(0), "{}", stderr(&searched));
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&searched).trim()).expect("one JSON object");
+    let mut report_keys: Vec<&str> = report
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    report_keys.sort_unstable();
+    assert_eq!(
+        report_keys,
+        ["hits", "index", "judge", "limit", "mode", "profile"]
+    );
+    assert_eq!(report["mode"], "lexical");
+    assert_eq!(report["judge"], "none");
+    assert_eq!(report["limit"], 1);
+
+    let hits = report["hits"].as_array().expect("hits array");
+    assert_eq!(hits.len(), 1);
+    let hit = hits[0].as_object().expect("a hit object");
+    let mut hit_keys: Vec<&str> = hit.keys().map(String::as_str).collect();
+    hit_keys.sort_unstable();
+    assert_eq!(
+        hit_keys,
+        [
+            "document_id",
+            "end_char",
+            "fusion_score",
+            "jev_score",
+            "path",
+            "score",
+            "sha256",
+            "start_char",
+            "title"
+        ]
+    );
+    assert!(hit["document_id"].is_i64());
+    assert!(hit["title"].is_string());
+    assert!(hit["score"].is_f64());
+    assert!(hit["jev_score"].is_null());
+    assert!(hit["fusion_score"].is_null());
+    assert!(
+        hit["path"].is_null(),
+        "a materialised index has no path map"
+    );
+    assert!(hit["sha256"].is_null());
+    let start = hit["start_char"].as_i64().expect("start_char");
+    let end = hit["end_char"].as_i64().expect("end_char");
+    assert!(start <= end, "start {start} end {end}");
+}
+
+/// The judged path carries non-null judge scores in the same shape.
+#[test]
+fn json_search_under_the_oracle_judge_carries_the_scores() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let index = directory.path().join("de.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        index.to_str().expect("index path"),
+        "--profile",
+        "multilingual-v1-de",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+
+    let searched = run(&[
+        "search",
+        "--index",
+        index.to_str().expect("index path"),
+        "--query",
+        "Straße",
+        "--limit",
+        "1",
+        "--judge",
+        "oracle",
+        "--json",
+    ]);
+    assert_eq!(searched.status.code(), Some(0), "{}", stderr(&searched));
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&searched).trim()).expect("one JSON object");
+    assert_eq!(report["judge"], "oracle");
+    let hit = &report["hits"][0];
+    assert!(hit["jev_score"].is_f64(), "{hit}");
+    assert!(hit["fusion_score"].is_f64(), "{hit}");
+    assert!(hit["score"].is_f64(), "{hit}");
+}
+
+/// A contentless index supplies the `source_files` identity: the stored
+/// relative path, its sha256 and the span-derived character range.
+#[test]
+fn json_search_on_a_contentless_index_cites_the_source_file() {
+    use sag2::{CorpusIndex, Document, DocumentIdx, IndexOptions, Profile, RebuildPolicy};
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(&tree).expect("source tree");
+    let source = tree.join("alpha.txt");
+    fs::write(&source, "Alpha beta.").expect("source file");
+    let index = directory.path().join("index.sqlite");
+    let documents = [Document {
+        title: "alpha.txt",
+        text: "",
+        path: Some("alpha.txt"),
+        idx: DocumentIdx::Absent,
+    }];
+    CorpusIndex::open(
+        &index,
+        &documents,
+        "json-fixture",
+        IndexOptions {
+            source_dir: Some(tree.clone()),
+            profile: Profile::Sag2ZhV1,
+            rebuild: RebuildPolicy::Always,
+            ..IndexOptions::default()
+        },
+    )
+    .expect("build the contentless fixture");
+
+    let searched = run(&[
+        "search",
+        "--index",
+        index.to_str().expect("index path"),
+        "--query",
+        "alpha",
+        "--source-dir",
+        tree.to_str().expect("source tree path"),
+        "--limit",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(searched.status.code(), Some(0), "{}", stderr(&searched));
+    let report: serde_json::Value =
+        serde_json::from_str(stdout(&searched).trim()).expect("one JSON object");
+    let hit = &report["hits"][0];
+    assert_eq!(hit["path"], "alpha.txt");
+    assert_eq!(hit["start_char"], 0);
+    assert_eq!(hit["end_char"], 11);
+    let digest = Sha256::digest(fs::read(&source).expect("source bytes"));
+    let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hit["sha256"], expected);
 }

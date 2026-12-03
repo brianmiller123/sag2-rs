@@ -120,8 +120,8 @@ pub use sag2_json::Object;
 /// never depends on `sag2-json` directly.
 pub use sag2_json::Value;
 pub use search::{
-    search, CancelToken, Candidate, JudgeTrace, RetrievalTrace, SearchContext, SearchError,
-    SearchOptions, SearchResult, TraceEntry, TraceScore,
+    search, CancelToken, Candidate, FinalRanking, JudgeTrace, RetrievalTrace, SearchContext,
+    SearchError, SearchOptions, SearchResult, TraceEntry, TraceScore,
 };
 pub use source::{Source, SourceError};
 

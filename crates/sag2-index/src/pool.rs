@@ -940,6 +940,38 @@ impl Session<'_> {
         crate::retrieve::read_document_source(source_dir, &self.reader.db, document_id)
     }
 
+    /// One document's stored path and digest, without reading the file.
+    ///
+    /// `None` when the index has no `source_files` table (a materialised
+    /// build).  On a contentless index a document without a row is
+    /// [`QueryError::SourceMissing`], the same verdict the materialiser gives
+    /// when it cannot rebuild that document's text.
+    pub(crate) fn source_identity(
+        &mut self,
+        document_id: i64,
+    ) -> Result<Option<(String, String)>, QueryError> {
+        let has_table: bool =
+            self.reader
+                .db
+                .query_row(crate::scope::SOURCE_FILES_TABLE_SQL, [], |row| row.get(0))?;
+        if !has_table {
+            return Ok(None);
+        }
+        let row: Option<(String, String)> = self
+            .reader
+            .db
+            .query_row(
+                "SELECT path, sha256 FROM source_files WHERE document_id = ?1",
+                [document_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some(identity) => Ok(Some(identity)),
+            None => Err(QueryError::SourceMissing { document_id }),
+        }
+    }
+
     /// The path map a scope resolves against: `(document_id, path)` rows.
     ///
     /// A materialised build drops `source_files`, so the table's absence is a

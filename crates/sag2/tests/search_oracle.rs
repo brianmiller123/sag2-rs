@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sag2::{
-    search, Answer, BatchedJudge, CancelToken, Candidate, CorpusIndex, FatalReason, Hit, Judge,
-    JudgeError, OracleJudge, Payload, QueryMode, Response, RoundUsage, SearchContext, SearchError,
-    SearchOptions, Transport, TransportKind,
+    search, Answer, BatchedJudge, CancelToken, Candidate, CorpusIndex, FatalReason, FinalRanking,
+    Hit, Judge, JudgeError, OracleJudge, Payload, QueryMode, Response, RoundUsage, SearchContext,
+    SearchError, SearchOptions, TraceEntry, Transport, TransportKind,
 };
 use sag2_index::{Document, IndexOptions, Profile, RebuildPolicy};
 use sag2_json::Value;
@@ -110,6 +110,66 @@ fn candidate(id: i64, title: &str, content: &str) -> Candidate {
 }
 
 #[test]
+fn the_default_ranking_still_applies_dpp() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let judge = BatchedJudge::new(OracleJudge::new());
+    let relevance = search(
+        &index,
+        &judge,
+        "Anchor",
+        &SearchOptions {
+            final_ranking: FinalRanking::Relevance,
+            ..SearchOptions::default()
+        },
+    )
+    .expect("search");
+    let mut expected = relevance.candidates.clone();
+    sag2::rank_dpp(&mut expected, &index.statistics().diversity_idf).expect("dpp");
+
+    let default = search(&index, &judge, "Anchor", &SearchOptions::default()).expect("search");
+    let ids = |candidates: &[Candidate]| -> Vec<i64> {
+        candidates.iter().map(|item| item.hit.id).collect()
+    };
+    assert_eq!(
+        ids(&default.candidates),
+        ids(&expected),
+        "the default result is still DPP(relevance order)"
+    );
+}
+
+#[test]
+fn relevance_ranking_is_the_judge_order_and_stable() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let judge = BatchedJudge::new(OracleJudge::new());
+    let options = SearchOptions {
+        final_ranking: FinalRanking::Relevance,
+        ..SearchOptions::default()
+    };
+    let first = search(&index, &judge, "Anchor", &options).expect("search");
+    let second = search(&index, &judge, "Anchor", &options).expect("search");
+
+    let judged: Vec<i64> = first
+        .trace
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            TraceEntry::Judge(trace) => Some(trace.scores.iter().map(|score| score.id).collect()),
+            TraceEntry::Retrieval(_) => None,
+        })
+        .expect("the loop ends with a judge round");
+    let ids: Vec<i64> = first.candidates.iter().map(|item| item.hit.id).collect();
+    assert_eq!(
+        ids,
+        judged[..ids.len()],
+        "Relevance is `ranked(retained)[:candidate_k]`, untouched"
+    );
+    let again: Vec<i64> = second.candidates.iter().map(|item| item.hit.id).collect();
+    assert_eq!(ids, again, "the relevance order is stable across runs");
+}
+
+#[test]
 fn max_hops_zero_still_scores_one_round() {
     let directory = tempfile::tempdir().expect("temp dir");
     let index = open_index(directory.path());
@@ -126,6 +186,7 @@ fn max_hops_zero_still_scores_one_round() {
             context: None,
             query_mode: sag2::QueryMode::Lexical,
             scope: None,
+            final_ranking: FinalRanking::Dpp,
             cancel: None,
         },
     )
@@ -276,6 +337,7 @@ fn propagated_failure(index: &CorpusIndex, failure: JudgeError) -> JudgeError {
             context: None,
             query_mode: QueryMode::Lexical,
             scope: None,
+            final_ranking: FinalRanking::Dpp,
             cancel: None,
         },
     );
@@ -556,6 +618,27 @@ fn phrase3_query_mode_reaches_retrieval() {
         .all(|candidate| candidate.jev_model.as_deref() == Some("oracle-jev")));
 }
 
+#[test]
+fn the_library_does_not_cap_query_length() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let judge = BatchedJudge::new(OracleJudge::new());
+    let query = "a".repeat(2001);
+    let result = search(
+        &index,
+        &judge,
+        &query,
+        &SearchOptions {
+            max_hops: 0,
+            ..SearchOptions::default()
+        },
+    );
+    assert!(
+        result.is_ok(),
+        "the CLI's 2000-character cap must not live in search(): {result:?}"
+    );
+}
+
 /// Two documents that share no term with [`corpus`], for a mid-search rebuild.
 fn other_corpus() -> Vec<Document<'static>> {
     vec![
@@ -815,4 +898,87 @@ fn a_scope_restricts_every_retrieval_hop() {
             .all(|candidate| candidate.hit.document_id == 1 || candidate.hit.document_id == 3),
         "the final candidates stay inside the scope"
     );
+}
+
+/// A result shaped by hand, for the helpers that only read `candidates`.
+fn search_result(candidates: Vec<Candidate>) -> sag2::SearchResult {
+    sag2::SearchResult {
+        candidates,
+        baseline: Vec::new(),
+        trace: Vec::new(),
+        usage: sag2::Usage::default(),
+        elapsed_ms: 0,
+        algorithm: "SAG2",
+    }
+}
+
+#[test]
+fn the_product_preset_pins_the_four_w_knobs() {
+    let product = SearchOptions::product();
+    assert_eq!(product.candidate_k, 50);
+    assert_eq!(product.seed_k, 10);
+    assert_eq!(product.max_hops, 1);
+    assert_eq!(product.expansion_term_limit, 20);
+    assert_eq!(
+        product,
+        SearchOptions {
+            candidate_k: 50,
+            max_hops: 1,
+            ..SearchOptions::default()
+        },
+        "the preset changes only the four product knobs"
+    );
+
+    // `Default` keeps P's values: the preset must not become the reference.
+    let reference = SearchOptions::default();
+    assert_eq!(reference.candidate_k, sag2::DEFAULT_CANDIDATE_K);
+    assert_eq!(reference.seed_k, sag2::DEFAULT_SEED_K);
+    assert_eq!(reference.max_hops, sag2::DEFAULT_MAX_HOPS);
+    assert_eq!(
+        reference.expansion_term_limit,
+        sag2::DEFAULT_EXPANSION_TERM_LIMIT
+    );
+    assert_ne!(product, reference);
+}
+
+#[test]
+fn result_helpers_truncate_and_filter_without_reordering() {
+    // Two documents contribute a second chunk, so first-appearance order and
+    // duplicate collapsing are both observable.
+    let mut first_again = candidate(4, "Anchor again", "a second passage");
+    first_again.hit.document_id = 1;
+    let mut second_again = candidate(5, "Multiple again", "another second passage");
+    second_again.hit.document_id = 2;
+    let result = search_result(vec![
+        candidate(1, "Anchor", "first"),
+        candidate(2, "Multiple", "second"),
+        candidate(3, "Bridge", "third"),
+        first_again,
+        second_again,
+    ]);
+
+    let top: Vec<i64> = result.top(2).iter().map(|item| item.hit.id).collect();
+    assert_eq!(top, [1, 2], "top() keeps the result order");
+    assert_eq!(result.top(99).len(), 5, "a past-the-end limit keeps all");
+    assert!(result.top(0).is_empty());
+
+    let distinct: Vec<i64> = result
+        .distinct_files(99)
+        .iter()
+        .map(|item| item.hit.id)
+        .collect();
+    assert_eq!(distinct, [1, 2, 3], "one chunk per document, first seen");
+    let documents: Vec<i64> = result
+        .distinct_files(99)
+        .iter()
+        .map(|item| item.hit.document_id)
+        .collect();
+    assert_eq!(documents, [1, 2, 3]);
+    let two_files: Vec<i64> = result
+        .distinct_files(2)
+        .iter()
+        .map(|item| item.hit.id)
+        .collect();
+    assert_eq!(two_files, [1, 2], "limit counts documents");
+    assert!(result.distinct_files(0).is_empty());
 }

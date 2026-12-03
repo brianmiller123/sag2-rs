@@ -90,6 +90,22 @@ impl PartialEq for CancelToken {
     }
 }
 
+/// How [`search`] orders the final candidate list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FinalRanking {
+    /// Reorder the first ten by [`rank_dpp`] (`sag2.py:1034-1043`), the
+    /// reference's behaviour and the default.
+    #[default]
+    Dpp,
+    /// Keep the judge's order (`ranked(retained)`), truncated to
+    /// `candidate_k`, with no DPP reordering (`S5-6`).
+    ///
+    /// The near-duplicate demotion and the quadratic kernel are gone; the
+    /// order is exactly the last judge round's `ranked` order, and a run is no
+    /// longer sensitive to the DPP's float tie-breaks.
+    Relevance,
+}
+
 /// `sag2.py:935-940`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchOptions {
@@ -124,6 +140,9 @@ pub struct SearchOptions {
     /// exactly its unscoped score and the corpus-wide statistics are unchanged;
     /// expansion hops keep the same scope.  An empty list matches nothing.
     pub scope: Option<Arc<[i64]>>,
+    /// How the final candidate list is ordered ([`FinalRanking::Dpp`] by
+    /// default, which is the reference's behaviour).
+    pub final_ranking: FinalRanking,
     /// An optional cancellation flag; `None` runs to the end.
     ///
     /// The check runs between hops and before the result is returned, so a
@@ -131,6 +150,24 @@ pub struct SearchOptions {
     /// that did finish.  Without a token the output is byte-identical to the
     /// reference's.
     pub cancel: Option<CancelToken>,
+}
+
+impl SearchOptions {
+    /// The interactive product preset (W's defaults, `S5-5`).
+    ///
+    /// A cheaper loop than the reference default: at most two judge rounds
+    /// (hops 0 and 1), 50 retrieved candidates per round and the same 10 seeds
+    /// and 20 expansion terms.  The result limit W calls `top_k` is not an
+    /// option here — the caller shapes [`SearchResult`] with
+    /// [`SearchResult::top`] or [`SearchResult::distinct_files`] — and
+    /// [`Default`] keeps the reference's values unchanged.
+    pub fn product() -> Self {
+        SearchOptions {
+            candidate_k: 50,
+            max_hops: 1,
+            ..SearchOptions::default()
+        }
+    }
 }
 
 impl Default for SearchOptions {
@@ -143,6 +180,7 @@ impl Default for SearchOptions {
             context: None,
             query_mode: QueryMode::Lexical,
             scope: None,
+            final_ranking: FinalRanking::Dpp,
             cancel: None,
         }
     }
@@ -234,6 +272,37 @@ pub struct SearchResult {
     pub elapsed_ms: u64,
     /// Always `"SAG2"`.
     pub algorithm: &'static str,
+}
+
+impl SearchResult {
+    /// The first `limit` candidates, in result order.
+    ///
+    /// Truncation only: the order is the one [`search`] returned; a `limit`
+    /// past the end returns the whole list and `0` returns an empty slice.
+    pub fn top(&self, limit: usize) -> &[Candidate] {
+        &self.candidates[..limit.min(self.candidates.len())]
+    }
+
+    /// At most `limit` candidates, one per document (`W`'s file view, `S5-5`).
+    ///
+    /// The first candidate seen for each `document_id` is kept, in
+    /// [`candidates`](Self::candidates) order; later chunks of an already seen
+    /// document are dropped without promoting anything.  `limit` counts
+    /// documents, so a corpus with several passages per file returns one
+    /// passage per file up to `limit` files, never reordering the result.
+    pub fn distinct_files(&self, limit: usize) -> Vec<&Candidate> {
+        let mut documents = BTreeSet::new();
+        let mut distinct = Vec::new();
+        for candidate in &self.candidates {
+            if documents.len() >= limit {
+                break;
+            }
+            if documents.insert(candidate.hit.document_id) {
+                distinct.push(candidate);
+            }
+        }
+        distinct
+    }
 }
 
 /// A failure of the search loop.
@@ -722,17 +791,26 @@ fn finish(
 ) -> Result<SearchResult, SearchError> {
     let ordered = ranked(retained);
     let take = ordered.len().min(options.candidate_k);
-    let head = take.min(10);
-    let mut reordered: Vec<Candidate> = ordered[..head]
-        .iter()
-        .map(|candidate| (*candidate).clone())
-        .collect();
-    rank_dpp(&mut reordered, &index.statistics().diversity_idf)?;
-    reordered.extend(
-        ordered[head..take]
+    let reordered: Vec<Candidate> = match options.final_ranking {
+        FinalRanking::Dpp => {
+            let head = take.min(10);
+            let mut head_candidates: Vec<Candidate> = ordered[..head]
+                .iter()
+                .map(|candidate| (*candidate).clone())
+                .collect();
+            rank_dpp(&mut head_candidates, &index.statistics().diversity_idf)?;
+            head_candidates.extend(
+                ordered[head..take]
+                    .iter()
+                    .map(|candidate| (*candidate).clone()),
+            );
+            head_candidates
+        }
+        FinalRanking::Relevance => ordered[..take]
             .iter()
-            .map(|candidate| (*candidate).clone()),
-    );
+            .map(|candidate| (*candidate).clone())
+            .collect(),
+    };
     Ok(SearchResult {
         candidates: reordered,
         baseline,

@@ -104,9 +104,9 @@ use sag2_json::{compact_json, Object, Value};
 
 use sag2::{
     open_recorded, search, Answer, BatchDetail, BatchedJudge, Candidate, CorpusIndex,
-    ExpansionQuery, ExpansionTerm, Judge, JudgeError, JudgeTrace, Payload, QueryMode, QueryOptions,
-    Response, RetrievalTrace, RoundUsage, SearchContext, SearchError, SearchOptions, SearchResult,
-    Selected, TraceEntry, TraceScore, Transport, Usage,
+    ExpansionQuery, ExpansionTerm, FinalRanking, Judge, JudgeError, JudgeTrace, Payload, QueryMode,
+    QueryOptions, Response, RetrievalTrace, RoundUsage, SearchContext, SearchError, SearchOptions,
+    SearchResult, Selected, TraceEntry, TraceScore, Transport, Usage,
 };
 
 use crate::dump::{emit, expansion_class, float, io_text, query_class};
@@ -651,6 +651,7 @@ fn dump_query(
         context: context.cloned(),
         query_mode: QueryMode::Lexical,
         scope: None,
+        final_ranking: FinalRanking::Dpp,
         cancel: None,
     };
     judge.reset();
