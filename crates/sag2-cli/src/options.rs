@@ -1,7 +1,8 @@
 //! Shared command-line plumbing for `build` and `search`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use sag2::{QueryMode, SearchOptions};
 use sag2_core::Profile;
 
 /// The value of the flag at `args[index]`, advancing `index` past it.
@@ -40,4 +41,198 @@ pub fn dictionary_dir(profile: Profile, explicit: Option<PathBuf>) -> Option<Pat
     std::env::var_os("SAG2_DICT_DIR")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+/// Resolve `--dict-dir`/`SAG2_DICT_DIR` against the profile the index records.
+///
+/// An unreadable index is left to `open_recorded` to report; this only decides
+/// whether the ambient variable may be read at all, so a stale export cannot
+/// fail a search over a dictionary-free index.
+pub fn recorded_dictionary_dir(path: &Path, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    let recorded = sag2_index::inspect(path)
+        .ok()
+        .and_then(|existing| sag2_index::recorded_profile(&existing).ok());
+    match recorded {
+        Some(profile) => dictionary_dir(profile, explicit),
+        None => explicit,
+    }
+}
+
+/// One validated `sag2-cli search` invocation.
+///
+/// This is the search request contract: the argument parser below, the CLI and
+/// (later) the HTTP surface build the same type, so they cannot drift apart on
+/// a default, a bound, a mode name or the mapping into [`SearchOptions`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchRequest {
+    /// `--index`: the index file to query.
+    pub index: PathBuf,
+    /// `--query`: the query text.
+    pub query: String,
+    /// `--query-mode`: how the query becomes the FTS5 expression.
+    pub query_mode: QueryMode,
+    /// `--judge oracle`: run the full SAG2 loop instead of BM25 retrieval.
+    pub judge: bool,
+    /// `--limit`: candidates retrieved and printed (default 10).
+    pub limit: usize,
+    /// `--dict-dir`: an explicit dictionary directory.
+    pub dictionary_dir: Option<PathBuf>,
+    /// `--source-dir`: the source tree of a contentless index.
+    pub source_dir: Option<PathBuf>,
+}
+
+impl SearchRequest {
+    /// Parse `search`'s arguments into a validated request.
+    ///
+    /// `usage` is the command's usage text, appended to every message that
+    /// reports a bad argument.  `Ok(None)` means `--help` asked for that text
+    /// (the caller prints it and succeeds); `Err` is the message the caller
+    /// reports before exiting 3.
+    pub fn parse(args: &[String], usage: &str) -> Result<Option<Self>, String> {
+        let mut index_path: Option<PathBuf> = None;
+        let mut query: Option<String> = None;
+        let mut dictionary_dir: Option<PathBuf> = None;
+        let mut source_dir: Option<PathBuf> = None;
+        let mut query_mode = QueryMode::Lexical;
+        let mut judge = false;
+        let mut limit = 10_usize;
+        let mut at = 0;
+        while at < args.len() {
+            match args[at].as_str() {
+                "-h" | "--help" => return Ok(None),
+                "--index" => {
+                    index_path = Some(PathBuf::from(value(args, &mut at, "--index", usage)?))
+                }
+                "--query" => query = Some(value(args, &mut at, "--query", usage)?.to_owned()),
+                "--query-mode" => {
+                    let text = value(args, &mut at, "--query-mode", usage)?;
+                    query_mode = match text {
+                        "lexical" => QueryMode::Lexical,
+                        "phrase3" => QueryMode::Phrase3,
+                        other => {
+                            return Err(format!(
+                                "--query-mode: unknown mode {other:?}; use lexical or phrase3"
+                            ))
+                        }
+                    };
+                }
+                "--judge" => {
+                    let text = value(args, &mut at, "--judge", usage)?;
+                    if text != "oracle" {
+                        return Err(format!(
+                            "--judge: unknown judge {text:?}; only the deterministic \"oracle\" \
+                             fixture judge is available (omit the flag for BM25 retrieval only)"
+                        ));
+                    }
+                    judge = true;
+                }
+                "--limit" => {
+                    let text = value(args, &mut at, "--limit", usage)?;
+                    limit = text
+                        .parse()
+                        .map_err(|_| format!("--limit: {text:?} is not a positive integer"))?;
+                    if limit == 0 {
+                        return Err("--limit must be at least 1".to_owned());
+                    }
+                    // SQLite takes a signed 64-bit LIMIT; a larger value wraps
+                    // to a negative (unbounded) one, so reject it instead of
+                    // silently returning everything.
+                    if limit > i64::MAX as usize {
+                        return Err(format!(
+                            "--limit must be at most {} (SQLite's LIMIT is a signed 64-bit \
+                             integer)",
+                            i64::MAX
+                        ));
+                    }
+                }
+                "--dict-dir" => {
+                    dictionary_dir = Some(PathBuf::from(value(args, &mut at, "--dict-dir", usage)?))
+                }
+                "--source-dir" => {
+                    source_dir = Some(PathBuf::from(value(args, &mut at, "--source-dir", usage)?))
+                }
+                flag => return Err(format!("unknown argument {flag}\n{usage}")),
+            }
+            at += 1;
+        }
+        let index = index_path.ok_or_else(|| format!("--index is required\n{usage}"))?;
+        let query = query.ok_or_else(|| format!("--query is required\n{usage}"))?;
+        Ok(Some(SearchRequest {
+            index,
+            query,
+            query_mode,
+            judge,
+            limit,
+            dictionary_dir,
+            source_dir,
+        }))
+    }
+
+    /// The library options this request asks for.
+    pub fn search_options(&self) -> SearchOptions {
+        SearchOptions {
+            candidate_k: self.limit,
+            query_mode: self.query_mode,
+            ..SearchOptions::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USAGE: &str = "sag2-cli search --index <path> --query <text>";
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    /// A request the CLI must refuse keeps its exact message: the shared
+    /// contract is the one the CLI's exit-3 path prints.
+    #[test]
+    fn an_invalid_limit_is_refused_by_the_contract() {
+        let error = SearchRequest::parse(
+            &args(&[
+                "--index",
+                "index.sqlite",
+                "--query",
+                "harbour",
+                "--limit",
+                "0",
+            ]),
+            USAGE,
+        )
+        .expect_err("zero is not a usable limit");
+        assert_eq!(error, "--limit must be at least 1");
+    }
+
+    /// The mapping the CLI used to build inline: `--limit` is `candidate_k`
+    /// and `--query-mode` is the option's mode, with everything else default.
+    #[test]
+    fn a_request_builds_the_library_options() {
+        let request = SearchRequest::parse(
+            &args(&[
+                "--index",
+                "index.sqlite",
+                "--query",
+                "harbour",
+                "--query-mode",
+                "phrase3",
+                "--limit",
+                "7",
+            ]),
+            USAGE,
+        )
+        .expect("valid arguments")
+        .expect("not a help request");
+        assert_eq!(
+            request.search_options(),
+            SearchOptions {
+                candidate_k: 7,
+                query_mode: QueryMode::Phrase3,
+                ..SearchOptions::default()
+            }
+        );
+    }
 }
