@@ -14,7 +14,7 @@ use sag2::{
     Hit, Judge, JudgeError, OracleJudge, Oversized, Payload, QueryMode, Response, RoundUsage,
     SearchContext, SearchError, SearchOptions, TraceEntry, Transport, TransportKind,
 };
-use sag2_index::{Document, IndexOptions, Profile, RebuildPolicy};
+use sag2_index::{ChunkProfile, Document, IndexOptions, Profile, RebuildPolicy};
 use sag2_json::Value;
 
 fn corpus() -> [Document<'static>; 6] {
@@ -69,6 +69,7 @@ fn index_options() -> IndexOptions {
         index_workers: 1,
         source_dir: None,
         profile: Profile::Sag2ZhV1,
+        chunk_profile: ChunkProfile::default(),
         dictionary_dir: None,
         rebuild: RebuildPolicy::Always,
         force: false,
