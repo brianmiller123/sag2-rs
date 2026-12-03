@@ -536,6 +536,40 @@ pub fn source_content_from(characters: &[char], spans: &[(usize, usize)]) -> Str
     result
 }
 
+/// The 1-based `(line, column)` of a code-point `offset` in `characters`.
+///
+/// `characters` is the document text the chunk spans index (the same
+/// [`Vec<char>`] [`source_content_from`] slices), so a span's start is a valid
+/// offset and the result is the citation an editor can open: line 1 and column
+/// 1 are the first code point.  The column counts **code points**, not UTF-8
+/// bytes or UTF-16 units, matching the span contract.
+///
+/// A line break is `'\n'`; the code point at the offset belongs to the line it
+/// starts on, so an offset pointing at `'\n'` reports the end of that line and
+/// an offset just past it reports column 1 of the next.  A `'\r\n'` sequence is
+/// therefore one visual break (the column resets at the `'\n'`), and a lone
+/// `'\r'` is an ordinary code point.
+///
+/// A malformed offset past the end is clamped to `characters.len()`: the
+/// result is the position one past the last code point (`(1, 1)` for empty
+/// input) instead of a panic.  Real spans are always in range — the read path
+/// refuses one that is not — so the clamp only keeps a hand-built citation from
+/// aborting the CLI.
+pub fn line_column(characters: &[char], offset: usize) -> (usize, usize) {
+    let offset = offset.min(characters.len());
+    let mut line = 1;
+    let mut column = 1;
+    for character in &characters[..offset] {
+        if *character == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
 /// The final path component, as `PurePath.name` on Linux.
 ///
 /// `Path` drops trailing separators and skips empty and `.` segments, so
@@ -1109,6 +1143,67 @@ mod tests {
         assert!(
             corpus_multi > 0,
             "bench corpus produced only single-chunk documents"
+        );
+    }
+
+    /// `line_column` is 1-based on both axes and counts code points; the
+    /// offset names the code point the citation starts at, and a past-end
+    /// offset clamps to the end position instead of panicking.
+    #[test]
+    fn line_column_reports_code_point_lines_and_columns() {
+        // Indices: a0 b1 \n2 c3 d4 \r5 \n6 e7 f8, length 9.
+        let characters: Vec<char> = "ab\ncd\r\nef".chars().collect();
+        assert_eq!(line_column(&characters, 0), (1, 1), "the first code point");
+        assert_eq!(line_column(&characters, 1), (1, 2), "second column");
+        assert_eq!(
+            line_column(&characters, 2),
+            (1, 3),
+            "the newline ends its own line"
+        );
+        assert_eq!(
+            line_column(&characters, 3),
+            (2, 1),
+            "just past a newline starts the next line"
+        );
+        assert_eq!(line_column(&characters, 4), (2, 2));
+        assert_eq!(
+            line_column(&characters, 5),
+            (2, 3),
+            "the carriage return is an ordinary code point on its line"
+        );
+        assert_eq!(
+            line_column(&characters, 6),
+            (2, 4),
+            "CRLF resets at the newline, so it is one visual break"
+        );
+        assert_eq!(
+            line_column(&characters, 7),
+            (3, 1),
+            "the line after a CRLF starts at column 1"
+        );
+        assert_eq!(line_column(&characters, 8), (3, 2));
+        assert_eq!(
+            line_column(&characters, characters.len()),
+            (3, 3),
+            "the end position is one past the last code point"
+        );
+        assert_eq!(
+            line_column(&characters, 100),
+            (3, 3),
+            "a past-end offset clamps to the end position"
+        );
+        assert_eq!(line_column(&[], 0), (1, 1), "empty input");
+        assert_eq!(line_column(&[], 9), (1, 1), "empty input clamps too");
+
+        // Columns are code points: a CJK line and a surrogate pair each count
+        // once, never by their UTF-8 byte length or UTF-16 width.
+        let wide: Vec<char> = "中文\n😀x".chars().collect();
+        assert_eq!(line_column(&wide, 2), (1, 3), "two code points, not bytes");
+        assert_eq!(line_column(&wide, 3), (2, 1), "after the newline");
+        assert_eq!(
+            line_column(&wide, 5),
+            (2, 3),
+            "the emoji is one column, not two UTF-16 units"
         );
     }
 

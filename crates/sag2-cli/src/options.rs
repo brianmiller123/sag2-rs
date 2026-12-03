@@ -84,6 +84,8 @@ pub struct SearchRequest {
     pub paths: Vec<String>,
     /// `--exclude`: globs over the stored paths to skip (repeatable).
     pub excludes: Vec<String>,
+    /// `--with-line-columns`: append the hit's derived `line:column`.
+    pub with_line_columns: bool,
 }
 
 impl SearchRequest {
@@ -103,6 +105,7 @@ impl SearchRequest {
         let mut limit = 10_usize;
         let mut paths: Vec<String> = Vec::new();
         let mut excludes: Vec<String> = Vec::new();
+        let mut with_line_columns = false;
         let mut at = 0;
         while at < args.len() {
             match args[at].as_str() {
@@ -172,6 +175,7 @@ impl SearchRequest {
                     }
                     excludes.push(text.to_owned());
                 }
+                "--with-line-columns" => with_line_columns = true,
                 flag => return Err(format!("unknown argument {flag}\n{usage}")),
             }
             at += 1;
@@ -188,6 +192,7 @@ impl SearchRequest {
             source_dir,
             paths,
             excludes,
+            with_line_columns,
         }))
     }
 

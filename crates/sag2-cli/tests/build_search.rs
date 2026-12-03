@@ -767,3 +767,124 @@ fn walk_policy_filters_a_directory_input_and_refuses_a_jsonl_one() {
         stderr(&refused)
     );
 }
+
+/// `--with-line-columns` is the opt-in citation surface: the fifth tab field
+/// is the derived 1-based line and code-point column of the hit's first span.
+/// Without the flag every hit line keeps its pinned four-field shape, on the
+/// plain and the judged path alike.
+#[test]
+fn with_line_columns_appends_a_derived_citation_and_the_default_is_unchanged() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = directory.path().join("corpus.jsonl");
+    // Six sentences, one per line, each its own chunk at `--chunk-chars 40`
+    // (the target is below 160, so the 80-unit overlap prefix is off).  The
+    // sixth sentence therefore starts at line 6, column 1.
+    fs::write(
+        &corpus,
+        concat!(
+            "{\"title\":\"Doc\",\"text\":\"Erste Zeile ist hier.\\nZweite Zeile ist hier.\\n",
+            "Dritte Zeile ist hier.\\nVierte Zeile ist hier.\\nFünfte Zeile ist hier.\\n",
+            "Sechste Zeile ist hier.\\n\"}\n",
+        ),
+    )
+    .expect("corpus writes");
+    let index = directory.path().join("lines.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        corpus.to_str().expect("corpus path"),
+        "--output",
+        index.to_str().expect("index path"),
+        "--chunk-chars",
+        "40",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    let index = index.to_str().expect("index path").to_owned();
+
+    let plain = run(&["search", "--index", &index, "--query", "sechste"]);
+    assert_eq!(plain.status.code(), Some(0), "{}", stderr(&plain));
+    let plain_hit = stdout(&plain)
+        .lines()
+        .find(|line| line.starts_with("1\tdoc="))
+        .expect("one hit line")
+        .to_owned();
+    assert_eq!(
+        plain_hit.split('\t').count(),
+        4,
+        "the default hit keeps rank, doc, score and title only: {plain_hit:?}"
+    );
+
+    let cited = run(&[
+        "search",
+        "--index",
+        &index,
+        "--query",
+        "sechste",
+        "--with-line-columns",
+    ]);
+    assert_eq!(cited.status.code(), Some(0), "{}", stderr(&cited));
+    let cited_hit = stdout(&cited)
+        .lines()
+        .find(|line| line.starts_with("1\tdoc="))
+        .expect("one hit line")
+        .to_owned();
+    assert_eq!(
+        cited_hit.split('\t').count(),
+        5,
+        "the citation is appended as one field: {cited_hit:?}"
+    );
+    assert!(
+        cited_hit.ends_with("\t6:1"),
+        "the sixth sentence starts on line 6, column 1: {cited_hit:?}"
+    );
+
+    // The judged path prints the same field after the title, and its default
+    // shape (rank, doc, jev, fusion, title) is untouched.
+    let judged_plain = run(&[
+        "search", "--index", &index, "--query", "sechste", "--judge", "oracle",
+    ]);
+    assert_eq!(
+        judged_plain.status.code(),
+        Some(0),
+        "{}",
+        stderr(&judged_plain)
+    );
+    assert!(stdout(&judged_plain)
+        .lines()
+        .filter(|line| line.contains("\tdoc="))
+        .all(|line| line.split('\t').count() == 5));
+
+    let judged_cited = run(&[
+        "search",
+        "--index",
+        &index,
+        "--query",
+        "sechste",
+        "--judge",
+        "oracle",
+        "--with-line-columns",
+    ]);
+    assert_eq!(
+        judged_cited.status.code(),
+        Some(0),
+        "{}",
+        stderr(&judged_cited)
+    );
+    let judged_stdout = stdout(&judged_cited);
+    let judged_lines: Vec<&str> = judged_stdout
+        .lines()
+        .filter(|line| line.contains("\tdoc="))
+        .collect();
+    assert!(!judged_lines.is_empty());
+    assert!(judged_lines
+        .iter()
+        .all(|line| line.split('\t').count() == 6));
+    assert_eq!(
+        judged_lines
+            .iter()
+            .filter(|line| line.ends_with("\t6:1"))
+            .count(),
+        1,
+        "the sixth sentence's candidate is cited once: {judged_lines:?}"
+    );
+}
