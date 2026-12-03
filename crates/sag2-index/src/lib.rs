@@ -629,6 +629,18 @@ impl CorpusIndex {
     ) -> Result<Option<(String, String)>, QueryError> {
         self.pool.session()?.source_identity(document_id)
     }
+
+    /// Every `(document_id, path)` row of the index's source map.
+    ///
+    /// This is the whole `source_files` map that
+    /// [`resolve_scope`](Self::resolve_scope) matches against, in row order: a
+    /// transport that lists the indexed folders needs the map itself, not one
+    /// resolved scope.  A materialised build stores no `source_files` table
+    /// and answers [`QueryError::ScopeUnsupported`], exactly like a scope
+    /// request against it.
+    pub fn source_files(&self) -> Result<Vec<(i64, String)>, QueryError> {
+        self.pool.session()?.source_files()
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,24 @@
+[package]
+name = "sag2-server"
+description = "Read-only local HTTP search API over a SAG2 index: fast (BM25) and deep (judged) modes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "sag2-server"
+path = "src/main.rs"
+
+[dependencies]
+sag2 = { workspace = true }
+sag2-json = { workspace = true }
+httparse = "1"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
