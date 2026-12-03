@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use sag2_core::quote_term;
@@ -559,6 +560,11 @@ impl Reader {
             |path| OpenError::WalMode { path },
         )?;
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // Every reader waits up to five seconds for a writer's lock instead of
+        // surfacing a spurious `SQLITE_BUSY` for the length of a commit
+        // (`W/core/src/store.rs:652-654`).  The read-only open itself can race
+        // a rebuild, so the timeout goes on before the first statement.
+        db.busy_timeout(Duration::from_secs(5))?;
         // `_initialize_queries` (`sag2.py:424-425`) for every connection.
         db.execute_batch("PRAGMA mmap_size=2147483648")?;
         register_rank(&db)?;
@@ -1107,6 +1113,44 @@ pub(crate) mod tests {
     /// A cache key for one expression, built the way `ranked` builds it.
     pub(crate) fn key(expression: &str) -> RankKey {
         RankRequest::new(expression, &BTreeSet::new(), 10).key(None)
+    }
+
+    /// A query waits for a concurrent writer's lock instead of failing with
+    /// `database is locked`.
+    ///
+    /// The pool is warmed first, so this exercises the `busy_timeout` each
+    /// lazy `Reader::open` connection installs: a second connection holds
+    /// `EXCLUSIVE` for 400 ms and the ranking SQL blocks on it, then succeeds.
+    #[test]
+    fn a_contended_query_waits_for_the_write_lock() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (path, index) = cold_index(&directory);
+        index.warm().expect("warm the readers");
+
+        let (ready_sender, ready) = mpsc::channel();
+        let locked = path.clone();
+        let holder = std::thread::spawn(move || {
+            let db = Connection::open(&locked).expect("holder opens");
+            db.busy_timeout(Duration::from_secs(5))
+                .expect("holder timeout");
+            db.execute_batch("BEGIN EXCLUSIVE").expect("holder locks");
+            ready_sender.send(()).expect("holder ready");
+            std::thread::sleep(Duration::from_millis(400));
+            db.execute_batch("COMMIT").expect("holder commits");
+        });
+        ready.recv().expect("the holder acquired the lock");
+
+        let started = Instant::now();
+        let hits = index
+            .retrieve("\"anchor\"", &BTreeSet::new(), 10, None)
+            .expect("a contended query waits for the lock instead of failing with SQLITE_BUSY");
+        let waited = started.elapsed();
+        holder.join().expect("holder thread");
+        assert!(!hits.is_empty(), "the fixture expression matches");
+        assert!(
+            waited >= Duration::from_millis(100),
+            "the query returned in {waited:?} and never waited for the lock"
+        );
     }
 
     #[test]

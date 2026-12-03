@@ -12,6 +12,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use rusqlite::{Connection, Transaction};
 use sag2_core::{
@@ -124,6 +126,9 @@ pub enum BuildError {
         /// The refused target.
         path: PathBuf,
     },
+    /// The caller's [`BuildHandle`] cancelled the build at a checkpoint, so
+    /// the transaction rolled back and the target keeps its previous contents.
+    Cancelled,
 }
 impl std::fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -151,6 +156,7 @@ impl std::fmt::Display for BuildError {
             BuildError::WalMode { path } => {
                 write!(formatter, "{}", wal_mode_message(path))
             }
+            BuildError::Cancelled => write!(formatter, "build cancelled"),
         }
     }
 }
@@ -169,6 +175,124 @@ impl From<AnalysisError> for BuildError {
     }
 }
 
+/// One monotonic checkpoint a [`build_with`] run reports to its control
+/// surface.
+///
+/// `documents_done` counts the corpus rows whose pass through the batch loop
+/// finished (skipped duplicates included), `documents_total` is the corpus
+/// size and `chunks_done` is the number of `chunks` rows inserted so far.  A
+/// later event never reports a smaller stage, `documents_done` or
+/// `chunks_done`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildProgress {
+    /// The phase the checkpoint belongs to.
+    pub stage: BuildStage,
+    /// Corpus rows processed so far.
+    pub documents_done: usize,
+    /// Corpus rows in this build.
+    pub documents_total: usize,
+    /// Chunk rows inserted so far.
+    pub chunks_done: usize,
+}
+
+/// A monotonic phase of a [`build_with`] run.
+///
+/// The variants are ordered: `Preparing < Inserting < Committing < Committed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuildStage {
+    /// Reading and chunking; the first batch has not been inserted yet.
+    Preparing,
+    /// Inserting prepared documents into `chunks` and `chunk_fts`.
+    Inserting,
+    /// Writing the document index, the FTS `optimize` and the statistics rows.
+    Committing,
+    /// The transaction committed; this is the last event.
+    Committed,
+}
+
+/// The optional progress and control surface of [`build_with`].
+pub struct BuildControl<'a> {
+    /// The caller's pause/cancel handle, or `None` for an uncontrolled build.
+    pub handle: Option<&'a BuildHandle>,
+    /// Receives each monotonic [`BuildProgress`] checkpoint.
+    pub progress: &'a mut dyn FnMut(BuildProgress),
+}
+
+impl BuildControl<'_> {
+    /// The checkpoint the batch loop and the commit path share.
+    fn checkpoint(&self) -> bool {
+        self.handle.is_none_or(BuildHandle::checkpoint)
+    }
+}
+
+/// A caller-owned pause and cancel handle for [`build_with`].
+///
+/// The build checks it before the first row, between prepare batches and
+/// immediately before the commit.  While paused it blocks at the next
+/// checkpoint until [`resume`](Self::resume) or [`cancel`](Self::cancel); a
+/// cancelled build drops its transaction, so the target keeps its previous
+/// contents.  The handle is shared by reference and may be signalled from
+/// another thread while the build runs.
+#[derive(Debug, Default)]
+pub struct BuildHandle {
+    state: Mutex<BuildState>,
+    resumed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct BuildState {
+    paused: bool,
+    cancelled: bool,
+}
+
+impl BuildHandle {
+    /// A handle that starts running.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pause the build at its next checkpoint.
+    pub fn pause(&self) {
+        self.lock().paused = true;
+    }
+
+    /// Release a paused build.  A no-op when it is not paused.
+    pub fn resume(&self) {
+        self.lock().paused = false;
+        self.resumed.notify_all();
+    }
+
+    /// Cancel the build; a paused one wakes and returns
+    /// [`BuildError::Cancelled`].
+    pub fn cancel(&self) {
+        self.lock().cancelled = true;
+        self.resumed.notify_all();
+    }
+
+    /// Whether [`cancel`](Self::cancel) has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BuildState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Block while paused, then report whether the build may continue.
+    fn checkpoint(&self) -> bool {
+        let mut state = self.lock();
+        while state.paused && !state.cancelled {
+            state = self
+                .resumed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        !state.cancelled
+    }
+}
+
 /// Build (or rebuild) the index at `path` from `corpus` (`sag2.py:197-311`).
 ///
 /// `dictionary` is the segmenter resolved for
@@ -180,6 +304,8 @@ impl From<AnalysisError> for BuildError {
 /// a caller that just built the index does not have to parse the JSON row back
 /// (P-8).  The returned value is identical to
 /// [`crate::statistics::load`] on the committed row.
+///
+/// This is [`build_with`] with an uncontrolled [`BuildControl`].
 pub fn build(
     path: &Path,
     corpus: &[Document<'_>],
@@ -188,6 +314,39 @@ pub fn build(
     versions: &RuntimeVersions,
     dictionary: Option<&DictionaryAnalysis>,
 ) -> Result<Statistics, BuildError> {
+    build_with(
+        path,
+        corpus,
+        fingerprint,
+        options,
+        versions,
+        dictionary,
+        BuildControl {
+            handle: None,
+            progress: &mut |_: BuildProgress| {},
+        },
+    )
+}
+
+/// [`build`] with progress events, pause/resume and cancellation.
+///
+/// The control handle is checked before the first row, between prepare batches
+/// and immediately before the transaction commits.  A cancelled build returns
+/// [`BuildError::Cancelled`] with the transaction rolled back, so a rebuild
+/// leaves the previous artifact intact.  Progress events are monotonic in
+/// [`BuildStage`] and in their counts.
+pub fn build_with(
+    path: &Path,
+    corpus: &[Document<'_>],
+    fingerprint: &str,
+    options: &IndexOptions,
+    versions: &RuntimeVersions,
+    dictionary: Option<&DictionaryAnalysis>,
+    control: BuildControl<'_>,
+) -> Result<Statistics, BuildError> {
+    if !control.checkpoint() {
+        return Err(BuildError::Cancelled);
+    }
     // Before the parent directory is made and before SQLite opens the target
     // (CVE-2026-119375); see `open::refuse_wal`.
     refuse_wal(
@@ -209,6 +368,13 @@ pub fn build(
         options.source_dir.as_deref(),
     );
     let mut db = Connection::open(path)?;
+    // A concurrent writer in rollback-journal mode holds `RESERVED`/`EXCLUSIVE`
+    // for the length of its transaction, and SQLite's default is to fail the
+    // colliding statement immediately with `SQLITE_BUSY`.  Wait up to five
+    // seconds instead (the reference sets the same timeout on its main
+    // connection, `W/core/src/store.rs:441`); past that the raw error still
+    // reaches the caller through `BuildError::Sqlite`.
+    db.busy_timeout(Duration::from_secs(5))?;
     // Build-only pragmas (P-4): this connection writes one covering
     // transaction and is then dropped.  `journal_mode=TRUNCATE` makes that
     // transaction recoverable: the rollback pre-images live in the journal file
@@ -395,7 +561,17 @@ pub fn build(
     let mut document_count = 0_i64;
     let mut last_document_id: Option<i64> = None;
     let mut term_frequencies: BTreeMap<String, i64> = BTreeMap::new();
-    for batch in rows.chunks(PREPARE_BATCH_DOCUMENTS) {
+    let documents_total = rows.len();
+    (control.progress)(BuildProgress {
+        stage: BuildStage::Preparing,
+        documents_done: 0,
+        documents_total,
+        chunks_done: 0,
+    });
+    for (batch_index, batch) in rows.chunks(PREPARE_BATCH_DOCUMENTS).enumerate() {
+        if !control.checkpoint() {
+            return Err(BuildError::Cancelled);
+        }
         let (prepared_documents, batch_frequencies) = prepare_documents(
             batch,
             options.chunk_chars,
@@ -454,10 +630,25 @@ pub fn build(
                 ])?;
             }
         }
+        (control.progress)(BuildProgress {
+            stage: BuildStage::Inserting,
+            documents_done: ((batch_index + 1) * PREPARE_BATCH_DOCUMENTS).min(documents_total),
+            documents_total,
+            chunks_done: chunk_id as usize,
+        });
     }
     drop(chunk_statement);
     drop(fts_statement);
     drop(source_statement);
+    if !control.checkpoint() {
+        return Err(BuildError::Cancelled);
+    }
+    (control.progress)(BuildProgress {
+        stage: BuildStage::Committing,
+        documents_done: documents_total,
+        documents_total,
+        chunks_done: chunk_id as usize,
+    });
     // P-4: build the `document_id` B-tree once from the finished table instead
     // of maintaining it during every chunk INSERT.  The statement text is
     // unchanged, so `sqlite_master` still records the same SQL (Gate D1) and a
@@ -489,7 +680,16 @@ pub fn build(
         options.profile,
         dictionary.map(DictionaryAnalysis::fingerprint),
     )?;
+    if !control.checkpoint() {
+        return Err(BuildError::Cancelled);
+    }
     tx.commit()?;
+    (control.progress)(BuildProgress {
+        stage: BuildStage::Committed,
+        documents_done: documents_total,
+        documents_total,
+        chunks_done: chunk_id as usize,
+    });
     // P-8: the caller takes these statistics directly; `CorpusIndex::open` no
     // longer parses back the JSON row it just wrote.
     Ok(statistics)
@@ -1738,6 +1938,283 @@ mod tests {
             snapshots.push((chunks, fts, statistics));
         }
         assert_eq!(snapshots[0], snapshots[1]);
+    }
+
+    /// The build connection waits for a concurrent writer instead of failing
+    /// the first colliding statement with `SQLITE_BUSY`.
+    ///
+    /// A second connection holds `EXCLUSIVE` for 400 ms; the build's first
+    /// schema read blocks on it and must still succeed.  Without
+    /// `busy_timeout` the read reports `database is locked` immediately.
+    #[test]
+    fn a_contended_build_waits_for_the_write_lock() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let corpus = [Document {
+            title: "Anchor",
+            text: "the anchor document",
+            path: None,
+            idx: DocumentIdx::Absent,
+        }];
+        let options = materialised(512);
+        build(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None).expect("seed build");
+
+        let (ready_sender, ready) = std::sync::mpsc::channel();
+        let locked = path.clone();
+        let holder = std::thread::spawn(move || {
+            let db = Connection::open(&locked).expect("holder opens");
+            db.busy_timeout(Duration::from_secs(5))
+                .expect("holder timeout");
+            db.execute_batch("BEGIN EXCLUSIVE").expect("holder locks");
+            ready_sender.send(()).expect("holder ready");
+            std::thread::sleep(Duration::from_millis(400));
+            db.execute_batch("COMMIT").expect("holder commits");
+        });
+        ready.recv().expect("the holder acquired the lock");
+
+        let started = std::time::Instant::now();
+        build(&path, &corpus, "fixture", &options, &RUNTIME_VERSIONS, None)
+            .expect("a contended build waits for the lock instead of failing with SQLITE_BUSY");
+        let waited = started.elapsed();
+        holder.join().expect("holder thread");
+        assert!(
+            waited >= Duration::from_millis(100),
+            "the build returned in {waited:?} and never waited for the lock"
+        );
+    }
+
+    #[test]
+    fn build_with_reports_monotonic_progress() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let texts: Vec<String> = (0..PREPARE_BATCH_DOCUMENTS + 2)
+            .map(|position| format!("progress document {position}"))
+            .collect();
+        let corpus: Vec<Document> = texts
+            .iter()
+            .map(|text| Document {
+                title: "Guide",
+                text,
+                path: None,
+                idx: DocumentIdx::Absent,
+            })
+            .collect();
+        let mut events = Vec::new();
+        let statistics = build_with(
+            &path,
+            &corpus,
+            "fixture",
+            &materialised(512),
+            &RUNTIME_VERSIONS,
+            None,
+            BuildControl {
+                handle: None,
+                progress: &mut |progress| events.push(progress),
+            },
+        )
+        .expect("build");
+
+        assert_eq!(
+            events.first().map(|event| event.stage),
+            Some(BuildStage::Preparing)
+        );
+        assert_eq!(
+            events.last().map(|event| event.stage),
+            Some(BuildStage::Committed)
+        );
+        assert!(
+            events.windows(2).all(|pair| {
+                pair[0].stage <= pair[1].stage
+                    && pair[0].documents_done <= pair[1].documents_done
+                    && pair[0].chunks_done <= pair[1].chunks_done
+            }),
+            "progress went backwards: {events:?}"
+        );
+        let committed = events.last().copied().expect("a committed event");
+        assert_eq!(committed.documents_total, corpus.len());
+        assert_eq!(committed.documents_done, corpus.len());
+        assert_eq!(committed.chunks_done as i64, statistics.total);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.stage == BuildStage::Inserting)
+                .count(),
+            2,
+            "a {} row corpus must report two insert batches",
+            corpus.len()
+        );
+    }
+
+    #[test]
+    fn a_cancelled_build_rolls_back_and_keeps_the_previous_index() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let seed = [Document {
+            title: "Anchor",
+            text: "the anchor document",
+            path: None,
+            idx: DocumentIdx::Absent,
+        }];
+        let statistics = build(
+            &path,
+            &seed,
+            "fixture",
+            &materialised(512),
+            &RUNTIME_VERSIONS,
+            None,
+        )
+        .expect("seed build");
+        let before_signature: String = Connection::open(&path)
+            .expect("open the seed")
+            .query_row("SELECT signature FROM metadata", [], |row| row.get(0))
+            .expect("seed signature");
+
+        let handle = std::sync::Arc::new(BuildHandle::new());
+        let worker_handle = std::sync::Arc::clone(&handle);
+        let gate = std::sync::Arc::clone(&handle);
+        let (sender, events) = std::sync::mpsc::channel();
+        let build_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            let texts: Vec<String> = (0..4)
+                .map(|position| format!("rebuild document {position}"))
+                .collect();
+            let corpus: Vec<Document> = texts
+                .iter()
+                .map(|text| Document {
+                    title: "Guide",
+                    text,
+                    path: None,
+                    idx: DocumentIdx::Absent,
+                })
+                .collect();
+            let mut report = |progress: BuildProgress| {
+                sender.send(progress).expect("progress receiver");
+                if progress.stage == BuildStage::Inserting {
+                    while !gate.is_cancelled() {
+                        std::thread::yield_now();
+                    }
+                }
+            };
+            build_with(
+                &build_path,
+                &corpus,
+                "fixture",
+                &materialised(512),
+                &RUNTIME_VERSIONS,
+                None,
+                BuildControl {
+                    handle: Some(worker_handle.as_ref()),
+                    progress: &mut report,
+                },
+            )
+        });
+
+        assert_eq!(
+            events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("preparing event")
+                .stage,
+            BuildStage::Preparing
+        );
+        assert_eq!(
+            events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("inserting event")
+                .stage,
+            BuildStage::Inserting
+        );
+        handle.cancel();
+        let result = worker.join().expect("build thread");
+        assert!(
+            matches!(result, Err(BuildError::Cancelled)),
+            "expected a cancellation, got {result:?}"
+        );
+
+        let db = Connection::open(&path).expect("reopen after the cancelled rebuild");
+        let chunks: i64 = db
+            .query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))
+            .expect("chunk count");
+        assert_eq!(
+            chunks, statistics.total,
+            "the rollback must keep the seed rows"
+        );
+        let after_signature: String = db
+            .query_row("SELECT signature FROM metadata", [], |row| row.get(0))
+            .expect("signature");
+        assert_eq!(
+            after_signature, before_signature,
+            "the rollback must keep the seed signature"
+        );
+    }
+
+    #[test]
+    fn build_with_pauses_and_resumes_at_a_checkpoint() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let path = directory.path().join("index.sqlite");
+        let handle = std::sync::Arc::new(BuildHandle::new());
+        let worker_handle = std::sync::Arc::clone(&handle);
+        let pause_handle = std::sync::Arc::clone(&handle);
+        let (sender, events) = std::sync::mpsc::channel();
+        let build_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            let texts: Vec<String> = (0..4)
+                .map(|position| format!("paused document {position}"))
+                .collect();
+            let corpus: Vec<Document> = texts
+                .iter()
+                .map(|text| Document {
+                    title: "Guide",
+                    text,
+                    path: None,
+                    idx: DocumentIdx::Absent,
+                })
+                .collect();
+            // Pause at the event the loop-top checkpoint follows, so the build
+            // deterministically blocks there instead of racing the caller.
+            let mut report = |progress: BuildProgress| {
+                if progress.stage == BuildStage::Preparing {
+                    pause_handle.pause();
+                }
+                sender.send(progress).expect("progress receiver");
+            };
+            build_with(
+                &build_path,
+                &corpus,
+                "fixture",
+                &materialised(512),
+                &RUNTIME_VERSIONS,
+                None,
+                BuildControl {
+                    handle: Some(worker_handle.as_ref()),
+                    progress: &mut report,
+                },
+            )
+        });
+
+        assert_eq!(
+            events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("preparing event")
+                .stage,
+            BuildStage::Preparing
+        );
+        assert!(
+            matches!(
+                events.recv_timeout(Duration::from_millis(200)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a paused build must not advance past its checkpoint"
+        );
+        handle.resume();
+        worker
+            .join()
+            .expect("build thread")
+            .expect("the resumed build commits");
+        let remaining: Vec<BuildProgress> = events.iter().collect();
+        assert_eq!(
+            remaining.last().map(|event| event.stage),
+            Some(BuildStage::Committed)
+        );
     }
 
     #[test]
