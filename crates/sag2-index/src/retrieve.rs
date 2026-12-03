@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use sag2_json::{compact_json, Value};
@@ -45,6 +45,36 @@ const CHUNKS_CONTENTLESS_SQL: &str =
 /// body (`retrieve.rs` Q-1).
 const CHUNK_DOCUMENTS_SQL: &str =
     "SELECT id,document_id FROM chunks WHERE id IN (SELECT value FROM json_each(?))";
+
+/// The distinct-document count behind [`FILES_PAGE_SQL`].
+///
+/// `chunk_fts` is contentless, so `document_id` comes from the `chunks` join;
+/// `COUNT(DISTINCT …)` is the number of files the expression matches, which is
+/// the page count's numerator.
+pub(crate) const FILES_TOTAL_SQL: &str =
+    "SELECT COUNT(DISTINCT c.document_id) FROM chunk_fts JOIN chunks c ON c.id=chunk_fts.rowid \
+     WHERE chunk_fts MATCH ? AND chunk_fts.rowid NOT IN (SELECT value FROM json_each(?))";
+
+/// The paged per-file ranking: one row per document, its best chunk by
+/// `(score, id)`, ordered by `(score, id)`.
+///
+/// The `ranked` window runs over every matching chunk (the `matched` CTE is
+/// materialised), so a page row's score is that document's best chunk's raw
+/// `sag_bm25` value with the base statistics blob — never an aggregate.  The
+/// scored expression is the caller's, so a document's best chunk is the same
+/// one the unscoped ranking puts first among that document's chunks.
+pub(crate) const FILES_PAGE_SQL: &str = concat!(
+    "WITH matched AS MATERIALIZED (",
+    "SELECT c.id AS id,c.document_id AS document_id,sag_bm25(chunk_fts,?,2,2,1) AS score ",
+    "FROM chunk_fts JOIN chunks c ON c.id=chunk_fts.rowid ",
+    "WHERE chunk_fts MATCH ? AND chunk_fts.rowid NOT IN (SELECT value FROM json_each(?))",
+    "), ranked AS (",
+    "SELECT id,score,row_number() OVER (PARTITION BY document_id ORDER BY score,id) AS position ",
+    "FROM matched",
+    "), top_hits AS MATERIALIZED (",
+    "SELECT id,score FROM ranked WHERE position=1 ORDER BY score,id LIMIT ? OFFSET ?",
+    ") SELECT id,score FROM top_hits ORDER BY score,id"
+);
 
 /// A retrieved chunk with its BM25 score (`sag2.py:525-532`).
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +146,23 @@ pub struct Retrieval {
     pub pruning: PruningDecision,
 }
 
+/// Where a per-file page sits in the result set (`W/core/src/store.rs:2645-2702`).
+///
+/// `page` is 1-based and clamped to the last page, so a caller that walks
+/// `1..=pages` never asks for an empty page after the first; an expression
+/// with no matching document reports `total = 0`, `page = 1`.  `page_size` is
+/// the effective size: the requested size, at least one, because a `LIMIT 0`
+/// page would be empty for every input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchPagination {
+    /// The number of distinct documents the expression matches in scope.
+    pub total: usize,
+    /// The effective 1-based page.
+    pub page: usize,
+    /// The effective page size.
+    pub page_size: usize,
+}
+
 /// Everything one retrieval pass sends to the ranking query, built once.
 ///
 /// `retrieve_expansion` ranks one expression per hop with up to twenty terms,
@@ -131,46 +178,76 @@ pub(crate) struct RankRequest {
     pub(crate) excluded_json: String,
     /// The ranking `LIMIT`.
     pub(crate) limit: usize,
+    /// The scope's ascending, de-duplicated document ids, or `None` for the
+    /// whole corpus.
+    pub(crate) scope: Option<Arc<[i64]>>,
+    /// `compact_json` of `scope`, the scope predicate's parameter.  `None`
+    /// binds SQL `NULL`, which the predicate admits every row for.
+    pub(crate) scope_json: Option<String>,
 }
 
 impl RankRequest {
     pub(crate) fn new(expression: &str, excluded: &BTreeSet<i64>, limit: usize) -> Self {
         let excluded: Arc<[i64]> = excluded.iter().copied().collect::<Vec<i64>>().into();
-        let excluded_json = compact_json(&Value::Array(
-            excluded.iter().copied().map(Value::Int).collect(),
-        ));
+        let excluded_json = id_set_json(excluded.as_ref());
         RankRequest {
             expression: Arc::from(expression),
             excluded,
             excluded_json,
             limit,
+            scope: None,
+            scope_json: None,
         }
+    }
+
+    /// Restrict the ranking to `ids`, canonicalised ascending and unique.
+    ///
+    /// An empty list is a real scope that admits no row, not "no filter"; the
+    /// caller that wants the whole corpus leaves the field `None` (this
+    /// method is only called when a scope was asked for).
+    pub(crate) fn with_scope(mut self, ids: &[i64]) -> Self {
+        let (ids, json) = crate::scope::canonical(ids);
+        self.scope = Some(ids);
+        self.scope_json = Some(json);
+        self
     }
 
     /// The functional key of one ranking: everything `rank` reads from its
     /// arguments.  Reader identity is not part of it, because it cannot change
-    /// the rows or their order.
+    /// the rows or their order.  The scope is part of it because it changes the
+    /// candidate set; its `Arc<[i64]>` content is the identity.
     pub(crate) fn key(&self, term: Option<&str>) -> RankKey {
         RankKey {
             expression: Arc::clone(&self.expression),
             excluded: Arc::clone(&self.excluded),
             limit: self.limit,
             term: term.map(Arc::from),
+            scope: self.scope.clone(),
         }
     }
 }
 
-/// `(expression, sorted excluded ids, limit, term)` (`sag2.py:499`).
+/// `(expression, sorted excluded ids, limit, term, scope)` (`sag2.py:499`).
 ///
 /// The variable-length parts are `Arc`-shared, so a clone is reference-count
 /// bumps, never a string or vector copy.  `Arc<str>`/`Arc<[i64]>` compare and
-/// hash by content, so `term: None` and `term: Some("")` stay distinct.
+/// hash by content, so `term: None` and `term: Some("")` stay distinct, and a
+/// scoped ranking never shares an entry with its unscoped twin.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct RankKey {
     expression: Arc<str>,
     excluded: Arc<[i64]>,
     limit: usize,
     term: Option<Arc<str>>,
+    scope: Option<Arc<[i64]>>,
+}
+
+/// `compact_json` of an ascending id list, the `json_each(?)` parameter shape.
+///
+/// The excluded set and the scope id list are both passed to SQLite this way:
+/// the function keeps the two call sites byte-identical in their encoding.
+pub(crate) fn id_set_json(ids: &[i64]) -> String {
+    compact_json(&Value::Array(ids.iter().copied().map(Value::Int).collect()))
 }
 
 /// A failure of the read path.
@@ -327,6 +404,21 @@ pub enum QueryError {
     /// caller then queried: the read-only open entry points warm the pool
     /// before they return, so their failure is [`crate::OpenError`].
     Pool(crate::OpenError),
+    /// A path scope was requested from an index that stores no path map.
+    ///
+    /// `source_files` exists only for a contentless (`source_dir`) build; a
+    /// materialised index stores no `path` column, so neither `--path` nor
+    /// `--exclude` has a value to resolve.  Refusing is the only honest
+    /// answer: ignoring the filter would widen the result, and reporting zero
+    /// hits would hide the unsupported request.
+    ScopeUnsupported,
+    /// An `--exclude` value is not a valid glob pattern.
+    ScopePattern {
+        /// The pattern the caller supplied.
+        pattern: String,
+        /// What the matcher reported.
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for QueryError {
@@ -389,6 +481,14 @@ impl std::fmt::Display for QueryError {
                  stays guarded, retry or reopen the path"
             ),
             QueryError::Pool(error) => write!(formatter, "query pool: {error}"),
+            QueryError::ScopeUnsupported => write!(
+                formatter,
+                "this index stores no path map (source_files); a path or exclude \
+                 scope needs a contentless (source_dir) index"
+            ),
+            QueryError::ScopePattern { pattern, reason } => {
+                write!(formatter, "invalid exclude pattern {pattern:?}: {reason}")
+            }
         }
     }
 }
@@ -483,6 +583,10 @@ pub(crate) fn sql_limit(limit: usize) -> i64 {
 }
 
 /// Run one ranking query and collect `(rowid, score)` in result order.
+///
+/// `scope` is the scope predicate's parameter: `None` binds SQL `NULL` (the
+/// predicate then admits every row) and is only ever passed with the scoped
+/// statement, never with [`BASE_SQL`].
 pub(crate) fn run_query(
     db: &Connection,
     sql: &str,
@@ -491,12 +595,21 @@ pub(crate) fn run_query(
     excluded_json: &str,
     limit: usize,
     subset: Option<&str>,
+    scope: Option<&str>,
 ) -> Result<Vec<(i64, f64)>, rusqlite::Error> {
     let limit = sql_limit(limit);
     let mut statement = db.prepare_cached(sql)?;
-    let mut rows = match subset {
-        Some(subset) => statement.query(params![stats, query, excluded_json, subset, limit])?,
-        None => statement.query(params![stats, query, excluded_json, limit])?,
+    let mut rows = match (subset, scope) {
+        (None, None) => statement.query(params![stats, query, excluded_json, limit])?,
+        (None, Some(scope)) => {
+            statement.query(params![stats, query, excluded_json, scope, limit])?
+        }
+        (Some(subset), None) => {
+            statement.query(params![stats, query, excluded_json, subset, limit])?
+        }
+        (Some(subset), Some(scope)) => {
+            statement.query(params![stats, query, excluded_json, subset, scope, limit])?
+        }
     };
     let mut ranked = Vec::new();
     while let Some(row) = rows.next()? {
@@ -508,6 +621,82 @@ pub(crate) fn run_query(
 /// The pruning variant of [`BASE_SQL`] with the unselected phrases excluded.
 pub(crate) fn pruned_sql() -> String {
     BASE_SQL.replace(PRUNE_NEEDLE, PRUNE_REPLACEMENT)
+}
+
+/// The scope predicate with its parameter index filled in (`S4-5`).
+///
+/// `+rowid` is load-bearing: without the unary `+`, SQLite may treat the
+/// predicate as an indexed lookup on the FTS rowid instead of a filter after
+/// the match.  The `?N IS NULL` branch is what lets the scoped statement be
+/// prepared once and serve both a scoped bind and its unscoped twin.
+fn scope_predicate(index: usize) -> String {
+    format!(
+        "AND (?{index} IS NULL OR +rowid IN (SELECT id FROM chunks WHERE document_id IN \
+         (SELECT value FROM json_each(?{index})))) "
+    )
+}
+
+/// [`BASE_SQL`] plus the scope predicate before `ORDER BY score,rowid LIMIT`.
+///
+/// The text is built from `BASE_SQL`, so `BASE_SQL` and `PRUNE_NEEDLE` stay
+/// byte-exact (the SQL text is part of the contract).  Parameters are
+/// `stats, expression, excluded, scope, limit`.
+pub(crate) fn scoped_base_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        BASE_SQL.replacen(
+            "ORDER BY score,rowid LIMIT ?)",
+            &format!("{}ORDER BY score,rowid LIMIT ?5)", scope_predicate(4)),
+            1,
+        )
+    });
+    SQL.as_str()
+}
+
+/// The pruning variant of [`scoped_base_sql`].
+///
+/// The scope predicate follows the pruning's subset predicate, both before
+/// `ORDER BY ... LIMIT`; parameters are
+/// `stats, expression, excluded, subset, scope, limit`.
+pub(crate) fn scoped_pruned_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        pruned_sql().replacen(
+            "ORDER BY score,rowid LIMIT ?)",
+            &format!("{}ORDER BY score,rowid LIMIT ?6)", scope_predicate(5)),
+            1,
+        )
+    });
+    SQL.as_str()
+}
+
+/// [`FILES_TOTAL_SQL`] plus the scope predicate before its end.
+///
+/// Parameters are `expression, excluded, scope`.
+pub(crate) fn scoped_files_total_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "{FILES_TOTAL_SQL} AND (?3 IS NULL OR +chunk_fts.rowid IN \
+             (SELECT id FROM chunks WHERE document_id IN \
+             (SELECT value FROM json_each(?3))))"
+        )
+    });
+    SQL.as_str()
+}
+
+/// [`FILES_PAGE_SQL`] plus the scope predicate inside its `matched` CTE.
+///
+/// The predicate sits in the CTE's `WHERE`, before the ranking, so the window
+/// and the page's `total` both see only the scoped candidate set.  Parameters
+/// are `stats, expression, excluded, scope, limit, offset`.
+pub(crate) fn scoped_files_page_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        FILES_PAGE_SQL.replacen(
+            "), ranked AS (",
+            "AND (?4 IS NULL OR +chunk_fts.rowid IN (SELECT id FROM chunks WHERE \
+             document_id IN (SELECT value FROM json_each(?4))))), ranked AS (",
+            1,
+        )
+    });
+    SQL.as_str()
 }
 
 /// One ranked row without the chunk body: `(id, document_id, score)`.

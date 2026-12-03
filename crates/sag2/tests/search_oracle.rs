@@ -6,7 +6,7 @@
 //! [`sag2::QueryMode`] reaching the retrieval expression.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sag2::{
@@ -125,6 +125,7 @@ fn max_hops_zero_still_scores_one_round() {
             expansion_term_limit: 2,
             context: None,
             query_mode: sag2::QueryMode::Lexical,
+            scope: None,
             cancel: None,
         },
     )
@@ -274,6 +275,7 @@ fn propagated_failure(index: &CorpusIndex, failure: JudgeError) -> JudgeError {
             expansion_term_limit: 3,
             context: None,
             query_mode: QueryMode::Lexical,
+            scope: None,
             cancel: None,
         },
     );
@@ -748,4 +750,69 @@ fn a_rebuilt_index_between_hops_is_refused_instead_of_mixed() {
         "a changed generation is SearchError::IndexChanged, got {error:?}"
     );
     assert!(*judge.rebuilt.lock().expect("rebuild log"));
+}
+
+/// `SearchOptions::scope` reaches every hop: the hop-0 retrieval and every
+/// expansion hop are filtered by the same document set, while the expansion
+/// terms themselves still come from corpus-wide statistics.
+#[test]
+fn a_scope_restricts_every_retrieval_hop() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let index = open_index(directory.path());
+    let judge = BatchedJudge::new(OracleJudge::new());
+    let scope: Arc<[i64]> = vec![1, 3].into();
+    let result = search(
+        &index,
+        &judge,
+        "Anchor",
+        &SearchOptions {
+            candidate_k: 5,
+            seed_k: 1,
+            max_hops: 2,
+            expansion_term_limit: 10,
+            scope: Some(scope),
+            ..SearchOptions::default()
+        },
+    )
+    .expect("search");
+    let mut expanded_documents = Vec::new();
+    for entry in &result.trace {
+        let sag2::TraceEntry::Retrieval(trace) = entry else {
+            continue;
+        };
+        if trace.hop > 0 {
+            expanded_documents.extend(trace.candidate_document_ids.iter().copied());
+        }
+        assert!(
+            trace
+                .candidate_document_ids
+                .iter()
+                .all(|id| *id == 1 || *id == 3),
+            "hop {} left the scope: {:?}",
+            trace.hop,
+            trace.candidate_document_ids
+        );
+        for query in &trace.expansion_queries {
+            assert!(
+                query
+                    .selected
+                    .iter()
+                    .all(|selected| selected.document_id == 1 || selected.document_id == 3),
+                "hop {}'s per-term selection left the scope",
+                trace.hop
+            );
+        }
+    }
+    assert!(
+        expanded_documents.contains(&3),
+        "the expansion hop must reach document 3 inside the scope: {expanded_documents:?}"
+    );
+    assert!(!result.candidates.is_empty());
+    assert!(
+        result
+            .candidates
+            .iter()
+            .all(|candidate| candidate.hit.document_id == 1 || candidate.hit.document_id == 3),
+        "the final candidates stay inside the scope"
+    );
 }

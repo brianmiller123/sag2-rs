@@ -421,7 +421,9 @@ impl CorpusIndex {
         let excluded_json = compact_json(&Value::Array(
             excluded.iter().copied().map(Value::Int).collect(),
         ));
-        self.pool.session()?.has_match(expression, &excluded_json)
+        self.pool
+            .session()?
+            .has_match(expression, &excluded_json, None)
     }
 
     /// `self.repair_names(text, excluded)` (`sag2.py:403-421`).
@@ -450,7 +452,7 @@ impl CorpusIndex {
             return Ok(text.to_owned());
         }
         let mut session = self.pool.session()?;
-        self.repair_names_in(&mut session, text, excluded)
+        self.repair_names_in(&mut session, text, excluded, None)
     }
 
     fn repair_names_in(
@@ -458,6 +460,7 @@ impl CorpusIndex {
         session: &mut Session<'_>,
         text: &str,
         excluded: &BTreeSet<i64>,
+        scope_json: Option<&str>,
     ) -> Result<String, ExpansionError> {
         let Some(pattern) = self.name_pattern() else {
             return Ok(text.to_owned());
@@ -476,7 +479,7 @@ impl CorpusIndex {
             let end = index + length;
             let source = &text[offsets[index]..offsets[end]];
             repaired.push_str(&text[cursor..offsets[index]]);
-            repaired.push_str(&self.replacement(session, source, excluded)?);
+            repaired.push_str(&self.replacement(session, source, excluded, scope_json)?);
             cursor = offsets[end];
             index = end;
         }
@@ -490,11 +493,13 @@ impl CorpusIndex {
         session: &mut Session<'_>,
         source: &str,
         excluded: &BTreeSet<i64>,
+        scope_json: Option<&str>,
     ) -> Result<String, ExpansionError> {
         if self.has_match_in(
             session,
             &quote_term(&tokenized_phrase(self, source)?),
             excluded,
+            scope_json,
         )? {
             return Ok(source.to_owned());
         }
@@ -503,6 +508,7 @@ impl CorpusIndex {
             session,
             &quote_term(&tokenized_phrase(self, target)?),
             excluded,
+            scope_json,
         )? {
             Ok(target.to_owned())
         } else {
@@ -516,11 +522,12 @@ impl CorpusIndex {
         session: &mut Session<'_>,
         expression: &str,
         excluded: &BTreeSet<i64>,
+        scope_json: Option<&str>,
     ) -> Result<bool, QueryError> {
         let excluded_json = compact_json(&Value::Array(
             excluded.iter().copied().map(Value::Int).collect(),
         ));
-        session.has_match(expression, &excluded_json)
+        session.has_match(expression, &excluded_json, scope_json)
     }
 
     /// `sag2.py:420-421`: `match_query(self.repair_names(query, set()))`.
@@ -777,20 +784,52 @@ impl CorpusIndex {
         excluded: &BTreeSet<i64>,
         limit: usize,
     ) -> Result<(Vec<ExpansionHit>, Vec<ExpansionQuery>), ExpansionError> {
+        self.retrieve_expansion_scoped(expression, terms, excluded, limit, None)
+    }
+
+    /// [`retrieve_expansion`](Self::retrieve_expansion) restricted to `scope`.
+    ///
+    /// Every per-term `has_match` probe and the name repair run inside the same
+    /// snapshot and carry the same scope, so one hop cannot select a document
+    /// the caller's scope excluded (`all_hops_keep_scope` intent, `S5-7`).
+    /// Scores are unchanged: the statistics blob stays corpus-wide, so a
+    /// scoped hit carries exactly its unscoped `sag_bm25` value.
+    pub fn retrieve_expansion_scoped(
+        &self,
+        expression: &str,
+        terms: &[ExpansionTerm],
+        excluded: &BTreeSet<i64>,
+        limit: usize,
+        scope: Option<&[i64]>,
+    ) -> Result<(Vec<ExpansionHit>, Vec<ExpansionQuery>), ExpansionError> {
+        let (scope_ids, scope_json) = match scope {
+            Some(ids) => {
+                let (ids, json) = crate::scope::canonical(ids);
+                (Some(ids), Some(json))
+            }
+            None => (None, None),
+        };
+        let scope_json = scope_json.as_deref();
         let mut session = self.pool.session()?;
         // `sag2.py:666-690`: repair and title grounding, on copies.
         let mut resolved: Vec<ExpansionTerm> = Vec::with_capacity(terms.len());
         for item in terms {
             let mut term = item.clone();
             let original = item.name.clone().unwrap_or_else(|| item.term.clone());
-            if !self.has_match_in(&mut session, &quote_term(&term.term), excluded)? {
-                let repaired = self.repair_names_in(&mut session, &original, excluded)?;
+            if !self.has_match_in(&mut session, &quote_term(&term.term), excluded, scope_json)? {
+                let repaired =
+                    self.repair_names_in(&mut session, &original, excluded, scope_json)?;
                 if repaired != original {
                     term.term = tokenized_phrase(self, &repaired)?;
                 }
             }
             if term.kind == ExpansionKind::NamePhrase
-                && !self.has_match_in(&mut session, &quote_term(&term.term), excluded)?
+                && !self.has_match_in(
+                    &mut session,
+                    &quote_term(&term.term),
+                    excluded,
+                    scope_json,
+                )?
             {
                 let words: Vec<String> = term.term.split_whitespace().map(str::to_owned).collect();
                 let mut matches: Vec<Vec<String>> = Vec::new();
@@ -806,7 +845,12 @@ impl CorpusIndex {
                     right.len().cmp(&left.len()).then_with(|| left.cmp(right))
                 }) {
                     let grounded = grounded.join(" ");
-                    if self.has_match_in(&mut session, &quote_term(&grounded), excluded)? {
+                    if self.has_match_in(
+                        &mut session,
+                        &quote_term(&grounded),
+                        excluded,
+                        scope_json,
+                    )? {
                         term.term = grounded;
                     }
                 }
@@ -822,13 +866,17 @@ impl CorpusIndex {
                 .collect::<Vec<_>>()
                 .join(" OR ")
         );
-        // One request per hop: the expression, the excluded ids and the limit
-        // are identical for every term, so they are built once and every
-        // per-term cache key is a set of `Arc` bumps.  The first per-term
+        // One request per hop: the expression, the excluded ids, the scope and
+        // the limit are identical for every term, so they are built once and
+        // every per-term cache key is a set of `Arc` bumps.  The first per-term
         // retrieval computes the hop's stats blob inside its own snapshot and
         // every later term finds it, so the count is one per
         // `(expression, generation)` without a separate priming hop.
         let request = RankRequest::new(&ranking, excluded, limit);
+        let request = match scope_ids.as_deref() {
+            Some(ids) => request.with_scope(ids),
+            None => request,
+        };
         // `sag2.py:699-710`: one list per term, in term order.  Each list is
         // ranking-only (`id`, `document_id`, `score`); the rows the interleave
         // keeps are materialised once, below.  The loop stays serial: design
