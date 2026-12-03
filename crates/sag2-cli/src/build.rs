@@ -4,6 +4,7 @@
 //! sag2-cli build --input <jsonl|dir> --output <index> [--profile <id>]
 //!                [--dict-dir <path>] [--chunk-chars <n>] [--index-workers <n>]
 //!                [--force] [--swap] [--walk-policy] [--skip-invalid]
+//!                [--chunk-profile <spec>]
 //! ```
 //!
 //! `--skip-invalid` is the opt-in per-file failure isolation for a directory
@@ -23,7 +24,8 @@ use crate::options;
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-[--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid]\n\n\
+[--index-workers <n>] [--force] [--swap] [--walk-policy] [--skip-invalid] \
+[--chunk-profile <spec>]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 16.  It \
 changes build throughput only, never the inserted rows.  --force lets the build add \
 the sag2 tables to an existing SQLite database that is not a sag2 index (a mistyped \
@@ -43,7 +45,48 @@ also applies to a directory --input: a file that cannot be read or is not valid 
 UTF-8 is reported on stderr with a count, left out of the corpus and recorded in \
 the fingerprint, and the remaining files are indexed.  Without it the first such \
 file fails the build.  It is refused for a JSONL --input, and an empty or \
-otherwise invalid document still fails the build.";
+otherwise invalid document still fails the build.  --chunk-profile <spec> is the \
+opt-in chunking strategy: a comma-separated list of tables, formulas, bounded and \
+resources, or the aliases structured (tables+formulas) and all.  An empty or \
+absent value is the certified chunking.py layout; any other value is recorded in \
+the signature's chunk_policy field (e.g. +tables), so an opt-in index is never \
+mistaken for the reference layout.  An unknown value is a usage failure.";
+
+/// Parse `--chunk-profile`'s comma-separated spec.
+///
+/// The tokens are the four opt-in bits (`tables`, `formulas`, `bounded`,
+/// `resources`) plus the aliases `structured` (tables + formulas) and `all`.
+/// Commas join tokens and surrounding whitespace is ignored; an empty or
+/// all-whitespace value is [`ChunkProfile::DEFAULT`](sag2::ChunkProfile::DEFAULT),
+/// so the flag cannot change the default layout by accident.  An unknown token
+/// is a usage error naming the accepted values.
+fn parse_chunk_profile(spec: &str) -> Result<sag2::ChunkProfile, String> {
+    const ACCEPTED: &str = "tables, formulas, bounded, resources, structured, all";
+    let mut profile = sag2::ChunkProfile::DEFAULT;
+    if spec.trim().is_empty() {
+        return Ok(profile);
+    }
+    for token in spec.split(',') {
+        let token = token.trim();
+        profile = match token {
+            "tables" => profile.union(sag2::ChunkProfile::TABLES),
+            "formulas" => profile.union(sag2::ChunkProfile::FORMULAS),
+            "bounded" => profile.union(sag2::ChunkProfile::BOUNDED),
+            "resources" => profile.union(sag2::ChunkProfile::RESOURCES),
+            "structured" => profile.union(sag2::ChunkProfile::STRUCTURED),
+            "all" => profile
+                .union(sag2::ChunkProfile::STRUCTURED)
+                .union(sag2::ChunkProfile::BOUNDED)
+                .union(sag2::ChunkProfile::RESOURCES),
+            other => {
+                return Err(format!(
+                    "--chunk-profile: unknown value {other:?}; accepted values: {ACCEPTED}"
+                ))
+            }
+        };
+    }
+    Ok(profile)
+}
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.
@@ -58,6 +101,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut swap = false;
     let mut walk_policy = false;
     let mut skip_invalid = false;
+    let mut chunk_profile = sag2::ChunkProfile::DEFAULT;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -118,6 +162,10 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             "--swap" => swap = true,
             "--walk-policy" => walk_policy = true,
             "--skip-invalid" => skip_invalid = true,
+            "--chunk-profile" => {
+                let text = options::value(args, &mut index, "--chunk-profile", USAGE)?;
+                chunk_profile = parse_chunk_profile(&text)?;
+            }
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
@@ -157,6 +205,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         chunk_chars,
         index_workers,
         profile,
+        chunk_profile,
         dictionary_dir: options::dictionary_dir(profile, dictionary_dir),
         rebuild: RebuildPolicy::OnCorpusChange,
         force,
@@ -179,4 +228,51 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         println!("rebuilt:     {reason:?}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use sag2::ChunkProfile;
+
+    use super::parse_chunk_profile;
+
+    #[test]
+    fn an_empty_spec_is_the_certified_default() {
+        assert_eq!(parse_chunk_profile(""), Ok(ChunkProfile::DEFAULT));
+        assert_eq!(parse_chunk_profile("  "), Ok(ChunkProfile::DEFAULT));
+    }
+
+    #[test]
+    fn every_bit_and_both_aliases_parse() {
+        assert_eq!(parse_chunk_profile("tables"), Ok(ChunkProfile::TABLES));
+        assert_eq!(parse_chunk_profile("formulas"), Ok(ChunkProfile::FORMULAS));
+        assert_eq!(parse_chunk_profile("bounded"), Ok(ChunkProfile::BOUNDED));
+        assert_eq!(
+            parse_chunk_profile("resources"),
+            Ok(ChunkProfile::RESOURCES)
+        );
+        assert_eq!(
+            parse_chunk_profile("structured"),
+            Ok(ChunkProfile::STRUCTURED)
+        );
+        let all = ChunkProfile::STRUCTURED
+            .union(ChunkProfile::BOUNDED)
+            .union(ChunkProfile::RESOURCES);
+        assert_eq!(parse_chunk_profile("all"), Ok(all));
+        assert_eq!(
+            parse_chunk_profile("tables, bounded"),
+            Ok(ChunkProfile::TABLES.union(ChunkProfile::BOUNDED))
+        );
+    }
+
+    #[test]
+    fn an_unknown_token_names_the_accepted_values() {
+        let error = parse_chunk_profile("tables, nope").expect_err("unknown token");
+        assert_eq!(
+            error,
+            "--chunk-profile: unknown value \"nope\"; accepted values: tables, formulas, \
+             bounded, resources, structured, all"
+        );
+        assert!(parse_chunk_profile("").is_ok());
+    }
 }

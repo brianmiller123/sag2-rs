@@ -1363,3 +1363,138 @@ fn with_line_columns_cites_a_contentless_indexes_source_file() {
         cited_hits[0]
     );
 }
+
+/// `--chunk-profile tables` reaches the built rows: the header repeats in each
+/// row batch and the policy is recorded in the signature, so an opt-in index is
+/// never mistaken for the certified layout.
+#[test]
+fn chunk_profile_tables_builds_row_chunks_and_signs_the_policy() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = directory.path().join("corpus.jsonl");
+    let row = serde_json::json!({
+        "title": "Guide",
+        "text": "# Guide\nIntro.\n\n| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |\n| gamma | 3 |\n\nTail.\n",
+        "path": "guide.md",
+    });
+    fs::write(&corpus, format!("{row}\n")).expect("corpus writes");
+    let index = directory.path().join("tables.sqlite");
+    let built = run(&[
+        "build",
+        "--input",
+        corpus.to_str().expect("corpus path"),
+        "--output",
+        index.to_str().expect("index path"),
+        "--chunk-chars",
+        "40",
+        "--chunk-profile",
+        "tables",
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+
+    let db = rusqlite::Connection::open(&index).expect("open index");
+    let signature: String = db
+        .query_row("SELECT signature FROM metadata", [], |row| row.get(0))
+        .expect("signature");
+    assert!(
+        signature.contains("desktop-sentences-v1+tables"),
+        "the signature records the opt-in policy: {signature}"
+    );
+    let contents: Vec<String> = db
+        .prepare("SELECT content FROM chunks ORDER BY id")
+        .expect("statement")
+        .query_map([], |row| row.get(0))
+        .expect("rows")
+        .collect::<Result<_, _>>()
+        .expect("values");
+    for row in ["| alpha | 1 |", "| beta | 2 |", "| gamma | 3 |"] {
+        assert!(
+            contents.contains(&format!("| Name | Value |\n{row}")),
+            "missing a row batch for {row:?} in {contents:?}"
+        );
+    }
+}
+
+/// The new flag's empty value is the certified default: the signature is the
+/// one the pre-flag builder wrote (pinned by `sag2_index::signature`) and the
+/// artifact is byte-identical to a build that does not pass the flag at all.
+#[test]
+fn a_default_build_keeps_the_certified_signature_and_bytes() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let plain = directory.path().join("plain.sqlite");
+    let empty = directory.path().join("empty.sqlite");
+    for (output, extra) in [(&plain, None), (&empty, Some(""))] {
+        let mut arguments = vec![
+            "build",
+            "--input",
+            &corpus,
+            "--output",
+            output.to_str().expect("index path"),
+        ];
+        if let Some(value) = extra {
+            arguments.extend(["--chunk-profile", value]);
+        }
+        let built = run(&arguments);
+        assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    }
+
+    let read_signature = |path: &Path| {
+        let db = rusqlite::Connection::open(path).expect("open index");
+        db.query_row("SELECT signature FROM metadata", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .expect("signature")
+    };
+    let plain_signature = read_signature(&plain);
+    assert_eq!(plain_signature, read_signature(&empty));
+    let fields: serde_json::Value =
+        serde_json::from_str(&plain_signature).expect("the signature is JSON");
+    let fingerprint = fields[0].as_str().expect("the fingerprint is first");
+    assert_eq!(
+        plain_signature,
+        sag2_index::signature(fingerprint, 2200, None),
+        "the CLI default is the certified chunking.py layout"
+    );
+    assert!(
+        !plain_signature.contains('+'),
+        "no opt-in suffix on the default: {plain_signature}"
+    );
+    assert_eq!(
+        fs::read(&plain).expect("the default artifact"),
+        fs::read(&empty).expect("the empty-spec artifact"),
+        "an empty --chunk-profile must write the same bytes as no flag"
+    );
+}
+
+/// An unknown token is a usage failure (exit 3) that names the accepted values
+/// and never creates the output.
+#[test]
+fn an_unknown_chunk_profile_is_refused() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let corpus = write_corpus(directory.path());
+    let index = directory.path().join("refused.sqlite");
+    let refused = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        index.to_str().expect("index path"),
+        "--chunk-profile",
+        "tables,wat",
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    let message = stderr(&refused);
+    for expected in [
+        "unknown value \"wat\"",
+        "accepted values: tables, formulas, bounded, resources, structured, all",
+    ] {
+        assert!(
+            message.contains(expected),
+            "missing {expected:?} in:\n{message}"
+        );
+    }
+    assert!(
+        !index.exists(),
+        "the usage failure happens before the output is created"
+    );
+}
