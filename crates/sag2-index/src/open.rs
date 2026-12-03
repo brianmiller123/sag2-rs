@@ -60,6 +60,7 @@ pub use decide::{
     decide, decide_with_dictionary, Decision, OpenAction, OpenOutcome, RebuildReason,
 };
 pub use error::OpenError;
+pub(crate) use forensics::has_contentless_delete;
 use forensics::rust_metadata_rows;
 pub(crate) use forensics::{chunks_layout, ownership, ChunksLayout, Ownership};
 pub(crate) use forensics::{hot_journal_beside, refuse_wal, wal_beside_message, wal_mode_message};
@@ -293,7 +294,7 @@ pub fn open(
         options.chunk_profile,
     );
     let existing = inspect(path)?;
-    let decision = decide_with_dictionary(
+    let mut decision = decide_with_dictionary(
         options.rebuild,
         &existing,
         &expected,
@@ -302,8 +303,14 @@ pub fn open(
         dictionary.as_deref().map(DictionaryAnalysis::fingerprint),
     );
     if matches!(decision, Decision::Reuse) {
-        if let Ownership::Drift(tables) = ownership(path, &existing)? {
-            return Err(OpenError::SchemaDrift { tables });
+        match ownership(path, &existing)? {
+            Ownership::Drift(tables) => return Err(OpenError::SchemaDrift { tables }),
+            // A foreign file is only read here; the builder refuses to write it
+            // unless `force` accepts it, so no incremental upgrade applies.
+            Ownership::Foreign(_) => {}
+            Ownership::Owned => {
+                decision = require_incremental_schema(options, &existing, decision)?;
+            }
         }
     }
     match decision {
@@ -450,7 +457,15 @@ impl CorpusIndex {
                         }
                     };
                 }
-                Ownership::Owned | Ownership::Foreign(_) | Ownership::Drift(_) => {}
+                // The signature cannot see the FTS5 options, so an equal
+                // signature does not prove the file is updatable.  A requested
+                // incremental build replaces a non-deletable table; a foreign
+                // file is only read under `Reuse`, and writing it still needs
+                // `force`.
+                Ownership::Owned => {
+                    decision = require_incremental_schema(&options, &existing, decision)?;
+                }
+                Ownership::Foreign(_) | Ownership::Drift(_) => {}
             }
         }
         // P-8: a build returns the statistics it just wrote, so the read-only
@@ -502,6 +517,43 @@ impl CorpusIndex {
             )?,
             outcome,
         ))
+    }
+}
+
+/// Turn a `Reuse` decision into the rebuild the incremental option needs.
+///
+/// `IndexOptions::incremental` is not part of `metadata.signature`, so a
+/// contentless index built without it has an equal signature.  The FTS5 table
+/// is where the difference lives: only `contentless_delete=1` lets the update
+/// delete a document's rows by rowid.  A `Reuse` of a file whose `chunk_fts`
+/// lacks that option is therefore a rebuild — the only way to change a virtual
+/// table's options — when the policy allows writing.  `Strict` reports the
+/// mismatch as [`OpenError::SchemaDrift`] naming the table.
+///
+/// A missing file, a fresh build and any decision the table already made
+/// (`Build`, another `Rebuild`, `Reject`) pass through unchanged.
+fn require_incremental_schema(
+    options: &IndexOptions,
+    existing: &ExistingIndex,
+    decision: Decision,
+) -> Result<Decision, OpenError> {
+    if !options.incremental || !matches!(decision, Decision::Reuse) {
+        return Ok(decision);
+    }
+    if existing
+        .chunk_fts_sql
+        .as_deref()
+        .is_some_and(has_contentless_delete)
+    {
+        return Ok(decision);
+    }
+    match options.rebuild {
+        RebuildPolicy::Strict => Err(OpenError::SchemaDrift {
+            tables: vec!["chunk_fts".to_owned()],
+        }),
+        RebuildPolicy::OnCorpusChange | RebuildPolicy::Always => {
+            Ok(Decision::Rebuild(RebuildReason::IncrementalSchema))
+        }
     }
 }
 

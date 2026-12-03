@@ -97,16 +97,23 @@ pub struct IndexOptions {
     /// [`update_from_directory`](crate::update_from_directory), which deletes
     /// and re-inserts only the documents a directory delta changes.
     ///
-    /// The option only selects the **schema a build creates**.  It is not part
-    /// of `metadata.signature`, so a default build and an incremental build of
-    /// the same corpus have the same signature and read back identically; a
-    /// reuse decision never upgrades an existing default artifact.  A build
-    /// with this set and no `source_dir` is refused
+    /// The option selects the **schema a build creates**; it is not part of
+    /// `metadata.signature`, so a default build and an incremental build of the
+    /// same corpus have the same signature and read back identically.  Because
+    /// the signature cannot see the FTS5 options, a reuse decision inspects the
+    /// stored `chunk_fts` DDL: when this flag is set and the table lacks
+    /// `contentless_delete=1`, the decision becomes a rebuild that recreates
+    /// the table (reported as
+    /// [`RebuildReason::IncrementalSchema`](crate::RebuildReason::IncrementalSchema))
+    /// under [`RebuildPolicy::OnCorpusChange`] and
+    /// [`RebuildPolicy::Always`]; [`RebuildPolicy::Strict`] reports
+    /// [`OpenError::SchemaDrift`](crate::OpenError::SchemaDrift) instead of
+    /// writing.  The rebuilt artifact is updatable; without the rebuild (or on
+    /// a default build) `update` refuses the old table.  A build with this set
+    /// and no `source_dir` is refused
     /// ([`BuildError::IncrementalNeedsSourceDir`](crate::BuildError::IncrementalNeedsSourceDir)):
     /// the materialised layout stores its text and does not need a
-    /// per-document delete.  Rebuilding with this flag over an existing
-    /// non-incremental index replaces its `chunk_fts` table, so the result is
-    /// updatable; without a rebuild, `update` refuses the old artifact.
+    /// per-document delete.
     pub incremental: bool,
     /// How hard the open may try to make the index match the corpus.
     pub rebuild: RebuildPolicy,

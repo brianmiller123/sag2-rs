@@ -56,6 +56,16 @@ pub enum RebuildReason {
     /// chose `Reuse`; `Always` reports `CompiledIn` because it rebuilds every
     /// file regardless of its schema.
     SchemaDrift,
+    /// The caller asked for [`IndexOptions::incremental`], but the existing
+    /// `chunk_fts` was created without `contentless_delete=1`, so its rows
+    /// cannot be deleted by rowid and the index cannot be updated per document.
+    ///
+    /// The flag is not part of `metadata.signature`, so a contentless index
+    /// built without it has the same signature and would otherwise be reused.
+    /// The rebuild recreates `chunk_fts` with the deletable schema, which is the
+    /// only way to change a virtual table's options; `Strict` reports
+    /// [`OpenError::SchemaDrift`] instead.
+    IncrementalSchema,
 }
 
 /// The observable outcome of [`open`](crate::open).
@@ -403,6 +413,7 @@ mod tests {
             has_metadata_row: signature.is_some(),
             signature: signature.map(str::to_owned),
             rust_metadata: rust,
+            chunk_fts_sql: None,
             tables: ["chunks", "chunk_fts", "source_files"]
                 .iter()
                 .map(|name| (*name).to_owned())
@@ -505,6 +516,7 @@ mod tests {
             has_metadata_row: false,
             signature: None,
             rust_metadata: None,
+            chunk_fts_sql: None,
             tables: BTreeSet::from(["chunks".to_owned(), "chunk_fts".to_owned()]),
         };
         assert!(matches!(
@@ -550,6 +562,7 @@ mod tests {
             has_metadata_row: true,
             signature: Some(OTHER.to_owned()),
             rust_metadata: Some(rust_metadata(&[("format_version", "2")])),
+            chunk_fts_sql: None,
             tables: BTreeSet::new(),
         };
         for policy in [RebuildPolicy::OnCorpusChange, RebuildPolicy::Always] {

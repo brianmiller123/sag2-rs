@@ -14,9 +14,18 @@ the caller (`:0` picks a free one). `--source-dir` is the source tree of a
 contentless (`source_dir`) index; a materialised index ignores it. `--dict-dir`
 is the runtime dictionary a Japanese index records.
 
-The binary configures **no judge**, so `deep` answers `409
-decision_not_configured` there. The library type `sag2_server::Server` exposes
-`with_judge` for a deployment (or a test) that supplies one.
+### Binary scope: fast-only
+
+The `sag2-server` binary is a **fast-only** server: it installs no judge, and
+there is no flag or configuration file that adds a provider.  Every `deep`
+request from the binary answers `409 decision_not_configured`, and
+`GET /v1/status` reports `"decision_configured": false` and still lists both
+modes (`["fast", "deep"]` describes the contract, not what the binary can run).
+
+`deep` is reachable only by embedding the library: build
+`sag2_server::Server` from a `ServerConfig` and install a `Judge` through
+`Server::with_judge` (`crates/sag2-server/tests/api.rs` does this).
+`fast` needs no judge and works from the binary unchanged.
 
 ## Endpoints
 

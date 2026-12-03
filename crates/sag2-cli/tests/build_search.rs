@@ -1807,6 +1807,160 @@ fn build_incremental_then_update_round_trips() {
 }
 
 #[test]
+fn an_incremental_build_rebuilds_a_non_deletable_contentless_index() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(&tree).expect("source tree");
+    write_incremental_tree(&tree, &[("alpha.md", "alpha shared orchard\n")]);
+    let index = directory.path().join("index.sqlite");
+    let index_path = index.to_str().expect("index path");
+    let tree_path = tree.to_str().expect("source tree path");
+
+    fn chunk_fts_sql(path: &str) -> String {
+        rusqlite::Connection::open(path)
+            .expect("open the index")
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunk_fts'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read the chunk_fts DDL")
+    }
+
+    // A contentless artifact built without `--incremental`: its signature is
+    // the one `--incremental` writes, but chunk_fts cannot delete a row by
+    // rowid, so the update is refused.
+    let built = run(&[
+        "build",
+        "--input",
+        tree_path,
+        "--output",
+        index_path,
+        "--source-dir",
+        tree_path,
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+    assert!(!chunk_fts_sql(index_path).contains("contentless_delete=1"));
+    let refused = run(&["update", "--index", index_path, "--input", tree_path]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("not an opt-in incremental index"),
+        "{}",
+        stderr(&refused)
+    );
+
+    // The equal signature must not mean reuse: only a rebuilt virtual table
+    // can gain `contentless_delete=1`.
+    let rebuilt = run(&[
+        "build",
+        "--incremental",
+        "--input",
+        tree_path,
+        "--output",
+        index_path,
+    ]);
+    assert_eq!(rebuilt.status.code(), Some(0), "{}", stderr(&rebuilt));
+    let rebuilt_stdout = stdout(&rebuilt);
+    for expected in [
+        "incremental: true",
+        "action:      Rebuilt",
+        "rebuilt:     IncrementalSchema",
+    ] {
+        assert!(
+            rebuilt_stdout.contains(expected),
+            "missing {expected:?} in:\n{rebuilt_stdout}"
+        );
+    }
+    assert!(
+        chunk_fts_sql(index_path).contains("contentless_delete=1"),
+        "the rebuilt artifact must be deletable by rowid"
+    );
+
+    // The rebuilt artifact is updatable without repeating any flag.
+    let updated = run(&["update", "--index", index_path, "--input", tree_path]);
+    assert_eq!(updated.status.code(), Some(0), "{}", stderr(&updated));
+    assert!(
+        stdout(&updated).contains("unchanged:   1"),
+        "{}",
+        stdout(&updated)
+    );
+}
+
+#[test]
+fn update_uses_the_stored_chunk_profile() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(&tree).expect("source tree");
+    write_incremental_tree(&tree, &[("alpha.md", "alpha shared orchard\n")]);
+    let index = directory.path().join("index.sqlite");
+    let index_path = index.to_str().expect("index path");
+    let tree_path = tree.to_str().expect("source tree path");
+
+    let built = run(&[
+        "build",
+        "--incremental",
+        "--chunk-profile",
+        "tables",
+        "--input",
+        tree_path,
+        "--output",
+        index_path,
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", stderr(&built));
+
+    // No flag: the update must use the profile the signature records.
+    fs::write(tree.join("alpha.md"), "alpha shared orchard lantern\n").expect("modify alpha");
+    let updated = run(&["update", "--index", index_path, "--input", tree_path]);
+    assert_eq!(updated.status.code(), Some(0), "{}", stderr(&updated));
+    assert!(
+        stdout(&updated).contains("updated:     1"),
+        "{}",
+        stdout(&updated)
+    );
+
+    // Repeating the stored value explicitly is the same layout.
+    fs::write(
+        tree.join("alpha.md"),
+        "alpha shared orchard lantern meadow\n",
+    )
+    .expect("modify alpha again");
+    let updated = run(&[
+        "update",
+        "--index",
+        index_path,
+        "--input",
+        tree_path,
+        "--chunk-profile",
+        "tables",
+    ]);
+    assert_eq!(updated.status.code(), Some(0), "{}", stderr(&updated));
+
+    // Another explicit profile is refused, naming the stored and requested
+    // policy so the caller can repeat the build's value.
+    let refused = run(&[
+        "update",
+        "--index",
+        index_path,
+        "--input",
+        tree_path,
+        "--chunk-profile",
+        "formulas",
+    ]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stdout(&refused));
+    let message = stderr(&refused);
+    for expected in [
+        "chunk_policy",
+        "desktop-sentences-v1+tables",
+        "desktop-sentences-v1+formulas",
+    ] {
+        assert!(
+            message.contains(expected),
+            "missing {expected:?} in:\n{message}"
+        );
+    }
+}
+
+#[test]
 fn update_refuses_a_non_incremental_index_and_a_file_input() {
     let directory = tempfile::tempdir().expect("temp dir");
     let tree = directory.path().join("sources");
@@ -1881,5 +2035,34 @@ fn update_refuses_a_non_incremental_index_and_a_file_input() {
         stderr(&refused).contains("cannot be combined"),
         "{}",
         stderr(&refused)
+    );
+
+    // `--incremental` reads the tree from `--input`; an explicit `--source-dir`
+    // must be refused, not silently ignored.
+    let conflict = directory.path().join("conflict.sqlite");
+    let refused = run(&[
+        "build",
+        "--incremental",
+        "--source-dir",
+        tree_path,
+        "--input",
+        tree_path,
+        "--output",
+        conflict.to_str().expect("path"),
+    ]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stdout(&refused));
+    let message = stderr(&refused);
+    assert!(
+        message.contains("--incremental and --source-dir cannot be combined"),
+        "{}",
+        message
+    );
+    assert!(
+        message.contains("from --input"),
+        "the refusal must say where the tree comes from:\n{message}"
+    );
+    assert!(
+        !conflict.exists(),
+        "a refused build must not create the output"
     );
 }

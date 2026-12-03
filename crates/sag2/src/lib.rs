@@ -107,14 +107,14 @@ pub use judge::{
 };
 pub use sag2_index::explore;
 pub use sag2_index::{
-    default_index_workers, inspect, open_readonly, open_recorded, recorded_profile,
-    update_from_directory, AnalysisError, BuildError, ChunkError, ChunkProfile, CorpusIndex,
-    DictionaryAnalysis, Document, DocumentIdx, ExpansionError, ExpansionHit, ExpansionKind,
-    ExpansionQuery, ExpansionTerm, Hit, IndexOptions, Language, OpenAction, OpenError, OpenOutcome,
-    Profile, PruningDecision, QueryError, QueryMode, QueryOptions, RebuildPolicy, RebuildReason,
-    Retrieval, SearchPagination, Seed, Selected, SourceDocument, SourceFile, SqliteError,
-    Statistics, StatisticsError, UpdateReport, ANALYSIS_DICT_KEY, ANALYSIS_DICT_NONE, ANALYSIS_KEY,
-    MIN_CHUNK_CHARS,
+    chunk_profile_from_signature, default_index_workers, inspect, open_readonly, open_recorded,
+    recorded_profile, update_from_directory, AnalysisError, BuildError, ChunkError, ChunkProfile,
+    CorpusIndex, DictionaryAnalysis, Document, DocumentIdx, ExpansionError, ExpansionHit,
+    ExpansionKind, ExpansionQuery, ExpansionTerm, Hit, IndexOptions, Language, OpenAction,
+    OpenError, OpenOutcome, Profile, PruningDecision, QueryError, QueryMode, QueryOptions,
+    RebuildPolicy, RebuildReason, Retrieval, SearchPagination, Seed, Selected, SourceDocument,
+    SourceFile, SqliteError, Statistics, StatisticsError, UpdateReport, ANALYSIS_DICT_KEY,
+    ANALYSIS_DICT_NONE, ANALYSIS_KEY, MIN_CHUNK_CHARS,
 };
 /// The facade's ordered JSON object, used where Python has a dict.
 pub use sag2_json::Object;

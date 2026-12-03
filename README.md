@@ -423,7 +423,7 @@ sag2-cli build --input <jsonl|dir> --output <index> \
                [--chunk-profile <spec>] [--source-dir <dir>] [--incremental]
 sag2-cli update --index <path> --input <dir> \
                 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] \
-                [--chunk-chars <n>] [--index-workers <n>]
+                [--chunk-chars <n>] [--index-workers <n>] [--chunk-profile <spec>]
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
                 [--source-dir <dir>]
@@ -533,17 +533,23 @@ the relative path and sha256, so the file-facing surface — `read`, `grep`, `li
 works on the result when the same tree is passed as their `--source-dir`.  `<dir>`
 must exist at build time; a JSONL row must name a `path`, and a directory `--input`
 uses the relative paths below it, so the usual command is
-`build --input <tree> --output <index> --source-dir <tree>`.  Without the flag the
-build is materialised exactly as before.
+`build --input <tree> --output <index> --source-dir <tree>`.  It cannot be
+combined with `--incremental`, which supplies `--input` as the tree itself: the
+combination is refused instead of silently ignoring `--source-dir`.  Without the
+flag the build is materialised exactly as before.
 
 `--incremental` builds the opt-in incremental layout for a directory `--input`:
 the contentless `source_files` path map plus `chunk_fts` created with
 `contentless_delete=1`, so `update` can patch one document at a time.  The
 stored signature is the one a default build of the same tree writes, so both
-layouts answer the same queries and a reuse decision does not care which built
-the file; a default (materialised) build is byte-for-byte unchanged, and the
-flag is refused for a JSONL input, for `--walk-policy` and for `--skip-invalid`
-(the update re-walks the tree unfiltered and needs every file readable).
+layouts answer the same queries; because the signature cannot see the FTS5
+options, `--incremental` inspects the stored DDL: a contentless index whose
+`chunk_fts` lacks `contentless_delete=1` is rebuilt in place (`rebuilt:
+IncrementalSchema`), which is how an artifact built without the flag becomes
+updatable.  A default (materialised) build is byte-for-byte unchanged, and the
+flag is refused for a JSONL input, for an explicit `--source-dir` (the tree is
+`--input`), for `--walk-policy` and for `--skip-invalid` (the update re-walks
+the tree unfiltered and needs every file readable).
 `update --index <index> --input <dir>` reads every file below the tree,
 compares its `relpath\0sha256` set with `source_files`, deletes a vanished
 path's FTS rows first (through its `chunks.id` rows, then `chunks` and
@@ -551,7 +557,11 @@ path's FTS rows first (through its `chunks.id` rows, then `chunks` and
 allocates a new file's id above the current maximum (and its chunk ids above
 `max(chunks.id)`), skips a file whose digest still matches, then recomputes
 `index_statistics` and the corpus signature in one transaction; a failed update
-rolls back and leaves the previous artifact byte-identical and searchable.  A
+rolls back and leaves the previous artifact byte-identical and searchable.
+`--chunk-chars`, `--profile` and `--chunk-profile` must reproduce the build's
+analysis; the profile and chunk profile default to the values the index
+records, and a different explicit value is refused, naming the stored and
+requested policy.  A
 `contentless_delete=1` delete writes a tombstone and leaves FTS5's persisted
 BM25 averages record counting the removed documents, so the update restores
 that record from the live `%_docsize` rows (`N` and the per-column token
@@ -664,7 +674,7 @@ it look as though a morphological one had been used.
 | `sag2-cli` | `verify --gate A\|B\|C\|D` (replay of the golden retrieve/search cases and the tokenizer/chunk/index gates), `build` (corpus to index), `update` (per-document delta for an opt-in incremental index), `search` (query one index) and `explore` (related documents for one index document) |
 | `sag2-unicode-tool` | unpublished generator: rewrites `crates/sag2-core/data/unicode/*.bin` from the exporter's `golden/unicode_*.bin.gz`. `sag2-core` ships that output, so a `cargo package`d crate builds without `golden/` |
 | `sag2-http` | the judge over HTTP: `HttpTransport` implements `Transport` with the reference's retry matrix, backoff and cancel channel, and reads the endpoint and key from `JEV_*`; `ReplayTransport` replays the request journal that `golden/journal/` holds and `verify --gate C --fixtures journal` certifies |
-| `sag2-server` | read-only local HTTP search API over one index: `POST /v1/search` (`fast` BM25, `deep` judged), `GET /v1/status` and `GET /v1/folders`; one thread per connection, unauthenticated and meant for a loopback bind |
+| `sag2-server` | read-only local HTTP search API over one index: `POST /v1/search` (`fast` BM25, `deep` judged), `GET /v1/status` and `GET /v1/folders`; the shipped binary is fast-only (`deep` answers `409` and needs a library embedding with `Server::with_judge`), one thread per connection, unauthenticated and meant for a loopback bind |
 
 `sag2-json`, `sag2-rank-sys`, `sag2-core`, `sag2-index`, `sag2`, `sag2-cli`,
 `sag2-http` and `sag2-server` are publishable: their edges go through `[workspace.dependencies]`

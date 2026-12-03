@@ -41,6 +41,13 @@ pub struct ExistingIndex {
     pub signature: Option<String>,
     /// Present when the index was written by this port.
     pub rust_metadata: Option<BTreeMap<String, String>>,
+    /// The `sqlite_master.sql` of `chunk_fts`, when the table exists.
+    ///
+    /// The virtual-table statement is the only place FTS5 records its own
+    /// options: [`has_contentless_delete`] reads it to tell a table that can
+    /// delete a row by rowid (the opt-in incremental schema) from the default
+    /// one, which cannot be updated per document.
+    pub chunk_fts_sql: Option<String>,
     /// Every `sqlite_master` table.
     ///
     /// This is the evidence the build's ownership check reads: a file is a
@@ -628,6 +635,16 @@ fn read_index_facts(path: &Path) -> Result<ExistingIndex, rusqlite::Error> {
     } else {
         None
     };
+    let chunk_fts_sql = if tables.contains("chunk_fts") {
+        db.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='chunk_fts'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
     Ok(ExistingIndex {
         file_exists: true,
         hot_journal: None,
@@ -635,6 +652,7 @@ fn read_index_facts(path: &Path) -> Result<ExistingIndex, rusqlite::Error> {
         has_metadata_row,
         signature,
         rust_metadata,
+        chunk_fts_sql,
         tables,
     })
 }
@@ -650,6 +668,21 @@ pub(super) fn rust_metadata_rows(
         entries.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
     }
     Ok(entries)
+}
+
+/// Whether an FTS5 statement enables deleting a row by rowid.
+///
+/// `contentless_delete=1` is what makes the opt-in incremental layout
+/// updatable: the update deletes a changed or vanished document's FTS rows by
+/// their `chunks.id` rowid.  The comparison drops whitespace so the statement
+/// this build writes and a hand-written `contentless_delete = 1` are the same
+/// option, not two spellings of the schema.
+pub(crate) fn has_contentless_delete(statement: &str) -> bool {
+    statement
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .contains("contentless_delete=1")
 }
 
 /// Which `chunks` row layout the file carries (`sag2.py:236-252`).

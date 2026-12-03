@@ -86,6 +86,38 @@ pub fn chunk_policy(profile: ChunkProfile) -> String {
     policy
 }
 
+/// The opt-in [`ChunkProfile`] a validated signature records, the inverse of
+/// [`chunk_policy`].
+///
+/// Callers that maintain an existing index — `sag2-cli update` — must reproduce
+/// the chunk layout its rows were built with.  The signature's `chunk_policy`
+/// field is the record: the certified name, optionally followed by `+tables`,
+/// `+formulas`, `+bounded` and `+resources` in that order.  `None` when the
+/// signature is not the array this build reads, when the base policy is another
+/// name, or when a suffix is unknown — a policy this build cannot reproduce must
+/// not be approximated by a default.
+pub fn chunk_profile_from_signature(stored: &str) -> Option<ChunkProfile> {
+    let fields = serde_json::from_str::<Vec<serde_json::Value>>(stored).ok()?;
+    let policy = fields.get(4)?.as_str()?;
+    let mut rest = policy.strip_prefix(CHUNK_POLICY)?;
+    let mut profile = ChunkProfile::DEFAULT;
+    while let Some(token) = rest.strip_prefix('+') {
+        let (name, tail) = match token.find('+') {
+            Some(index) => token.split_at(index),
+            None => (token, ""),
+        };
+        profile = match name {
+            "tables" => profile.union(ChunkProfile::TABLES),
+            "formulas" => profile.union(ChunkProfile::FORMULAS),
+            "bounded" => profile.union(ChunkProfile::BOUNDED),
+            "resources" => profile.union(ChunkProfile::RESOURCES),
+            _ => return None,
+        };
+        rest = tail;
+    }
+    rest.is_empty().then_some(profile)
+}
+
 /// `Path.resolve()` (`pathlib`): absolute, symlinks resolved where they exist.
 ///
 /// The contentless read path calls this once at open, so its stored source tree

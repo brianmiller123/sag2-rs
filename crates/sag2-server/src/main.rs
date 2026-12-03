@@ -8,7 +8,12 @@ use sag2_server::{Server, ServerConfig};
 
 /// The usage line for the binary.
 const USAGE: &str = "sag2-server --index <path> [--addr <ip:port>] \
-[--source-dir <dir>] [--dict-dir <dir>]";
+[--source-dir <dir>] [--dict-dir <dir>]\n\n\
+This binary is fast-only: it installs no judge, so every `deep` request answers \
+409 decision_not_configured and GET /v1/status reports decision_configured \
+false.  `deep` is reachable only from a library embedding that builds \
+sag2_server::Server with a Judge through Server::with_judge.  `fast` needs no \
+judge and works here unchanged.";
 
 fn main() -> ExitCode {
     match run() {
