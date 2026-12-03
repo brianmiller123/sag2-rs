@@ -96,9 +96,9 @@ pub use dpp::{rank_dpp, DppError};
 pub use judge::Canceller;
 #[cfg(feature = "tiktoken")]
 pub use judge::{
-    Answer, BatchedJudge, Criteria, Instructions, OracleJudge, Payload, Question, Response,
-    Transport, BATCH_BUDGET, CONTEXT_BUDGET, CRITERION, EVIDENCE_SCORE_NOTE, HISTORY_NOTE,
-    QUESTION_OVERHEAD, STATE_OVERHEAD,
+    Answer, BatchedJudge, BisectTransport, Criteria, Instructions, OracleJudge, Oversized, Payload,
+    Question, Response, Transport, BATCH_BUDGET, CONTEXT_BUDGET, CRITERION, EVIDENCE_SCORE_NOTE,
+    HISTORY_NOTE, QUESTION_OVERHEAD, STATE_OVERHEAD,
 };
 pub use judge::{
     BatchDetail, FatalReason, Judge, JudgeError, RoundUsage, TransportKind, Usage, UsageBatch,
