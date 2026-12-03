@@ -118,8 +118,8 @@ pub use sag2_json::Object;
 /// never depends on `sag2-json` directly.
 pub use sag2_json::Value;
 pub use search::{
-    search, Candidate, JudgeTrace, RetrievalTrace, SearchContext, SearchError, SearchOptions,
-    SearchResult, TraceEntry, TraceScore,
+    search, CancelToken, Candidate, JudgeTrace, RetrievalTrace, SearchContext, SearchError,
+    SearchOptions, SearchResult, TraceEntry, TraceScore,
 };
 
 #[cfg(feature = "async")]

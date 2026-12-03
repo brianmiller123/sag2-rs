@@ -15,7 +15,9 @@
 //!
 //! `max_hops = 0` still scores once (`sag2.py:1007`); see design §8.4.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::judge::{BatchDetail, Judge, JudgeError, RoundUsage};
@@ -39,6 +41,53 @@ pub struct Candidate {
     pub jev_model: Option<String>,
     /// Set only on hop 2's evidence (`sag2.py:1011`).
     pub previous_jev_score: Option<f64>,
+}
+
+/// A cancellation flag shared with the running [`search`].
+///
+/// Cloning a token shares the flag, so the caller keeps one handle and hands a
+/// clone to [`SearchOptions::cancel`].  Another thread, or the judge itself,
+/// trips it with [`cancel`](Self::cancel); `search` reads it between hops and
+/// before it returns, and a tripped token ends the run with
+/// [`SearchError::Cancelled`] instead of a partial result.
+#[derive(Clone, Default)]
+pub struct CancelToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    /// A token that is not cancelled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Trip the token; every later [`is_cancelled`](Self::is_cancelled) reads
+    /// `true`.  Calling it more than once is a no-op.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`cancel`](Self::cancel) has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl PartialEq for CancelToken {
+    /// Two tokens are equal only when they share one flag; the current state
+    /// is not part of the request, so a trip does not change option equality.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
 }
 
 /// `sag2.py:935-940`.
@@ -66,6 +115,13 @@ pub struct SearchOptions {
     /// The mode is query-side only: the index is never touched, so switching
     /// it needs no rebuild.
     pub query_mode: QueryMode,
+    /// An optional cancellation flag; `None` runs to the end.
+    ///
+    /// The check runs between hops and before the result is returned, so a
+    /// cancelled run reports [`SearchError::Cancelled`] instead of the rounds
+    /// that did finish.  Without a token the output is byte-identical to the
+    /// reference's.
+    pub cancel: Option<CancelToken>,
 }
 
 impl Default for SearchOptions {
@@ -77,6 +133,7 @@ impl Default for SearchOptions {
             expansion_term_limit: crate::DEFAULT_EXPANSION_TERM_LIMIT,
             context: None,
             query_mode: QueryMode::Lexical,
+            cancel: None,
         }
     }
 }
@@ -175,6 +232,18 @@ pub struct SearchResult {
 pub enum SearchError {
     /// `sag2.py:941-942`.
     Hops(u8),
+    /// The caller's [`SearchOptions::cancel`] token was tripped.
+    ///
+    /// Reported between hops or before the result is returned, never as a
+    /// truncated result: the rounds that did finish are discarded.
+    Cancelled,
+    /// The index file behind the handle changed while the search was running.
+    ///
+    /// A hop's rows and its judge scores must come from one index generation;
+    /// W re-checks its index version at every hop boundary and fails the same
+    /// way ("索引已更新，请重新查询").  Run the search again on a handle opened
+    /// after the rebuild.
+    IndexChanged,
     /// `CorpusIndex::match_query` or a retrieval call failed.
     Query(QueryError),
     /// Whole-query expansion failed.
@@ -194,6 +263,11 @@ impl std::fmt::Display for SearchError {
                     "SAG2 supports at most two expansion rounds (got {hops})"
                 )
             }
+            SearchError::Cancelled => write!(formatter, "the search was cancelled"),
+            SearchError::IndexChanged => write!(
+                formatter,
+                "the index changed while the search was running; run the search again"
+            ),
             SearchError::Query(error) => write!(formatter, "{error}"),
             SearchError::Expansion(error) => write!(formatter, "{error}"),
             SearchError::Judge(error) => write!(formatter, "{error}"),
@@ -368,6 +442,56 @@ fn retrieval_trace(
     })
 }
 
+/// The index identity a [`search`] pins for its whole run.
+///
+/// A rebuild can land between two hops, so the hop that retrieves and the
+/// judge round that scores it could otherwise describe two corpora.  The pin
+/// carries the facts the reader pool compares when it observes a write - the
+/// corpus signature and the recorded provenance (`rust_index_metadata`) - and
+/// every hop boundary re-reads them from the file, so the search refuses what
+/// the pool would refuse even when no query runs between the hops.
+///
+/// Re-reading the identity opens the file read-only once per boundary; the
+/// metadata tables are small, so the cost does not follow the corpus size.
+struct Generation {
+    signature: Option<String>,
+    provenance: Option<BTreeMap<String, String>>,
+}
+
+impl Generation {
+    /// The identity of `index` at search start.
+    ///
+    /// A file that cannot be read as an index at all is reported as
+    /// [`SearchError::IndexChanged`]: the search must not run unpinned, and a
+    /// mid-write file is exactly the state the pin exists to refuse.
+    fn pin(index: &CorpusIndex) -> Result<Self, SearchError> {
+        let existing = sag2_index::inspect(index.path()).map_err(|_| SearchError::IndexChanged)?;
+        Ok(Generation {
+            signature: existing.signature,
+            provenance: existing.rust_metadata,
+        })
+    }
+
+    /// Refuse when `index` is no longer the generation [`pin`](Self::pin)
+    /// read, or when it cannot be re-read as one.
+    fn verify(&self, index: &CorpusIndex) -> Result<(), SearchError> {
+        let current = Generation::pin(index)?;
+        if current.signature == self.signature && current.provenance == self.provenance {
+            Ok(())
+        } else {
+            Err(SearchError::IndexChanged)
+        }
+    }
+}
+
+/// Stop a run whose [`SearchOptions::cancel`] token was tripped.
+fn check_cancelled(options: &SearchOptions) -> Result<(), SearchError> {
+    match &options.cancel {
+        Some(token) if token.is_cancelled() => Err(SearchError::Cancelled),
+        _ => Ok(()),
+    }
+}
+
 /// `sag2.py:930-1043` `search_sag2`.
 pub fn search(
     index: &CorpusIndex,
@@ -379,6 +503,7 @@ pub fn search(
         return Err(SearchError::Hops(options.max_hops));
     }
     let started = Instant::now();
+    let generation = Generation::pin(index)?;
     let mut retained = IdMap::new();
     let mut carried = IdMap::new();
     let mut protected = IdMap::new();
@@ -392,9 +517,14 @@ pub fn search(
 
     let expression = index.match_query_with(options.query_mode, query)?;
     if expression.is_empty() {
+        check_cancelled(options)?;
         return finish(index, &retained, baseline, trace, usage, started, options);
     }
     for hop in 0..=options.max_hops as u32 {
+        check_cancelled(options)?;
+        if hop > 0 {
+            generation.verify(index)?;
+        }
         if hop > 0 && frontier.is_empty() {
             break;
         }
@@ -531,6 +661,8 @@ pub fn search(
             .collect();
         expanded.extend(frontier.iter().map(|candidate| candidate.hit.id));
     }
+    check_cancelled(options)?;
+    generation.verify(index)?;
     finish(index, &retained, baseline, trace, usage, started, options)
 }
 

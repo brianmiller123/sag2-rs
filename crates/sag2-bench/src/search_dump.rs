@@ -650,6 +650,7 @@ fn dump_query(
         expansion_term_limit: config.expansion_term_limit,
         context: context.cloned(),
         query_mode: QueryMode::Lexical,
+        cancel: None,
     };
     judge.reset();
     let result = match search(index, judge, query, &options) {
