@@ -90,6 +90,21 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
 - Batch 2 is now complete on the integration branch; QC (`qc3.md`) and wave 3a
   (B3/B4/B6 chunk profiles, B5 per-file isolation) in flight.
 
+## Batch 3 wave 3a + batch-2 QC fixes
+- `qc3.md`: **Approve** (0 warnings, 5 suggestions). Fixes merged `6531d4e`:
+  S-001 `568231e` JSON `line`/`column` under both flags; S-002 `b12cd7f` `Usage.skipped_ids`
+  (Gate C/dump bytes unchanged); S-003 `aa5a678` bisect tradeoff doc; S-004 `8e6dfbc` skill flags;
+  S-005 `bbbf057` contentless CLI citation test. PM-verified oracle 16/16, CLI bin 33/33,
+  build_search 20/20 (pre-merge numbers; post-merge suites re-run at wave end).
+- B5 `8a3f23c` merged `eaa5ccb`: `build_tolerant*` + `--skip-invalid` (directory only), typed
+  `BuildIssue`, sorted, default fail-fast unchanged; `build::tests` 19/19, build_search 20/20.
+- B3 `4ff5a74` tables/formulas, B4 `68b05af` bounded, B6 `a07c146` embedded resources, merged
+  `9549db8`: `ChunkProfile` bitset in `IndexOptions`, signature `chunk_policy[...]`, default fixture
+  pinned (`default_profile_keeps_the_pre_change_fixture`), `chunk` 25/25, profile/signature tests.
+  Gap: no CLI flag for the chunk profile (library opt-in only) -> delivery follow-up.
+- Wave 3b in flight: B21+B23 (read/grep + MCP), B24 (explore). Remaining: B22 (HTTP), B16 (incremental),
+  delivery docs/CHANGELOG, final gates + acceptance.
+
 ## B8 / B18 result
 - B8 `3c4dab6` merged `d2efd99`: `line_column` (1-based, code-point columns) + `Hit::line_column`
   + CLI `--with-line-columns` (fifth field; default line unchanged). `chunk` 12/12, `a_hit_cites` 1/1,
