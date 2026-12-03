@@ -150,7 +150,7 @@ fn path_within(stored: &str, scope: &str) -> bool {
 /// relative request matches either shape.  A request that is already absolute
 /// is matched directly by [`path_within`] first, so this only adds a
 /// candidate.
-fn path_matches(stored: &str, scope: &str, source_dir: Option<&Path>) -> bool {
+pub(crate) fn path_matches(stored: &str, scope: &str, source_dir: Option<&Path>) -> bool {
     if path_within(stored, scope) {
         return true;
     }

@@ -25,6 +25,9 @@ sag2-core = { workspace = true }
 sag2-index = { workspace = true }
 sag2-json = { workspace = true }
 serde_json = "1"
+# `grep`/`list` match a `pattern` glob over stored paths (`S7-5`); the crate is
+# already in the workspace graph through `sag2-index`.
+glob = "0.3"
 # `Source::source_id` hashes the citation identity (`S7-4`); the crate is
 # already in the workspace graph through `sag2-index`.
 sha2 = "0.10"
