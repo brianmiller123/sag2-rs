@@ -17,6 +17,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sag2::{Document, DocumentIdx};
+use sag2_index::walk::{select, WalkPolicy};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -75,10 +76,20 @@ where
 }
 
 impl Corpus {
-    /// Load `input`, deciding between the JSONL and the directory form.
+    /// Load `input` with the default walker: the JSONL form, or every
+    /// directory entry recursively (no filtering).
     pub fn load(input: &Path) -> Result<Self, String> {
+        Self::load_with(input, None)
+    }
+
+    /// Load `input`, optionally selecting a directory input through `policy`.
+    ///
+    /// `policy` only changes the directory form; the caller refuses it for a
+    /// JSONL input before this point, because a file holds one corpus row per
+    /// line and has no tree to walk.
+    pub fn load_with(input: &Path, policy: Option<&WalkPolicy>) -> Result<Self, String> {
         if input.is_dir() {
-            Self::from_directory(input)
+            Self::from_directory(input, policy)
         } else if input.is_file() {
             Self::from_jsonl(input)
         } else {
@@ -140,9 +151,15 @@ impl Corpus {
         Ok(Corpus { fingerprint, rows })
     }
 
-    fn from_directory(input: &Path) -> Result<Self, String> {
-        let mut files = Vec::new();
-        collect_files(input, &mut files)?;
+    fn from_directory(input: &Path, policy: Option<&WalkPolicy>) -> Result<Self, String> {
+        let mut files = match policy {
+            Some(policy) => select(input, policy).map_err(|error| error.to_string())?,
+            None => {
+                let mut files = Vec::new();
+                collect_files(input, &mut files)?;
+                files
+            }
+        };
         files.sort();
         if files.is_empty() {
             return Err(format!("{} holds no corpus files", input.display()));
@@ -223,6 +240,8 @@ mod tests {
     use std::path::Path;
 
     use sha2::{Digest, Sha256};
+
+    use sag2_index::walk::WalkPolicy;
 
     use super::{Corpus, Row};
 
@@ -386,5 +405,47 @@ mod tests {
             assert_eq!(row.text, bytes, "{path}");
         }
         assert_eq!(corpus.fingerprint, fingerprint(expected));
+    }
+
+    /// `--walk-policy` is opt-in: the default loader keeps every entry (its
+    /// fingerprint is unchanged), and the policy loads a different, filtered
+    /// corpus whose fingerprint is the one a tree holding only the kept file
+    /// would produce.
+    #[test]
+    fn the_walk_policy_is_opt_in_and_lowers_the_corpus_to_its_selection() {
+        let temporary = tempfile::tempdir().expect("temp dir");
+        let documents = temporary.path().join("documents");
+        fs::create_dir_all(documents.join(".hidden")).expect("the hidden directory");
+        fs::write(documents.join("keep.md"), "kept\n").expect("keep");
+        fs::write(documents.join("drop.md"), "dropped\n").expect("drop");
+        fs::write(documents.join("notes.txt"), "notes\n").expect("notes");
+        fs::write(documents.join(".hidden/inside.md"), "hidden\n").expect("hidden");
+        fs::write(documents.join(".gitignore"), "drop.md\n").expect("gitignore");
+
+        let default = Corpus::load(&documents).expect("the default walk loads");
+        assert_eq!(
+            default.rows.iter().map(path_of).collect::<Vec<_>>(),
+            [
+                ".gitignore",
+                ".hidden/inside.md",
+                "drop.md",
+                "keep.md",
+                "notes.txt"
+            ]
+        );
+
+        let policy = WalkPolicy::new(["md"]);
+        let policed = Corpus::load_with(&documents, Some(&policy)).expect("the policy walk loads");
+        assert_eq!(
+            policed.rows.iter().map(path_of).collect::<Vec<_>>(),
+            ["keep.md"]
+        );
+
+        let clean = tempfile::tempdir().expect("temp dir");
+        let clean_root = clean.path().join("documents");
+        fs::create_dir_all(&clean_root).expect("the clean directory");
+        fs::write(clean_root.join("keep.md"), "kept\n").expect("keep");
+        let reference = Corpus::load(&clean_root).expect("the clean tree loads");
+        assert_eq!(policed.fingerprint, reference.fingerprint);
     }
 }

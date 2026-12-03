@@ -16,6 +16,7 @@ directory` instead of SQLite's opaque `disk I/O error`.
 | `--chunk-chars` | Chunk target in characters; at least 2. |
 | `--index-workers` | Build workers; throughput only, never the inserted rows. |
 | `--force` | Add the SAG2 tables to an existing non-SAG2 SQLite database. |
+| `--walk-policy` | Opt-in directory selector: skip dot-directories, keep only known Markdown/text/code/config extensions, apply `.gitignore`/`.sagignore`; an unreadable or malformed rule file fails the build. Refused for a JSONL input. |
 
 A directory build is fingerprinted over the sorted relative-path list, so its
 signature changes exactly when the corpus does.

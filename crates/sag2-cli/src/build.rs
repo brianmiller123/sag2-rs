@@ -17,7 +17,7 @@ use crate::options;
 /// The usage line for this command.
 pub const USAGE: &str = "sag2-cli build --input <jsonl|dir> --output <index> \
 [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-[--index-workers <n>] [--force] [--swap]\n\n\
+[--index-workers <n>] [--force] [--swap] [--walk-policy]\n\n\
 --index-workers defaults to the machine's available parallelism, capped at 16.  It \
 changes build throughput only, never the inserted rows.  --force lets the build add \
 the sag2 tables to an existing SQLite database that is not a sag2 index (a mistyped \
@@ -28,7 +28,11 @@ keeps serving the old corpus, and a new open sees the new one.  A failed build \
 leaves the existing index untouched and removes the temporary (a killed process may \
 leave the temporary behind; it is safe to delete).  Replacing a file that other \
 processes hold open is POSIX-only: on Windows such a swap fails with the old index \
-left in place.";
+left in place.  --walk-policy applies the directory-input selector to a directory \
+--input: dot-directories are skipped at any depth, only known Markdown/text/code/\
+config extensions are kept, and .gitignore/.sagignore files apply without a .git \
+directory, with an unreadable or malformed rule file failing the build.  It is \
+refused for a JSONL --input; without it the walker is unchanged.";
 
 /// Run `build`.  Errors are returned as text; the caller prints them and exits
 /// with code 3, so a bad argument or a refused build never panics.
@@ -41,6 +45,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
     let mut index_workers = sag2::IndexOptions::default().index_workers;
     let mut force = false;
     let mut swap = false;
+    let mut walk_policy = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -99,14 +104,22 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             }
             "--force" => force = true,
             "--swap" => swap = true,
+            "--walk-policy" => walk_policy = true,
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
         index += 1;
     }
     let input = input.ok_or_else(|| format!("--input is required\n{USAGE}"))?;
     let output = output.ok_or_else(|| format!("--output is required\n{USAGE}"))?;
+    if walk_policy && input.is_file() {
+        return Err(format!(
+            "--walk-policy needs a directory --input; {} is not a directory\n{USAGE}",
+            input.display()
+        ));
+    }
 
-    let corpus = Corpus::load(&input)?;
+    let policy = walk_policy.then(sag2_index::walk::WalkPolicy::text);
+    let corpus = Corpus::load_with(&input, policy.as_ref())?;
     let documents = corpus.documents();
     let options = IndexOptions {
         chunk_chars,
