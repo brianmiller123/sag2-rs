@@ -104,6 +104,7 @@ pub use judge::{
 pub use judge::{
     BatchDetail, FatalReason, Judge, JudgeError, RoundUsage, TransportKind, Usage, UsageBatch,
 };
+pub use sag2_index::explore;
 pub use sag2_index::{
     default_index_workers, inspect, open_readonly, open_recorded, AnalysisError, BuildError,
     ChunkError, ChunkProfile, CorpusIndex, DictionaryAnalysis, Document, DocumentIdx,

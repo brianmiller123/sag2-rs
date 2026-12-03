@@ -1113,7 +1113,7 @@ fn source_body(characters: &[char], id: i64, spans: &[(u64, u64)]) -> Result<Str
 }
 
 /// The lowercase hex sha256 of `bytes`, the form `source_files.sha256` stores.
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut digest = Sha256::new();
     digest.update(bytes);
     digest

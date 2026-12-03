@@ -6,6 +6,7 @@
 
 mod build;
 mod corpus;
+mod explore;
 mod options;
 mod search;
 mod verify;
@@ -18,10 +19,12 @@ fn usage() -> String {
          commands:\n  \
          {}\n  \
          {}\n  \
+         {}\n  \
          verify --gate A|B|C|D [--fixtures ...] [--golden <dir>]\n\n\
          Run `sag2-cli <command> --help` for a command's options.",
         build::USAGE,
-        search::USAGE
+        search::USAGE,
+        explore::USAGE
     )
 }
 
@@ -36,6 +39,7 @@ fn main() -> ExitCode {
         "verify" => return verify::verify(&args[1..]),
         "build" => build::run(&args[1..]),
         "search" => search::run(&args[1..]),
+        "explore" => explore::run(&args[1..]),
         "-h" | "--help" | "help" => {
             println!("{}", usage());
             return ExitCode::SUCCESS;

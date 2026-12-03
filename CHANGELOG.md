@@ -90,6 +90,22 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   drive-prefixed or carries `..` is refused before the filesystem is touched, and a location
   that is not a regular file before it is opened (`0f32280`, `6b6c8b9`; see *Reference
   divergences*) (`#fix-014`).
+- `sag2_index::explore::related_documents` and `sag2-cli explore` — an
+  opt-in relationship graph (S7-10,
+  `reviews/2026-12-03-sagwiki-vs-sag2rs/slice-7-surfaces-agent.md`). Each
+  document is summarised by at most 64 terms from the index's own tokeniser,
+  with title (+1.5) and heading (+0.5) boosts and copyright/footer lines plus,
+  for code/config files, import lines and their continuations filtered out.
+  Edge weights are `boost * (1 + ln(count)) * idf` with
+  `idf = ln(1 + (N - df + 0.5) / (df + 0.5))`, L2-normalised; an edge is the
+  shared-term cosine and is rejected unless it has two shared terms or one of
+  four or more code points. A document keeps its five strongest edges and an
+  edge reports up to sixteen evidence terms after subsumption. Profiles are
+  computed on demand from the sha256-verified source of a contentless index (or
+  `chunks.full_doc` of a materialised one), so a changed source is refused like
+  a search; they are cached in a `<index>.explore.json` side-car. The certified
+  index is never written: no table and no `rust_index_metadata` key is added,
+  so Gate D's `sqlite_master` and key-set comparisons are unchanged.
 - The reference behaviours that had no Rust-side check, as tests: the query cache's key
   semantics and LRU eviction (`crates/sag2-index/src/cache.rs`, where `QueryCache` now lives)
   and the English initials in `SENTENCES` (`crates/sag2-core/src/names.rs`) (`1a593c4`,
