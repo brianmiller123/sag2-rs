@@ -88,6 +88,7 @@ mod dpp;
 mod judge;
 mod logging;
 mod search;
+mod source;
 
 #[cfg(feature = "async")]
 pub mod async_index;
@@ -122,6 +123,7 @@ pub use search::{
     search, CancelToken, Candidate, JudgeTrace, RetrievalTrace, SearchContext, SearchError,
     SearchOptions, SearchResult, TraceEntry, TraceScore,
 };
+pub use source::{Source, SourceError};
 
 #[cfg(feature = "async")]
 pub use async_index::{AsyncError, AsyncIndex};

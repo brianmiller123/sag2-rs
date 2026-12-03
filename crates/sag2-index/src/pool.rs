@@ -929,6 +929,16 @@ impl Session<'_> {
         Ok((hits, pagination))
     }
 
+    /// Read one document's source body through the stored, sha256-verified
+    /// path (`S7-4`).  The same read the query materialiser uses.
+    pub(crate) fn source_document(
+        &mut self,
+        source_dir: &std::path::Path,
+        document_id: i64,
+    ) -> Result<crate::retrieve::SourceDocument, QueryError> {
+        crate::retrieve::read_document_source(source_dir, &self.reader.db, document_id)
+    }
+
     /// The path map a scope resolves against: `(document_id, path)` rows.
     ///
     /// A materialised build drops `source_files`, so the table's absence is a

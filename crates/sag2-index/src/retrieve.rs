@@ -76,6 +76,28 @@ pub(crate) const FILES_PAGE_SQL: &str = concat!(
     ") SELECT id,score FROM top_hits ORDER BY score,id"
 );
 
+/// One contentless index document, read and verified against
+/// `source_files.sha256`.
+///
+/// This is the index-side half of the facade's citation type (`S7-4`): the
+/// stored relative `path`, the `sha256` the index recorded as `version`, and the
+/// whole file decoded as UTF-8.  The read goes through the same code the
+/// retrieval materialiser uses, so a file deleted since the build is
+/// [`QueryError::SourceIo`], one whose bytes moved is
+/// [`QueryError::SourceChanged`], one the stored path escapes is
+/// [`QueryError::SourcePath`], and one that is not UTF-8 is
+/// [`QueryError::SourceNotUtf8`] — never a lossy read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceDocument {
+    /// `source_files.path`: the relative path the builder stored.
+    pub path: String,
+    /// `source_files.sha256`: the lowercase hex digest of the file's bytes at
+    /// build time.
+    pub version: String,
+    /// The whole file, decoded as UTF-8.
+    pub content: String,
+}
+
 /// A retrieved chunk with its BM25 score (`sag2.py:525-532`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
@@ -862,39 +884,59 @@ impl<'a> Materializer<'a> {
     /// Read and verify one document's source file (`sag2.py:541-547`), leaving
     /// its code points in `self.characters`.
     fn read_document(&mut self, db: &Connection, document_id: i64) -> Result<(), QueryError> {
-        let row: Option<(String, String)> = db
-            .query_row(
-                "SELECT path, sha256 FROM source_files WHERE document_id = ?1",
-                [document_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (relative, expected) = row.ok_or(QueryError::SourceMissing { document_id })?;
         let root = self
             .source_dir
             .expect("a contentless materializer has a source directory");
-        let path = root.join(&relative);
-        if !confined_to_tree(&relative) {
-            return Err(QueryError::SourcePath { path });
-        }
-        let bytes = read_source(&path)?;
+        let document = read_document_source(root, db, document_id)?;
         #[cfg(test)]
         {
             self.reads += 1;
         }
-        if sha256_hex(&bytes) != expected {
-            return Err(QueryError::SourceChanged { path });
-        }
-        let text = String::from_utf8(bytes).map_err(|_| QueryError::SourceNotUtf8 { path })?;
         // `Chars` reports `(byte_len.div_ceil(4), byte_len)`, so `extend`
         // reserves the conservative lower bound and may grow to the file's own
         // byte length at most (four bytes per code point).  The buffer is
         // reused between documents, so a query allocates at most one
         // document's worth.
         self.characters.clear();
-        self.characters.extend(text.chars());
+        self.characters.extend(document.content.chars());
         Ok(())
     }
+}
+
+/// Read one contentless document through the stored, sha256-verified path.
+///
+/// The single read path behind both [`Materializer`] and the public
+/// [`SourceDocument`] entry point: the `source_files` row supplies the relative
+/// path and the expected digest, [`confined_to_tree`] refuses a path that
+/// escapes, [`read_source`] bounds the read, and the digest and UTF-8 are
+/// checked before anything is returned.
+pub(crate) fn read_document_source(
+    source_dir: &Path,
+    db: &Connection,
+    document_id: i64,
+) -> Result<SourceDocument, QueryError> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT path, sha256 FROM source_files WHERE document_id = ?1",
+            [document_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let (relative, expected) = row.ok_or(QueryError::SourceMissing { document_id })?;
+    let path = source_dir.join(&relative);
+    if !confined_to_tree(&relative) {
+        return Err(QueryError::SourcePath { path });
+    }
+    let bytes = read_source(&path)?;
+    if sha256_hex(&bytes) != expected {
+        return Err(QueryError::SourceChanged { path });
+    }
+    let content = String::from_utf8(bytes).map_err(|_| QueryError::SourceNotUtf8 { path })?;
+    Ok(SourceDocument {
+        path: relative,
+        version: expected,
+        content,
+    })
 }
 
 /// Whether a `source_files.path` value stays inside the source tree by its own

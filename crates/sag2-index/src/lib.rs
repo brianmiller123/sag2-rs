@@ -49,7 +49,8 @@ pub use open::{
 pub use pool::{register_rank, QueryOptions, QUERY_CACHE_ENTRIES, QUERY_WORKERS};
 pub use py312::sum as py312_sum;
 pub use retrieve::{
-    Hit, PruningDecision, QueryError, Retrieval, SearchPagination, BASE_SQL, SAG_STATS_SQL,
+    Hit, PruningDecision, QueryError, Retrieval, SearchPagination, SourceDocument, BASE_SQL,
+    SAG_STATS_SQL,
 };
 pub use sag2_core::{
     AnalysisError, ChunkError, DictionaryAnalysis, Language, Profile, QueryMode,
@@ -581,6 +582,31 @@ impl CorpusIndex {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .put(key, resolved.clone());
         Ok(resolved)
+    }
+
+    /// Read one document's source body through the stored, sha256-verified
+    /// path (`S7-4`).
+    ///
+    /// A citation needs the passage text *and* the identity of the file it came
+    /// from; this returns the stored relative [`SourceDocument::path`], the
+    /// `source_files.sha256` as [`SourceDocument::version`], and the whole file
+    /// as [`SourceDocument::content`].  The read is the same one the query
+    /// materialiser performs: a file missing since the build is
+    /// [`QueryError::SourceIo`], one whose bytes moved is
+    /// [`QueryError::SourceChanged`], a stored path that escapes the tree is
+    /// [`QueryError::SourcePath`], and a non-UTF-8 file is
+    /// [`QueryError::SourceNotUtf8`] — never a lossy or partial body.
+    ///
+    /// Only a contentless (`source_dir`) index has a source path map; a
+    /// materialised index answers [`QueryError::SourceMissing`] because there is
+    /// no file to read.
+    pub fn source_document(&self, document_id: i64) -> Result<SourceDocument, QueryError> {
+        let Some(source_dir) = self.source_dir.as_deref() else {
+            return Err(QueryError::SourceMissing { document_id });
+        };
+        self.pool
+            .session()?
+            .source_document(source_dir, document_id)
     }
 }
 
