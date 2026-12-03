@@ -79,3 +79,13 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
   `source_files.path` resolves scopes now but materialisation still refuses it (`SourcePath`);
   B1 fixed the silent zero, not the stored-path shape.
 - Wave 2b/2c QC pending; batch 2c in flight: B10/B11/B15/B19 and B8 + B18 measurement.
+
+## B8 / B18 result
+- B8 `3c4dab6` merged `d2efd99`: `line_column` (1-based, code-point columns) + `Hit::line_column`
+  + CLI `--with-line-columns` (fifth field; default line unchanged). `chunk` 12/12, `a_hit_cites` 1/1,
+  CLI `build_search` 15/15.
+- B18 **decision: not implemented** (measure-first per the report). Synthetic 2,000 docs / 2,000 chunks
+  / 17.3 MB, "bab", 1,000 warm iterations: current p50 0.026/0.094/0.176 ms vs memo 0.0016/0.0092/0.0204 ms
+  for limit 10/50/100 (88-94% win), but the memo body is 26 KB/132 KB/263 KB per entry and the cache holds
+  2048 entries -> 51/257/514 MiB, no explicit global bound; absolute saving 0.03-0.16 ms.
+  No code shipped; contentless would be excluded anyway. Evidence recorded here; no commit.
