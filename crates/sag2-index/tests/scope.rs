@@ -86,6 +86,54 @@ fn open(fixture: &Fixture, source_dir: bool) -> CorpusIndex {
     .expect("open the fixture index")
 }
 
+/// A contentless fixture whose corpus rows name absolute paths, which is what
+/// the JSONL loader stores verbatim.  The directory loader's relative spelling
+/// is covered by [`fixture`].
+fn verbatim_fixture() -> Fixture {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("sources");
+    fs::create_dir_all(&tree).expect("source tree");
+    // The open path resolves the source root, so store the same canonical
+    // absolute spelling the matcher derives.
+    let tree = fs::canonicalize(&tree).expect("canonical source tree");
+    let absolute: Vec<String> = FILES
+        .iter()
+        .map(|(name, contents)| {
+            let path = tree.join(name);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("source dir");
+            fs::write(&path, contents).expect("source file");
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let index = directory.path().join("index.sqlite");
+    let documents: Vec<Document<'_>> = FILES
+        .iter()
+        .zip(&absolute)
+        .map(|((name, _), path)| Document {
+            title: name,
+            text: "",
+            path: Some(path.as_str()),
+            idx: DocumentIdx::Absent,
+        })
+        .collect();
+    CorpusIndex::open(
+        &index,
+        &documents,
+        "scope-verbatim-fixture",
+        IndexOptions {
+            source_dir: Some(tree.clone()),
+            rebuild: RebuildPolicy::Always,
+            ..IndexOptions::default()
+        },
+    )
+    .expect("build the verbatim-path fixture");
+    Fixture {
+        _directory: directory,
+        index,
+        tree,
+    }
+}
+
 fn resolve(index: &CorpusIndex, paths: &[&str], excludes: &[&str]) -> Option<Vec<i64>> {
     let paths: Vec<String> = paths.iter().map(|value| (*value).to_owned()).collect();
     let excludes: Vec<String> = excludes.iter().map(|value| (*value).to_owned()).collect();
@@ -146,6 +194,37 @@ fn an_exact_file_scope_selects_only_that_file() {
         .expect("the scoped ranking");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].document_id, 2);
+}
+
+#[test]
+fn an_absolute_file_path_matches_a_verbatim_absolute_stored_path() {
+    let fixture = verbatim_fixture();
+    let index = open(&fixture, true);
+    let absolute = fixture.tree.join("a/nested/two.md");
+    let absolute = absolute.to_string_lossy().into_owned();
+
+    let scope = resolve(&index, &[absolute.as_str()], &[]).expect("a scope");
+    assert_eq!(
+        scope,
+        vec![2],
+        "an absolute request must match the stored absolute path"
+    );
+}
+
+#[test]
+fn a_relative_file_path_matches_a_verbatim_absolute_stored_path() {
+    let fixture = verbatim_fixture();
+    let index = open(&fixture, true);
+
+    let file = resolve(&index, &["a/nested/two.md"], &[]).expect("a scope");
+    assert_eq!(
+        file,
+        vec![2],
+        "a relative request must match through the source root"
+    );
+
+    let directory = resolve(&index, &["a"], &[]).expect("a directory scope");
+    assert_eq!(directory, vec![1, 2], "a relative prefix still matches");
 }
 
 #[test]

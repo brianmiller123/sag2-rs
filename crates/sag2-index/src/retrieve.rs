@@ -23,7 +23,11 @@ pub const BASE_SQL: &str = concat!(
     "ORDER BY score,rowid LIMIT ?) SELECT rowid,score FROM top_hits ORDER BY score,rowid"
 );
 
-/// The substitution `sag2.py:506-509` applies to [`BASE_SQL`] for pruning.
+/// The suffix the pruning substitution and both scoped statements replace.
+///
+/// One constant, not three copies of the literal: if [`BASE_SQL`]'s tail
+/// changes, every derivation must fail together rather than silently missing
+/// the anchor.
 const PRUNE_NEEDLE: &str = "ORDER BY score,rowid LIMIT ?)";
 const PRUNE_REPLACEMENT: &str = "AND +rowid IN (SELECT rowid FROM chunk_fts WHERE chunk_fts \
                                  MATCH ?) ORDER BY score,rowid LIMIT ?)";
@@ -75,6 +79,9 @@ pub(crate) const FILES_PAGE_SQL: &str = concat!(
     "SELECT id,score FROM ranked WHERE position=1 ORDER BY score,id LIMIT ? OFFSET ?",
     ") SELECT id,score FROM top_hits ORDER BY score,id"
 );
+
+/// The boundary [`FILES_PAGE_SQL`]'s scoped variant inserts its predicate at.
+const FILES_PAGE_NEEDLE: &str = "), ranked AS (";
 
 /// A retrieved chunk with its BM25 score (`sag2.py:525-532`).
 #[derive(Debug, Clone, PartialEq)]
@@ -618,20 +625,56 @@ pub(crate) fn run_query(
     Ok(ranked)
 }
 
-/// The pruning variant of [`BASE_SQL`] with the unselected phrases excluded.
-pub(crate) fn pruned_sql() -> String {
-    BASE_SQL.replace(PRUNE_NEEDLE, PRUNE_REPLACEMENT)
+/// Replace `needle` in `haystack` exactly once, failing loudly otherwise.
+///
+/// The scoped statements are derived from [`BASE_SQL`] / [`FILES_PAGE_SQL`] at
+/// first use.  An unchecked replacement that misses its anchor returns an
+/// un-rewritten statement, which then fails at bind time with an opaque
+/// parameter-count error.  This names the derivation and the anchor instead.
+fn replace_once(haystack: &str, needle: &str, replacement: &str, statement: &str) -> String {
+    let occurrences = haystack.matches(needle).count();
+    assert_eq!(
+        occurrences, 1,
+        "{statement}: anchor {needle:?} occurs {occurrences} times in the base SQL, expected once"
+    );
+    haystack.replacen(needle, replacement, 1)
 }
 
-/// The scope predicate with its parameter index filled in (`S4-5`).
+/// The 1-based positional parameter that follows `bound` already-bound values.
+const fn slot_after(bound: usize) -> usize {
+    bound + 1
+}
+
+/// Positional slots of the scoped statements, derived from the bind order.
 ///
-/// `+rowid` is load-bearing: without the unary `+`, SQLite may treat the
-/// predicate as an indexed lookup on the FTS rowid instead of a filter after
-/// the match.  The `?N IS NULL` branch is what lets the scoped statement be
-/// prepared once and serve both a scoped bind and its unscoped twin.
-fn scope_predicate(index: usize) -> String {
+/// Base: `stats, expression, excluded, scope, limit`.
+const BASE_SCOPE_SLOT: usize = slot_after(3);
+const BASE_LIMIT_SLOT: usize = slot_after(BASE_SCOPE_SLOT);
+/// Pruned: `stats, expression, excluded, subset, scope, limit`.
+const PRUNED_SCOPE_SLOT: usize = slot_after(4);
+const PRUNED_LIMIT_SLOT: usize = slot_after(PRUNED_SCOPE_SLOT);
+/// Files total: `expression, excluded, scope`.
+const FILES_TOTAL_SCOPE_SLOT: usize = slot_after(2);
+/// Files page: `stats, expression, excluded, scope, limit, offset`.
+const FILES_PAGE_SCOPE_SLOT: usize = slot_after(3);
+
+/// The pruning variant of [`BASE_SQL`] with the unselected phrases excluded.
+pub(crate) fn pruned_sql() -> String {
+    replace_once(BASE_SQL, PRUNE_NEEDLE, PRUNE_REPLACEMENT, "pruned_sql")
+}
+
+/// The scope predicate with its parameter slot filled in (`S4-5`).
+///
+/// `rowid` is the rowid expression of the statement the predicate is inserted
+/// into: `rowid` for the base statements, `chunk_fts.rowid` when the statement
+/// joins the FTS table.  `+rowid` is load-bearing: without the unary `+`,
+/// SQLite may treat the predicate as an indexed lookup on the FTS rowid
+/// instead of a filter after the match.  The `?N IS NULL` branch is what lets
+/// the scoped statement be prepared once and serve both a scoped bind and its
+/// unscoped twin.
+fn scope_predicate(index: usize, rowid: &str) -> String {
     format!(
-        "AND (?{index} IS NULL OR +rowid IN (SELECT id FROM chunks WHERE document_id IN \
+        "AND (?{index} IS NULL OR +{rowid} IN (SELECT id FROM chunks WHERE document_id IN \
          (SELECT value FROM json_each(?{index})))) "
     )
 }
@@ -643,11 +686,11 @@ fn scope_predicate(index: usize) -> String {
 /// `stats, expression, excluded, scope, limit`.
 pub(crate) fn scoped_base_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
-        BASE_SQL.replacen(
-            "ORDER BY score,rowid LIMIT ?)",
-            &format!("{}ORDER BY score,rowid LIMIT ?5)", scope_predicate(4)),
-            1,
-        )
+        let replacement = format!(
+            "{}ORDER BY score,rowid LIMIT ?{BASE_LIMIT_SLOT})",
+            scope_predicate(BASE_SCOPE_SLOT, "rowid")
+        );
+        replace_once(BASE_SQL, PRUNE_NEEDLE, &replacement, "scoped_base_sql")
     });
     SQL.as_str()
 }
@@ -659,10 +702,15 @@ pub(crate) fn scoped_base_sql() -> &'static str {
 /// `stats, expression, excluded, subset, scope, limit`.
 pub(crate) fn scoped_pruned_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
-        pruned_sql().replacen(
-            "ORDER BY score,rowid LIMIT ?)",
-            &format!("{}ORDER BY score,rowid LIMIT ?6)", scope_predicate(5)),
-            1,
+        let replacement = format!(
+            "{}ORDER BY score,rowid LIMIT ?{PRUNED_LIMIT_SLOT})",
+            scope_predicate(PRUNED_SCOPE_SLOT, "rowid")
+        );
+        replace_once(
+            &pruned_sql(),
+            PRUNE_NEEDLE,
+            &replacement,
+            "scoped_pruned_sql",
         )
     });
     SQL.as_str()
@@ -674,9 +722,8 @@ pub(crate) fn scoped_pruned_sql() -> &'static str {
 pub(crate) fn scoped_files_total_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "{FILES_TOTAL_SQL} AND (?3 IS NULL OR +chunk_fts.rowid IN \
-             (SELECT id FROM chunks WHERE document_id IN \
-             (SELECT value FROM json_each(?3))))"
+            "{FILES_TOTAL_SQL} {}",
+            scope_predicate(FILES_TOTAL_SCOPE_SLOT, "chunk_fts.rowid").trim_end()
         )
     });
     SQL.as_str()
@@ -689,11 +736,15 @@ pub(crate) fn scoped_files_total_sql() -> &'static str {
 /// are `stats, expression, excluded, scope, limit, offset`.
 pub(crate) fn scoped_files_page_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
-        FILES_PAGE_SQL.replacen(
-            "), ranked AS (",
-            "AND (?4 IS NULL OR +chunk_fts.rowid IN (SELECT id FROM chunks WHERE \
-             document_id IN (SELECT value FROM json_each(?4))))), ranked AS (",
-            1,
+        let replacement = format!(
+            " {}), ranked AS (",
+            scope_predicate(FILES_PAGE_SCOPE_SLOT, "chunk_fts.rowid").trim_end()
+        );
+        replace_once(
+            FILES_PAGE_SQL,
+            FILES_PAGE_NEEDLE,
+            &replacement,
+            "scoped_files_page_sql",
         )
     });
     SQL.as_str()
@@ -1037,9 +1088,119 @@ pub(crate) fn rank_rows(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_idfs, pruned_sql, quoted_phrases, sha256_hex, sql_limit, top_idf_indices,
-        Materializer, BASE_SQL, PRUNE_NEEDLE,
+        decode_idfs, pruned_sql, quoted_phrases, scoped_base_sql, scoped_files_page_sql,
+        scoped_files_total_sql, scoped_pruned_sql, sha256_hex, sql_limit, top_idf_indices,
+        Materializer, BASE_LIMIT_SLOT, BASE_SCOPE_SLOT, BASE_SQL, FILES_PAGE_SCOPE_SLOT,
+        FILES_TOTAL_SCOPE_SLOT, PRUNED_LIMIT_SLOT, PRUNED_SCOPE_SLOT, PRUNE_NEEDLE,
     };
+
+    /// The highest positional parameter SQLite assigns while scanning `sql` in
+    /// order: `?N` claims slot `N`, while a bare `?` takes the next free slot.
+    ///
+    /// SQLite's parameter count is that highest slot, not the number of `?`
+    /// tokens, so this mirrors what `params![…]` must supply.
+    fn parameter_slots(sql: &str) -> usize {
+        let bytes = sql.as_bytes();
+        let mut highest = 0;
+        let mut next = 1;
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != b'?' {
+                index += 1;
+                continue;
+            }
+            let mut end = index + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > index + 1 {
+                let slot: usize = sql[index + 1..end].parse().expect("ASCII digits parse");
+                highest = highest.max(slot);
+                next = slot + 1;
+            } else {
+                highest = highest.max(next);
+                next += 1;
+            }
+            index = end;
+        }
+        highest
+    }
+
+    #[test]
+    fn scoped_statements_carry_the_predicate_and_the_bind_shape() {
+        let statements: [(&str, &str, usize, &[usize]); 5] = [
+            (
+                "scoped_base_sql",
+                scoped_base_sql(),
+                5,
+                &[BASE_SCOPE_SLOT, BASE_LIMIT_SLOT],
+            ),
+            (
+                "scoped_pruned_sql",
+                scoped_pruned_sql(),
+                6,
+                &[PRUNED_SCOPE_SLOT, PRUNED_LIMIT_SLOT],
+            ),
+            (
+                "scoped_files_total_sql",
+                scoped_files_total_sql(),
+                3,
+                &[FILES_TOTAL_SCOPE_SLOT],
+            ),
+            (
+                "scoped_files_page_sql",
+                scoped_files_page_sql(),
+                6,
+                &[FILES_PAGE_SCOPE_SLOT],
+            ),
+            (
+                "HAS_MATCH_SCOPED_SQL",
+                crate::pool::HAS_MATCH_SCOPED_SQL,
+                3,
+                &[3],
+            ),
+        ];
+        for (name, sql, binds, numbered) in statements {
+            assert!(
+                sql.contains("IS NULL OR"),
+                "{name} must carry the scope predicate: {sql}"
+            );
+            assert!(
+                sql.contains("json_each("),
+                "{name} must bind the scope id list: {sql}"
+            );
+            assert_eq!(
+                parameter_slots(sql),
+                binds,
+                "{name} placeholder slots must match its {binds} binds: {sql}"
+            );
+            for slot in numbered {
+                assert!(
+                    sql.contains(&format!("?{slot}")),
+                    "{name} must number its bind slot {slot}: {sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_derivation_anchor_fails_loudly() {
+        let panic = std::panic::catch_unwind(|| {
+            super::replace_once("base", "absent", "replacement", "test_statement")
+        })
+        .expect_err("a missing anchor must panic");
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_else(|| "non-string panic".to_owned());
+        assert!(message.contains("test_statement"), "got {message}");
+        assert!(message.contains("absent"), "got {message}");
+
+        let repeated = std::panic::catch_unwind(|| {
+            super::replace_once("base base", "base", "replacement", "test_statement")
+        });
+        assert!(repeated.is_err(), "an ambiguous anchor must panic");
+    }
 
     #[test]
     fn phrases_keep_doubled_quotes() {

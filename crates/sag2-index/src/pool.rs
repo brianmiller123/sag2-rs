@@ -62,7 +62,8 @@ const HAS_MATCH_SQL: &str = "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?
 /// The unscoped statement keeps its exact text; this one is only prepared when
 /// a scope is in effect.  `?3` is the scope's id list, or `NULL` for a caller
 /// that wants the predicate's admit-all branch.
-const HAS_MATCH_SCOPED_SQL: &str = "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ? \
+pub(crate) const HAS_MATCH_SCOPED_SQL: &str =
+    "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ? \
      AND rowid NOT IN (SELECT value FROM json_each(?)) \
      AND (?3 IS NULL OR +rowid IN (SELECT id FROM chunks WHERE document_id IN \
      (SELECT value FROM json_each(?3)))) LIMIT 1";

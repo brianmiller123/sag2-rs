@@ -500,13 +500,15 @@ impl CorpusIndex {
     /// # Stale sources
     ///
     /// The bodies come from the same materialiser as
-    /// [`retrieve`](Self::retrieve), so the contentless mode's policy is the
-    /// one this entry point documents and keeps: a source file that is missing,
-    /// unreadable or no longer hashes to `source_files.sha256` fails the call
-    /// with the typed [`QueryError::SourceIo`], [`QueryError::SourcePath`] or
-    /// [`QueryError::SourceChanged`] rather than silently dropping the row and
-    /// narrowing `total`.  `total` therefore always counts the index's
-    /// documents, never a page that a stale file happened to thin.
+    /// [`retrieve`](Self::retrieve), but only the rows on the returned page are
+    /// materialised.  In contentless mode, a source file behind one of those
+    /// rows that is missing, unreadable or no longer hashes to
+    /// `source_files.sha256` fails the call with the typed
+    /// [`QueryError::SourceIo`], [`QueryError::SourcePath`] or
+    /// [`QueryError::SourceChanged`] rather than silently dropping the row.  A
+    /// stale document that is not on the returned page is not evaluated and
+    /// does not fail the call.  `total` always counts the index's documents,
+    /// independently of which page (if any) is materialised.
     pub fn search_files_page(
         &self,
         expression: &str,
@@ -574,7 +576,7 @@ impl CorpusIndex {
         }
         let patterns = scope::patterns(key.excludes())?;
         let rows = self.pool.session()?.source_files()?;
-        let resolved = scope::resolve(key.paths(), &patterns, &rows);
+        let resolved = scope::resolve(key.paths(), &patterns, &rows, self.source_dir.as_deref());
         self.scope_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
