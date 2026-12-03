@@ -23,6 +23,7 @@ mod retrieve;
 mod scope;
 mod signature;
 mod statistics;
+pub mod walk;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};

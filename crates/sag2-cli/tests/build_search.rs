@@ -694,3 +694,76 @@ fn build_with_swap_round_trips_and_replaces_the_previous_index() {
         stdout(&fresh)
     );
 }
+
+/// `--walk-policy` is the opt-in directory selector: without it a directory
+/// input keeps every entry (as before); with it hidden directories, ignore
+/// rules and the extension allow-list decide the corpus.  A JSONL input is
+/// refused because it has no tree to walk.
+#[test]
+fn walk_policy_filters_a_directory_input_and_refuses_a_jsonl_one() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let tree = directory.path().join("documents");
+    fs::create_dir_all(tree.join(".hidden")).expect("hidden directory");
+    fs::write(tree.join("keep.md"), "The harbour is quiet.\n").expect("keep");
+    fs::write(tree.join("notes.txt"), "Notes are dropped.\n").expect("notes");
+    fs::write(tree.join(".hidden/inside.md"), "Hidden text.\n").expect("hidden file");
+    fs::write(tree.join(".gitignore"), "notes.txt\n").expect("gitignore");
+    let input = tree.to_str().expect("tree path");
+
+    let default = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        directory
+            .path()
+            .join("default.sqlite")
+            .to_str()
+            .expect("index path"),
+    ]);
+    assert_eq!(default.status.code(), Some(0), "{}", stderr(&default));
+    assert!(
+        stdout(&default).contains("documents:   4"),
+        "the default walker keeps every entry:\n{}",
+        stdout(&default)
+    );
+
+    let policed = run(&[
+        "build",
+        "--input",
+        input,
+        "--output",
+        directory
+            .path()
+            .join("policed.sqlite")
+            .to_str()
+            .expect("index path"),
+        "--walk-policy",
+    ]);
+    assert_eq!(policed.status.code(), Some(0), "{}", stderr(&policed));
+    assert!(
+        stdout(&policed).contains("documents:   1"),
+        "the policy keeps only keep.md:\n{}",
+        stdout(&policed)
+    );
+
+    let corpus = write_corpus(directory.path());
+    let refused = run(&[
+        "build",
+        "--input",
+        &corpus,
+        "--output",
+        directory
+            .path()
+            .join("refused.sqlite")
+            .to_str()
+            .expect("index path"),
+        "--walk-policy",
+    ]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(
+        stderr(&refused).contains("--walk-policy needs a directory --input"),
+        "{}",
+        stderr(&refused)
+    );
+}
