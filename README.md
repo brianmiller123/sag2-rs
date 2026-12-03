@@ -419,7 +419,7 @@ three integration modes:
 ```sh
 sag2-cli build --input <jsonl|dir> --output <index> \
                [--profile sag2-zh-v1|multilingual-v1-<lang>] [--dict-dir <path>] [--chunk-chars <n>] \
-               [--index-workers <n>] [--force]
+               [--index-workers <n>] [--force] [--swap]
 sag2-cli search --index <path> --query <text> \
                 [--query-mode lexical|phrase3] [--judge oracle] [--limit <n>] [--dict-dir <path>] \
                 [--source-dir <dir>]
@@ -476,7 +476,21 @@ is *rebuilt* rather than refused: it is this build's data, and the rebuild
 recreates every table.  A refused file is left byte for byte untouched, because
 creating the index there would add the sag2 tables to the user's file and
 replace a same-shaped `metadata` row.  `--force` accepts that deliberately (also
-on `sag2-bench build`).  `search` opens the
+on `sag2-bench build`).  `--swap` builds the index at a
+`.<name>.tmp-<pid>-<n>` sibling and renames it over `--output` in one
+`rename(2)`, so the destination is never mid-write: a reader that already has
+the index open keeps its old inode and keeps serving the previous corpus (the
+in-place rebuild would refuse it with `IndexReplaced` instead), and a reader
+that opens afterwards sees the new corpus.  A failed or cancelled build leaves
+the old index byte for byte intact and removes the temporary best-effort; a
+process killed mid-build may leave the named temporary behind, which holds
+only a copy and is safe to delete.  A destination whose journal is already hot
+is recovered by the in-place path (only a write-capable open can roll the
+journal back).  Replacing a file other processes hold open is POSIX-only; on
+Windows the rename fails with the old index left in place.  The rename replaces
+the directory entry itself, so a symlinked `--output` becomes the regular
+artifact instead of being written through as the in-place build does.
+`search` opens the
 index **as the profile it records** and tokenises the query with that same
 pipeline.  `--limit` is accepted up to `i64::MAX`: SQLite binds a signed 64-bit
 `LIMIT`, and a larger value would wrap negative ("no limit"), so it is a usage

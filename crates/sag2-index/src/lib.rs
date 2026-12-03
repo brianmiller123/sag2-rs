@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::retrieve::RankRequest;
 
 pub use build::{
-    build_with, BuildControl, BuildError, BuildHandle, BuildProgress, BuildStage, Document,
-    DocumentIdx, INSERT_CHUNK_PATH,
+    build_swap, build_swap_with, build_with, BuildControl, BuildError, BuildHandle, BuildProgress,
+    BuildStage, Document, DocumentIdx, INSERT_CHUNK_PATH,
 };
 pub use expand::{
     ExpansionError, ExpansionHit, ExpansionKind, ExpansionQuery, ExpansionTerm, Seed, Selected,

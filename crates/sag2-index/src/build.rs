@@ -10,8 +10,10 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -24,7 +26,8 @@ use sag2_json::{compact_json, Object, Value};
 use sha2::{Digest, Sha256};
 
 use crate::open::{
-    refuse_wal, wal_beside_message, wal_mode_message, IndexOptions, RuntimeVersions,
+    hot_journal_beside, refuse_wal, wal_beside_message, wal_mode_message, IndexOptions,
+    RuntimeVersions,
 };
 use crate::signature::signature;
 use crate::statistics::Statistics;
@@ -129,6 +132,15 @@ pub enum BuildError {
     /// The caller's [`BuildHandle`] cancelled the build at a checkpoint, so
     /// the transaction rolled back and the target keeps its previous contents.
     Cancelled,
+    /// A [`build_swap`] completion failed while installing the built artifact
+    /// over its destination; the destination keeps its previous contents.
+    Swap {
+        /// The destination the build could not replace.
+        path: PathBuf,
+        /// The underlying I/O error (`rename(2)`, or a target that is not a
+        /// file name).
+        error: std::io::Error,
+    },
 }
 impl std::fmt::Display for BuildError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -157,6 +169,9 @@ impl std::fmt::Display for BuildError {
                 write!(formatter, "{}", wal_mode_message(path))
             }
             BuildError::Cancelled => write!(formatter, "build cancelled"),
+            BuildError::Swap { path, error } => {
+                write!(formatter, "cannot swap {}: {error}", path.display())
+            }
         }
     }
 }
@@ -693,6 +708,191 @@ pub fn build_with(
     // P-8: the caller takes these statistics directly; `CorpusIndex::open` no
     // longer parses back the JSON row it just wrote.
     Ok(statistics)
+}
+
+/// `build` into a temporary sibling that is then renamed over `path`.
+///
+/// The default `build` rewrites the destination in place, so the destination
+/// is mid-write for the length of the transaction (a hot rollback journal) and
+/// a read-only open of it is refused.  This entry point instead builds a fresh
+/// artifact at `.<name>.tmp-<pid>-<n>` beside `path` and installs it with one
+/// `rename(2)`, so a concurrent reader never observes a partial destination.
+///
+/// The built artifact is a **fresh build**, not an in-place rebuild: it has
+/// the same bytes a `build` of the same corpus into a new file writes (the
+/// two differ from an in-place rebuild, whose SQLite header counters advance
+/// differently).  The destination's signature, schema and rows are otherwise
+/// the ones `build` produces for the same inputs.
+///
+/// # Old-handle contract
+///
+/// A handle already open on the destination keeps the old inode through its
+/// own file descriptor and therefore keeps serving the old corpus after the
+/// rename.  Its `(PRAGMA data_version, total_changes)` epoch cannot move (the
+/// old inode is not written), so the pool's identity check accepts it: no
+/// [`QueryError::IndexReplaced`](crate::QueryError::IndexReplaced) fires and
+/// the statistics it cached stay valid for the rows it reads.  A handle opened
+/// after the rename sees the new corpus.  This differs from an in-place
+/// rebuild, where a live handle is refused with `IndexReplaced`.
+///
+/// A handle that has not opened its readers yet (the pool a builder returns is
+/// cold) has no descriptor on the old inode: when it first queries, the pool's
+/// one-time identity check compares the statistics it validated against the
+/// file now at the path and refuses with `IndexReplaced` instead of mixing old
+/// statistics with new rows.
+///
+/// # Failure and portability
+///
+/// The destination is never opened for writing: a failed or cancelled build
+/// leaves it byte for byte intact and removes the temporary best-effort.  A
+/// process killed mid-build may leave a `.<name>.tmp-<pid>-<n>` (and its
+/// zero-byte `-journal`) beside the destination; those files are complete or
+/// partial copies, never the destination itself, and are safe to delete.
+///
+/// A destination whose journal is already hot is recovered with the in-place
+/// path instead: SQLite can only roll a hot journal back on a write-capable
+/// open, which a rename cannot do, and replacing the database while leaving
+/// the old journal beside it would make the new pair read as mid-write.
+///
+/// `rename(2)` over a file that other processes hold open is POSIX behaviour
+/// only.  On Windows the rename fails with a sharing violation while a handle
+/// is open, so this function's atomicity across live readers is not portable
+/// there; the failed call returns [`BuildError::Swap`] and the destination is
+/// untouched.
+///
+/// The rename replaces the destination directory entry: a symlinked
+/// destination becomes the regular artifact.  The in-place `build` opens the
+/// path and therefore writes *through* a symlink; this entry point does not
+/// follow it.
+pub fn build_swap(
+    path: &Path,
+    corpus: &[Document<'_>],
+    fingerprint: &str,
+    options: &IndexOptions,
+    versions: &RuntimeVersions,
+    dictionary: Option<&DictionaryAnalysis>,
+) -> Result<Statistics, BuildError> {
+    build_swap_with(
+        path,
+        corpus,
+        fingerprint,
+        options,
+        versions,
+        dictionary,
+        BuildControl {
+            handle: None,
+            progress: &mut |_: BuildProgress| {},
+        },
+    )
+}
+
+/// [`build_swap`] with progress events, pause/resume and cancellation.
+///
+/// The control surface is the one of [`build_with`], applied to the temporary
+/// build: a cancelled run returns [`BuildError::Cancelled`], removes the
+/// temporary and leaves the destination untouched.
+pub fn build_swap_with(
+    path: &Path,
+    corpus: &[Document<'_>],
+    fingerprint: &str,
+    options: &IndexOptions,
+    versions: &RuntimeVersions,
+    dictionary: Option<&DictionaryAnalysis>,
+    control: BuildControl<'_>,
+) -> Result<Statistics, BuildError> {
+    // A hot journal is a database SQLite left mid-write.  Only a
+    // write-capable open can play it back, and the swap's rename cannot; the
+    // in-place build is the recovery path, so it keeps that case.
+    if hot_journal_beside(path).is_some() {
+        return build_with(
+            path,
+            corpus,
+            fingerprint,
+            options,
+            versions,
+            dictionary,
+            control,
+        );
+    }
+    // The destination must not be a WAL pair: `build_with` refuses that for
+    // the temporary, but the temporary has no `-wal`, so the destination is
+    // checked here before anything is built (CVE-2026-119375).
+    refuse_wal(
+        path,
+        |path, wal| BuildError::WalBeside { path, wal },
+        |path| BuildError::WalMode { path },
+    )?;
+    let temporary = swap_temporary_path(path)?;
+    let statistics = match build_with(
+        &temporary,
+        corpus,
+        fingerprint,
+        options,
+        versions,
+        dictionary,
+        control,
+    ) {
+        Ok(statistics) => statistics,
+        Err(error) => {
+            discard_swap(&temporary);
+            return Err(error);
+        }
+    };
+    // The temporary's rollback journal is inert after the committed build
+    // (truncated, never deleted, by `journal_mode=TRUNCATE`), but its name is
+    // tied to the temporary: renaming the database alone would leave it
+    // orphaned.  Its removal is best-effort; a still-named journal beside a
+    // committed database is inert.
+    let _ = fs::remove_file(swap_journal(&temporary));
+    if let Err(error) = fs::rename(&temporary, path) {
+        discard_swap(&temporary);
+        return Err(BuildError::Swap {
+            path: path.to_owned(),
+            error,
+        });
+    }
+    Ok(statistics)
+}
+
+/// The names a swap temporary may take: `.<name>.tmp-<pid>-<n>`.
+///
+/// `n` is a process-wide counter, so one process never reuses a name; a
+/// leftover from a killed process with the same pid is skipped rather than
+/// reused.
+fn swap_temporary_path(destination: &Path) -> Result<PathBuf, BuildError> {
+    static SWAP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let Some(name) = destination.file_name() else {
+        return Err(BuildError::Swap {
+            path: destination.to_owned(),
+            error: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the swap destination has no file name",
+            ),
+        });
+    };
+    loop {
+        let number = SWAP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut temporary = OsString::from(".");
+        temporary.push(name);
+        temporary.push(format!(".tmp-{}-{number}", std::process::id()));
+        let candidate = destination.with_file_name(temporary);
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+}
+
+/// The rollback journal SQLite writes beside `path`.
+fn swap_journal(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push("-journal");
+    PathBuf::from(name)
+}
+
+/// Remove a temporary swap artifact and its journal, best-effort.
+fn discard_swap(temporary: &Path) {
+    let _ = fs::remove_file(temporary);
+    let _ = fs::remove_file(swap_journal(temporary));
 }
 
 /// One row of the corpus iteration `_load_statistics` performs

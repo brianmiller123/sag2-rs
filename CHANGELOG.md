@@ -343,6 +343,21 @@ behaviour, the port's, and the reason.
   `DETERMINISM: MISMATCH` (exit 3); it prints wall clock and peak RSS but gates
   on neither. The crate is `publish = false`: it is a measurement tool, not a
   deliverable (`1c8dee0`).
+- `build_swap`/`build_swap_with`, `CorpusIndex::open_swap` and
+  `sag2-cli build --swap` — an opt-in rebuild that writes a fresh artifact at
+  a `.<name>.tmp-<pid>-<n>` sibling and installs it with one `rename(2)`
+  instead of rewriting the destination inside its own transaction (S6-4,
+  `reviews/2026-12-03-sagwiki-vs-sag2rs/slice-6-index-pipeline.md`). The
+  destination is never mid-write, so a read-only open during the build sees the
+  old index rather than `HotJournal`; an already-open handle keeps its old inode
+  and keeps serving the previous corpus (the epoch cannot move, so no
+  `IndexReplaced` fires — unlike an in-place rebuild), and a new open sees the
+  new corpus. A failed or cancelled build leaves the destination byte-identical
+  and removes the temporary best-effort; a killed process may leave the named
+  temporary behind. A destination with a hot journal is recovered by the
+  in-place path, and `rename` over an open file is POSIX-only (on Windows the
+  swap fails with the old index left in place). The default in-place `build`
+  and its bytes are unchanged.
 - `sag2-cli build --index-workers <n>`, forwarding
   `IndexOptions::index_workers` and refusing values below 1 (`ffdc164`).
 - `sag2-cli search --query-mode lexical|phrase3`; `phrase3` is opt-in
