@@ -93,5 +93,8 @@ No open Critical/Warning.
 
 ## Delivery
 
-Merge-ready branch `feat/sagwiki-borrowings` (98 commits) on top of the audit delivery; `main` untouched;
-no push. Worktrees left clean, no jobs running, machine powered off per the user instruction.
+2026-12-03: accepted on `feat/sagwiki-borrowings` — 99 commits on top of the audit delivery
+`680eece`, local only.
+2026-12-04: fast-forwarded into `main` at the user's request; `main` also carries the 141-commit
+2026-11-24 audit delivery (`680eece`) the branch was built on. Not pushed. All 32 local branches
+are contained in the merged head; feature branches and worktrees are left in place.

@@ -177,3 +177,8 @@ Source: `reviews/2026-12-03-sagwiki-vs-sag2rs/README.md` (A/B register)
 - B14 was found missing by the changelog audit and delivered (`4f63152` + QC5 fixes); B17 is a recorded
   decision (no service requirement); B18 measured and not adopted (51-514 MiB vs 0.03-0.16 ms).
 - Delivery local only, merge-ready branch, no push; all worktrees clean; machine powered off.
+
+## Delivery (2026-12-04)
+- `main` fast-forwarded to `feat/sagwiki-borrowings` at the user's request; the 141-commit audit
+  delivery it was built on comes along. Not pushed.
+- All 32 local branches are contained in the merged head; worktrees left in place.
