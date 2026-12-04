@@ -10,7 +10,7 @@
 //! `--judge` this is BM25 retrieval only; `--judge oracle` runs the full SAG2
 //! loop with the deterministic fixture judge (no network).
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -105,26 +105,26 @@ fn line_columns(
     documents: &mut HashMap<i64, Arc<Vec<char>>>,
     hit: &Hit,
 ) -> Result<(usize, usize), String> {
-    if !documents.contains_key(&hit.document_id) {
-        let characters = match hit.document_text() {
-            Some(text) => text.chars().collect(),
-            None => opened
-                .source_document(hit.document_id)
-                .map_err(|error| {
-                    format!(
-                        "cannot read the source for document {}: {error}",
-                        hit.document_id
-                    )
-                })?
-                .content
-                .chars()
-                .collect(),
-        };
-        documents.insert(hit.document_id, Arc::new(characters));
-    }
-    let characters = documents
-        .get(&hit.document_id)
-        .expect("the document was inserted above");
+    let characters = match documents.entry(hit.document_id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let characters = match hit.document_text() {
+                Some(text) => text.chars().collect(),
+                None => opened
+                    .source_document(hit.document_id)
+                    .map_err(|error| {
+                        format!(
+                            "cannot read the source for document {}: {error}",
+                            hit.document_id
+                        )
+                    })?
+                    .content
+                    .chars()
+                    .collect(),
+            };
+            entry.insert(Arc::new(characters))
+        }
+    };
     Ok(hit.line_column(characters))
 }
 

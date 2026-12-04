@@ -348,16 +348,13 @@ pub fn grep(index: &CorpusIndex, request: &GrepRequest<'_>) -> Result<GrepRespon
         let characters: Vec<char> = document.content.chars().collect();
         let line_starts = line_starts(&characters);
         let mut at = 0_usize;
-        loop {
-            let Some(start) = find_next(
-                &characters,
-                &needle,
-                at,
-                request.case_sensitive,
-                request.word,
-            ) else {
-                break;
-            };
+        while let Some(start) = find_next(
+            &characters,
+            &needle,
+            at,
+            request.case_sensitive,
+            request.word,
+        ) {
             let end = start + needle.len();
             if request.whole_line && !is_whole_line(&characters, &line_starts, start, end) {
                 at = start + 1;

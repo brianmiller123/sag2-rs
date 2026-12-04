@@ -184,7 +184,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             "--skip-invalid" => skip_invalid = true,
             "--chunk-profile" => {
                 let text = options::value(args, &mut index, "--chunk-profile", USAGE)?;
-                chunk_profile = parse_chunk_profile(&text)?;
+                chunk_profile = parse_chunk_profile(text)?;
             }
             "--source-dir" => {
                 source_dir = Some(PathBuf::from(options::value(
@@ -293,7 +293,6 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
         incremental,
         rebuild: RebuildPolicy::OnCorpusChange,
         force,
-        ..IndexOptions::default()
     };
     let (opened, outcome) = if swap {
         CorpusIndex::open_swap(&output, &documents, &corpus.fingerprint, options)

@@ -40,9 +40,9 @@ use crate::py312;
 use crate::retrieve::{
     decode_idfs, pruned_sql, quoted_phrases, rank_rows, run_query, scoped_base_sql,
     scoped_files_page_sql, scoped_files_total_sql, scoped_pruned_sql, sql_limit, top_idf_indices,
-    Hit, Materializer, PruningDecision, QueryError, RankKey, RankRequest, RankedRow, Retrieval,
-    SearchPagination, SourceFile, BASE_SQL, FILES_PAGE_SQL, FILES_TOTAL_SQL, SAG_STATS_SQL,
-    SOURCE_FILE_ROWS_SQL,
+    Hit, Materializer, PruningDecision, QueryBindings, QueryError, RankKey, RankRequest, RankedRow,
+    Retrieval, SearchPagination, SourceFile, BASE_SQL, FILES_PAGE_SQL, FILES_TOTAL_SQL,
+    SAG_STATS_SQL, SOURCE_FILE_ROWS_SQL,
 };
 
 /// `sag2.py:35` `QUERY_WORKERS`.
@@ -733,23 +733,27 @@ impl Reader {
                     run_query(
                         &self.db,
                         scoped_pruned_sql(),
-                        stats,
-                        &query,
-                        excluded_json,
-                        limit,
-                        Some(&subset),
-                        scope_json,
+                        &QueryBindings {
+                            stats,
+                            query: &query,
+                            excluded_json,
+                            limit,
+                            subset: Some(&subset),
+                            scope: scope_json,
+                        },
                     )?
                 } else {
                     run_query(
                         &self.db,
                         &pruned_sql(),
-                        stats,
-                        &query,
-                        excluded_json,
-                        limit,
-                        Some(&subset),
-                        None,
+                        &QueryBindings {
+                            stats,
+                            query: &query,
+                            excluded_json,
+                            limit,
+                            subset: Some(&subset),
+                            scope: None,
+                        },
                     )?
                 };
                 // `sum()` here is the compensated Python 3.12 sum (`sag2.py:514`).
@@ -778,12 +782,14 @@ impl Reader {
             rows: run_query(
                 &self.db,
                 sql,
-                stats,
-                &query,
-                excluded_json,
-                limit,
-                None,
-                scope_json,
+                &QueryBindings {
+                    stats,
+                    query: &query,
+                    excluded_json,
+                    limit,
+                    subset: None,
+                    scope: scope_json,
+                },
             )?,
             pruning,
         })

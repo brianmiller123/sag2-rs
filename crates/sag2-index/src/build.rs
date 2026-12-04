@@ -507,9 +507,11 @@ pub fn build_with(
         path,
         corpus,
         fingerprint,
-        options,
-        versions,
-        dictionary,
+        BuildContext {
+            options,
+            versions,
+            dictionary,
+        },
         control,
         false,
     )
@@ -575,12 +577,20 @@ pub fn build_tolerant_with(
         path,
         corpus,
         fingerprint,
-        options,
-        versions,
-        dictionary,
+        BuildContext {
+            options,
+            versions,
+            dictionary,
+        },
         control,
         true,
     )
+}
+
+struct BuildContext<'a> {
+    options: &'a IndexOptions,
+    versions: &'a RuntimeVersions,
+    dictionary: Option<&'a DictionaryAnalysis>,
 }
 
 /// The shared build body; `tolerate` turns an unreadable `source_dir` input
@@ -589,12 +599,15 @@ fn build_inner(
     path: &Path,
     corpus: &[Document<'_>],
     fingerprint: &str,
-    options: &IndexOptions,
-    versions: &RuntimeVersions,
-    dictionary: Option<&DictionaryAnalysis>,
+    context: BuildContext<'_>,
     control: BuildControl<'_>,
     tolerate: bool,
 ) -> Result<BuildReport, BuildError> {
+    let BuildContext {
+        options,
+        versions,
+        dictionary,
+    } = context;
     if !control.checkpoint() {
         return Err(BuildError::Cancelled);
     }

@@ -89,12 +89,6 @@ where
 }
 
 impl Corpus {
-    /// Load `input` with the default walker: the JSONL form, or every
-    /// directory entry recursively (no filtering).
-    pub fn load(input: &Path) -> Result<Self, String> {
-        Self::load_with(input, None)
-    }
-
     /// Load `input`, optionally selecting a directory input through `policy`.
     ///
     /// `policy` only changes the directory form; the caller refuses it for a
@@ -410,7 +404,7 @@ mod tests {
         let first = tempfile::tempdir().expect("temp dir");
         let documents = first.path().join("documents");
         write_tree(&documents);
-        let corpus = Corpus::load(&documents).expect("the tree loads");
+        let corpus = Corpus::load_with(&documents, None).expect("the tree loads");
 
         // Seven rows, their relative paths in the reference's order.
         let paths: Vec<&str> = corpus.rows.iter().map(path_of).collect();
@@ -431,7 +425,7 @@ mod tests {
             "The detail was edited.\n",
         )
         .expect("rewrite the nested file");
-        let edited = Corpus::load(&documents).expect("the edited tree loads");
+        let edited = Corpus::load_with(&documents, None).expect("the edited tree loads");
         assert_ne!(edited.fingerprint, corpus.fingerprint);
         // ... and a file added under `Guide/nested/` each move it, ...
         fs::write(
@@ -439,13 +433,13 @@ mod tests {
             "Added after the first load.\n",
         )
         .expect("add a nested file");
-        let added = Corpus::load(&documents).expect("the enlarged tree loads");
+        let added = Corpus::load_with(&documents, None).expect("the enlarged tree loads");
         assert_ne!(added.fingerprint, edited.fingerprint);
         // ... and the same tree in another directory keeps it.
         let second = tempfile::tempdir().expect("a second temp dir");
         let elsewhere = second.path().join("documents");
         write_tree(&elsewhere);
-        let same_tree = Corpus::load(&elsewhere).expect("the second tree loads");
+        let same_tree = Corpus::load_with(&elsewhere, None).expect("the second tree loads");
         assert_eq!(same_tree.fingerprint, corpus.fingerprint);
     }
 
@@ -459,7 +453,7 @@ mod tests {
         let documents = temporary.path().join("documents");
         write_tree(&documents);
         symlink("Guide/nested", documents.join("shortcut")).expect("the directory symlink");
-        let corpus = Corpus::load(&documents).expect("the tree with the link loads");
+        let corpus = Corpus::load_with(&documents, None).expect("the tree with the link loads");
 
         // Eight rows: `shortcut` sorts between `a06__latest.txt` and `文档`,
         // and its one file reads the target's bytes.
@@ -498,7 +492,7 @@ mod tests {
         fs::write(documents.join(".hidden/inside.md"), "hidden\n").expect("hidden");
         fs::write(documents.join(".gitignore"), "drop.md\n").expect("gitignore");
 
-        let default = Corpus::load(&documents).expect("the default walk loads");
+        let default = Corpus::load_with(&documents, None).expect("the default walk loads");
         assert_eq!(
             default.rows.iter().map(path_of).collect::<Vec<_>>(),
             [
@@ -521,7 +515,7 @@ mod tests {
         let clean_root = clean.path().join("documents");
         fs::create_dir_all(&clean_root).expect("the clean directory");
         fs::write(clean_root.join("keep.md"), "kept\n").expect("keep");
-        let reference = Corpus::load(&clean_root).expect("the clean tree loads");
+        let reference = Corpus::load_with(&clean_root, None).expect("the clean tree loads");
         assert_eq!(policed.fingerprint, reference.fingerprint);
     }
 
@@ -541,7 +535,7 @@ mod tests {
         fs::write(documents.join("n-bad.md"), [0x00, 0x80]).expect("write n-bad");
         fs::write(documents.join("z-good.md"), "omega\n").expect("write z-good");
 
-        let error = match Corpus::load(&documents) {
+        let error = match Corpus::load_with(&documents, None) {
             Ok(_) => panic!("the default load must fail on the first undecodable file"),
             Err(error) => error,
         };

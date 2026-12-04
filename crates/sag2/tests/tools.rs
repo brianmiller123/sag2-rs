@@ -294,7 +294,7 @@ fn tools_grep_truncates_on_the_character_budget() {
             .map(|m| m.content.chars().count())
             .sum::<usize>()
     );
-    assert_eq!(found.next_offset, Some(0 + found.matches.len()));
+    assert_eq!(found.next_offset, Some(found.matches.len()));
 }
 
 #[test]

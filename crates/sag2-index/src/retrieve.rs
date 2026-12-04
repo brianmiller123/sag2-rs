@@ -665,34 +665,57 @@ pub(crate) fn sql_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX)
 }
 
+/// Positional bindings for [`run_query`].
+pub(crate) struct QueryBindings<'a> {
+    pub(crate) stats: &'a [u8],
+    pub(crate) query: &'a str,
+    pub(crate) excluded_json: &'a str,
+    pub(crate) limit: usize,
+    pub(crate) subset: Option<&'a str>,
+    pub(crate) scope: Option<&'a str>,
+}
+
 /// Run one ranking query and collect `(rowid, score)` in result order.
 ///
-/// `scope` is the scope predicate's parameter: `None` binds SQL `NULL` (the
-/// predicate then admits every row) and is only ever passed with the scoped
-/// statement, never with [`BASE_SQL`].
+/// `bindings.scope` is the scope predicate's parameter: `None` binds SQL
+/// `NULL` (the predicate then admits every row) and is only ever passed with
+/// the scoped statement, never with [`BASE_SQL`].
 pub(crate) fn run_query(
     db: &Connection,
     sql: &str,
-    stats: &[u8],
-    query: &str,
-    excluded_json: &str,
-    limit: usize,
-    subset: Option<&str>,
-    scope: Option<&str>,
+    bindings: &QueryBindings<'_>,
 ) -> Result<Vec<(i64, f64)>, rusqlite::Error> {
-    let limit = sql_limit(limit);
+    let limit = sql_limit(bindings.limit);
     let mut statement = db.prepare_cached(sql)?;
-    let mut rows = match (subset, scope) {
-        (None, None) => statement.query(params![stats, query, excluded_json, limit])?,
-        (None, Some(scope)) => {
-            statement.query(params![stats, query, excluded_json, scope, limit])?
-        }
-        (Some(subset), None) => {
-            statement.query(params![stats, query, excluded_json, subset, limit])?
-        }
-        (Some(subset), Some(scope)) => {
-            statement.query(params![stats, query, excluded_json, subset, scope, limit])?
-        }
+    let mut rows = match (bindings.subset, bindings.scope) {
+        (None, None) => statement.query(params![
+            bindings.stats,
+            bindings.query,
+            bindings.excluded_json,
+            limit
+        ])?,
+        (None, Some(scope)) => statement.query(params![
+            bindings.stats,
+            bindings.query,
+            bindings.excluded_json,
+            scope,
+            limit
+        ])?,
+        (Some(subset), None) => statement.query(params![
+            bindings.stats,
+            bindings.query,
+            bindings.excluded_json,
+            subset,
+            limit
+        ])?,
+        (Some(subset), Some(scope)) => statement.query(params![
+            bindings.stats,
+            bindings.query,
+            bindings.excluded_json,
+            subset,
+            scope,
+            limit
+        ])?,
     };
     let mut ranked = Vec::new();
     while let Some(row) = rows.next()? {

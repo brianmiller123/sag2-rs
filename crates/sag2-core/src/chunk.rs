@@ -526,16 +526,16 @@ fn special_blocks(
             continue;
         }
         if profile.contains(ChunkProfile::TABLES) {
-            if let Some((end_line, header, rows)) = table_at(characters, lines, index) {
+            if let Some(table) = table_at(characters, lines, index) {
                 specials.push(Special::Table {
                     start_line: index,
-                    end_line,
+                    end_line: table.end_line,
                     start: line_start,
-                    end: lines[end_line].1,
-                    header,
-                    rows,
+                    end: lines[table.end_line].1,
+                    header: table.header,
+                    rows: table.rows,
                 });
-                index = end_line + 1;
+                index = table.end_line + 1;
                 continue;
             }
         }
@@ -558,14 +558,16 @@ fn special_blocks(
     specials
 }
 
+struct TableMatch {
+    end_line: usize,
+    header: (usize, usize),
+    rows: Vec<(usize, usize)>,
+}
+
 /// A pipe table starting at `index`: header row, delimiter row, then contiguous
 /// data rows.  Returns the last line, the header span (including the break
 /// before the delimiter) and the data-row spans.
-fn table_at(
-    characters: &[char],
-    lines: &[(usize, usize)],
-    index: usize,
-) -> Option<(usize, (usize, usize), Vec<(usize, usize)>)> {
+fn table_at(characters: &[char], lines: &[(usize, usize)], index: usize) -> Option<TableMatch> {
     if index + 1 >= lines.len() {
         return None;
     }
@@ -586,7 +588,11 @@ fn table_at(
         return None;
     }
     // The header includes the line break up to the delimiter line's start.
-    Some((last, (lines[index].0, lines[index + 1].0), rows))
+    Some(TableMatch {
+        end_line: last,
+        header: (lines[index].0, lines[index + 1].0),
+        rows,
+    })
 }
 
 /// A display formula starting at `index`: `$$...$$`, `\[...\]` or a
@@ -698,12 +704,10 @@ fn trimmed_bounds(characters: &[char], start: usize, end: usize) -> (usize, usiz
 
 /// `characters[at..]` starts with the ASCII/Unicode `text`.
 fn starts_with(characters: &[char], at: usize, text: &str) -> bool {
-    let mut offset = 0_usize;
-    for expected in text.chars() {
+    for (offset, expected) in text.chars().enumerate() {
         if characters.get(at + offset) != Some(&expected) {
             return false;
         }
-        offset += 1;
     }
     true
 }
@@ -1277,15 +1281,13 @@ fn is_resource_end(character: char) -> bool {
 }
 
 fn starts_with_ascii_case(characters: &[char], at: usize, text: &str) -> bool {
-    let mut offset = 0_usize;
-    for expected in text.chars() {
+    for (offset, expected) in text.chars().enumerate() {
         let Some(&actual) = characters.get(at + offset) else {
             return false;
         };
-        if actual.to_ascii_lowercase() != expected.to_ascii_lowercase() {
+        if !actual.eq_ignore_ascii_case(&expected) {
             return false;
         }
-        offset += 1;
     }
     true
 }

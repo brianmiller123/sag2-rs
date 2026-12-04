@@ -124,7 +124,7 @@ pub fn run(args: &[String]) -> Result<ExitCode, String> {
             }
             "--chunk-profile" => {
                 let text = options::value(args, &mut position, "--chunk-profile", USAGE)?;
-                chunk_profile = Some(crate::build::parse_chunk_profile(&text)?);
+                chunk_profile = Some(crate::build::parse_chunk_profile(text)?);
             }
             flag => return Err(format!("unknown argument {flag}\n{USAGE}")),
         }
