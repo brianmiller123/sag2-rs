@@ -373,16 +373,52 @@ mod tests {
         assert!(empty.query.is_empty());
     }
 
-    /// The packaged skill is agent-facing documentation of this contract: every
-    /// flag its parameter reference names must be one the commands' usage
-    /// lists, so an interface change cannot leave the skill describing a flag
-    /// that no longer exists.
-    #[test]
-    fn the_packaged_skill_documents_flags_the_cli_has() {
-        const PARAMETERS: &str = include_str!("../../../skills/sag2/references/parameters.md");
-        let usage = format!("{}\n{}", crate::build::USAGE, crate::search::USAGE);
+    /// Loads `skills/sag2/references/parameters.md` from the workspace root
+    /// when `manifest_dir` is the monorepo's `crates/sag2-cli` checkout.
+    ///
+    /// Returns `Ok(None)` when the monorepo marker is absent (such as an
+    /// unpacked `.crate` archive, which does not ship `skills/`), and `Err`
+    /// when the marker is present but the reference file is missing.
+    fn packaged_skill_parameters(manifest_dir: &Path) -> Result<Option<String>, String> {
+        let Some(workspace_root) = manifest_dir
+            .file_name()
+            .filter(|name| *name == "sag2-cli")
+            .and_then(|_| manifest_dir.parent())
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "crates"))
+            .and_then(Path::parent)
+        else {
+            return Ok(None);
+        };
+        let Ok(workspace_manifest) = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
+        else {
+            return Ok(None);
+        };
+        if !workspace_manifest.contains("[workspace]")
+            || !workspace_manifest.contains("\"crates/sag2-cli\"")
+        {
+            return Ok(None);
+        }
+        let parameters = workspace_root
+            .join("skills")
+            .join("sag2")
+            .join("references")
+            .join("parameters.md");
+        std::fs::read_to_string(&parameters)
+            .map(Some)
+            .map_err(|error| format!("failed to read {}: {error}", parameters.display()))
+    }
+
+    /// Checks every `--flag` named in `skills/sag2/references/parameters.md`
+    /// against `usage` when running inside the monorepo checkout.
+    ///
+    /// Returns `Ok(false)` when `manifest_dir` has no monorepo marker
+    /// (pass-through for a packaged crate) and `Ok(true)` once checked.
+    fn check_packaged_skill_flags(manifest_dir: &Path, usage: &str) -> Result<bool, String> {
+        let Some(parameters) = packaged_skill_parameters(manifest_dir)? else {
+            return Ok(false);
+        };
         let mut unknown = Vec::new();
-        for token in PARAMETERS.split_whitespace() {
+        for token in parameters.split_whitespace() {
             let flag = token.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
             let named = flag
                 .strip_prefix("--")
@@ -391,9 +427,52 @@ mod tests {
                 unknown.push(flag);
             }
         }
-        assert!(
-            unknown.is_empty(),
-            "skills/sag2/references/parameters.md names flags the CLI usage does not: {unknown:?}"
+        if unknown.is_empty() {
+            Ok(true)
+        } else {
+            Err(format!(
+                "skills/sag2/references/parameters.md names flags the CLI usage does not: {unknown:?}"
+            ))
+        }
+    }
+
+    /// The packaged skill is agent-facing documentation of this contract: every
+    /// flag its parameter reference names must be one the commands' usage
+    /// lists, so an interface change cannot leave the skill describing a flag
+    /// that no longer exists.
+    #[test]
+    fn the_packaged_skill_documents_flags_the_cli_has() {
+        let usage = format!("{}\n{}", crate::build::USAGE, crate::search::USAGE);
+        if let Err(message) =
+            check_packaged_skill_flags(Path::new(env!("CARGO_MANIFEST_DIR")), &usage)
+        {
+            panic!("{message}");
+        }
+    }
+
+    /// Outside the monorepo (an unpacked `.crate` has neither the workspace
+    /// manifest nor `skills/`), the skill flag guard passes through instead of
+    /// failing to compile or panicking. Inside a checkout carrying the
+    /// workspace marker, a missing skill file still fails.
+    #[test]
+    fn the_skill_flag_guard_passes_through_without_the_monorepo_marker() {
+        let unpacked = tempfile::tempdir().expect("temp dir for unpacked crate");
+        assert_eq!(
+            check_packaged_skill_flags(unpacked.path(), USAGE),
+            Ok(false),
+            "an unpacked crate without a workspace root or skills/ must pass through"
         );
+
+        let checkout = tempfile::tempdir().expect("temp dir for monorepo checkout");
+        let crate_dir = checkout.path().join("crates").join("sag2-cli");
+        std::fs::create_dir_all(&crate_dir).expect("create crates/sag2-cli");
+        std::fs::write(
+            checkout.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/sag2-cli\"]\n",
+        )
+        .expect("write workspace manifest");
+        let error = check_packaged_skill_flags(&crate_dir, USAGE)
+            .expect_err("a monorepo checkout missing parameters.md must fail");
+        assert!(error.contains("parameters.md"), "unexpected error: {error}");
     }
 }
