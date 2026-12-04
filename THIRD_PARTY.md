@@ -166,7 +166,7 @@ The licence is the expression the crate's manifest declares.
 | phf_codegen | 0.11.3 | MIT | crates.io | https://github.com/rust-phf/rust-phf |
 | phf_generator | 0.11.3 | MIT | crates.io | https://github.com/rust-phf/rust-phf |
 | phf_shared | 0.11.3 | MIT | crates.io | https://github.com/rust-phf/rust-phf |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | crates.io | https://github.com/taiki-e/pin-project-lite |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | crates.io | https://github.com/taiki-e/pin-project-lite |
 | pkg-config | 0.3.34 | MIT OR Apache-2.0 | crates.io | https://github.com/rust-lang/pkg-config-rs |
 | potential_utf | 0.1.6 | Unicode-3.0 | crates.io | https://github.com/unicode-org/icu4x |
 | proc-macro-error-attr3 | 3.1.1 | MIT OR Apache-2.0 | crates.io | https://github.com/gamma0987/proc-macro-error3 |
@@ -215,7 +215,9 @@ The licence is the expression the crate's manifest declares.
 | sag2-index | 0.2.0 | MIT | path | this repository |
 | sag2-json | 0.2.0 | MIT | path | this repository |
 | sag2-linktest | 0.2.0 | MIT | path | this repository |
+| sag2-mcp | 0.2.0 | MIT | path | this repository |
 | sag2-rank-sys | 0.2.0 | MIT | path | this repository |
+| sag2-server | 0.2.0 | MIT | path | this repository |
 | sag2-unicode-tool | 0.2.0 | MIT | path | this repository |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | crates.io | https://github.com/bluss/scopeguard |
 | serde | 1.0.229 | MIT OR Apache-2.0 | crates.io | https://github.com/serde-rs/serde |

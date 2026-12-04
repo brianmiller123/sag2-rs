@@ -339,6 +339,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   trimmed on every exit (`932c478`, `374bd6f`); the test that restated two constants is gone
   (`57b3f8e`); every code suffix and code file name is proven to reach the code branch
   (`c71075f`) (`#fix-015 #fix-024 #fix-017`).
+- Bumped `pin-project-lite` from yanked `0.2.17` (`6dab6e8`) to `0.2.19` in `Cargo.lock` and refreshed `THIRD_PARTY.md` (`#ci-lints`).
 
 ### Reference divergences
 
