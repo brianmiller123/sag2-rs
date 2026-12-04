@@ -30,7 +30,7 @@ httpdate = "1"
 # The reference's warning before every retry (`sag2.py:810-813`).
 log = "0.4"
 # The journal key: `sha256(compact_json([endpoint, payload]))` (`model_api.py:48`).
-sha2 = "0.10"
+sha2 = "0.11"
 
 # The async entry points, for the test of a search abandoned over the real
 # transport (`tests/cancel.rs`); a dev-dependency changes no other build.
