@@ -16,6 +16,8 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-04
+
 ### Added
 
 - Judge round concurrency and deadlines: `BatchedJudge::with_concurrency(n)` holds at most
