@@ -934,7 +934,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "acdfde95c0360c7214c7f97cbd52f293c41da5c7f215979b065b2b41772d199f"
 dependencies = [
  "anyhow",
- "lindera-dictionary",
+ "lindera-dictionary 6.2.0",
  "log",
  "percent-encoding",
  "serde",
@@ -961,6 +961,32 @@ dependencies = [
  "log",
  "memchr",
  "memmap2",
+ "once_cell",
+ "rayon",
+ "rkyv",
+ "serde",
+ "serde_json",
+ "strum",
+ "strum_macros",
+ "thiserror",
+]
+
+[[package]]
+name = "lindera-dictionary"
+version = "7.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a505efad6f87483c7a0ffaa5409b5260b4614ec5527e65e0b700eb2cfa94d659"
+dependencies = [
+ "anyhow",
+ "byteorder",
+ "crawdad",
+ "csv",
+ "daachorse",
+ "encoding_rs",
+ "encoding_rs_io",
+ "glob",
+ "log",
+ "memchr",
  "once_cell",
  "rayon",
  "rkyv",
@@ -1653,7 +1679,7 @@ version = "0.3.0"
 dependencies = [
  "jieba-rs",
  "lindera",
- "lindera-dictionary",
+ "lindera-dictionary 7.2.0",
  "nlpo3",
  "sha2",
  "tempfile",
@@ -1680,7 +1706,7 @@ name = "sag2-index"
 version = "0.3.0"
 dependencies = [
  "glob",
- "lindera-dictionary",
+ "lindera-dictionary 7.2.0",
  "rusqlite",
  "sag2-core",
  "sag2-json",
