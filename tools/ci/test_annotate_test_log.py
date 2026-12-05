@@ -220,6 +220,42 @@ class AnnotatorTest(unittest.TestCase):
             ],
         )
 
+    def test_a_long_running_line_names_the_hung_test(self) -> None:
+        # The harness writes `test <name> has been running for over 60 seconds`
+        # on its own line; the test itself never printed a result line.
+        capture = "\n".join(
+            [
+                f"     Running unittests src/lib.rs ({CORE})",
+                "",
+                "running 2 tests",
+                "test core::chunk::quick_alpha ... ok",
+                "test core::chunk::hangs has been running for over 60 seconds",
+            ]
+        )
+        self.assertEqual(
+            self.annotations(capture),
+            ["::error::sag2_core: core::chunk::hangs — never finished"],
+        )
+
+    def test_a_long_running_line_then_its_result_is_not_unfinished(self) -> None:
+        capture = "\n".join(
+            [
+                f"     Running unittests src/lib.rs ({CORE})",
+                "",
+                "running 1 test",
+                "test core::chunk::slow has been running for over 60 seconds",
+                "test core::chunk::slow ... ok",
+                "",
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                "0 filtered out; finished in 61.00s",
+                "",
+            ]
+        )
+        code, output = self.annotate(capture)
+        self.assertEqual(code, 0)
+        self.assertIn("never finished: 0", output)
+        self.assertEqual(self.annotations(capture), [])
+
     def test_a_process_death_line_is_reported(self) -> None:
         cause = (
             f"  process didn't exit successfully: `{CORE} deep` "

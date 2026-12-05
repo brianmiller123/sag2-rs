@@ -33,6 +33,15 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   Unicode 13.0.0 database the job's interpreter needs.  `ci_check.py`'s `EXPECTED_PYTHON` stays
   the golden's recorded exporter, 3.10.18 (`1111228`).
 
+### Fixed
+
+- `sag2-rank-sys`'s build script invokes the archiver with its own toolchain's syntax and names
+  the archive for it: GNU `ar` and `llvm-ar` take `crs <archive> <objects>`, MSVC's `lib.exe`
+  `/NOLOGO /OUT:<archive> <objects>`, and the MSVC archive is `sag_rank.lib` where the GNU ones
+  are `libsag_rank.a`.  The GNU invocation it always passed made every Windows build fail in the
+  archiver (`LNK1181`, the build script's `exit code: 1181`), so nothing downstream of the crate —
+  and no Windows test — had ever built (`a345d78`).
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

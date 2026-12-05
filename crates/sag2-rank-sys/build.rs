@@ -50,9 +50,14 @@ fn main() {
 
     let objects = build.compile_intermediates();
 
-    let archive = out_dir.join("libsag_rank.a");
-    let _ = std::fs::remove_file(&archive);
-    let status = build
+    // The archiver is `ar` (or `llvm-ar`) on the GNU-like toolchains and
+    // `lib.exe` on MSVC.  GNU `ar` takes its command as `crs <archive>
+    // <objects>`; MSVC's `lib.exe` has no such command word, reads `crs` as an
+    // input file and fails with LNK1181 (a build script that always passed
+    // `crs` never built on Windows).  The invocation and the archive's name
+    // follow the archiver: MSVC resolves `sag_rank.lib` from
+    // `-l static=sag_rank`, the GNU toolchains `libsag_rank.a`.
+    let mut archiver = build
         .try_get_archiver()
         .expect("no archiver available for the sag_rank static archive")
         .arg("crs")

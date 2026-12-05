@@ -28,10 +28,12 @@ Reported, in this order:
   start of a line, outside what a failing test captured — each with up to three
   following lines;
 * the tests that never finished, each with its section's label: every
-  `test <name> ... ` with no result, and where a section ends without its
-  `test result:` line, the tests of its `running N tests` that printed no line
-  at all (unless it runs with `--test-threads=1`, the harness prints a test's
-  line only when the test ends, so a hung test leaves no name behind);
+  `test <name> ... ` with no result, `test <name> has been running for over N
+  seconds` (the harness reports a test that outlived its minute), and where a
+  section ends without its `test result:` line, the tests of its
+  `running N tests` that printed no line at all (unless it runs with
+  `--test-threads=1`, the harness prints a test's line only when the test ends,
+  so a hung test may leave no name behind);
 * the lines that show a process died rather than failed: a signal, a `SIG…`
   name, `exit code`, `STATUS_…`, a `0x…` status, `os error`, a stack overflow,
   an access violation, out of memory, `killed`, `terminated`;
@@ -71,6 +73,7 @@ DOC_TESTS = re.compile(r"^\s*Doc-tests (\S+)\s*$")
 RUNNING_COUNT = re.compile(r"^running (\d+) tests?\b")
 RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored")
 TEST = re.compile(r"^test (.+?) \.\.\. ?(.*)$")
+LONG_RUNNING = re.compile(r"^test (.+?) has been running for over \d+ seconds$")
 STDOUT_BLOCK = re.compile(r"^---- (.+) stdout ----$")
 PANIC = re.compile(r"panicked at (.+?):(\d+):(\d+):")
 BOILERPLATE = re.compile(r"^\s*(note: run with `RUST_BACKTRACE|stack backtrace:)")
@@ -241,17 +244,24 @@ def parse_section(label: str, lines: list[str]) -> Section:
         if captured[index]:
             continue
         count, result, test = RUNNING_COUNT.match(line), RESULT.match(line), TEST.match(line)
+        long_running = LONG_RUNNING.match(line)
         if count:
             declared = int(count.group(1))
         elif result:
             results = (int(result.group(2)), int(result.group(3)), int(result.group(4)))
             finished = True
+        elif long_running:
+            # The harness reports a test that outlives its one-minute patience
+            # on a line of its own; a test that hangs has no other line left.
+            unfinished.append(long_running.group(1))
         elif test:
             verdict = outcome(test.group(2))
             if verdict == "FAILED":
                 failed.append(test.group(1))
             if verdict in ("ok", "FAILED", "ignored"):
                 printed += 1
+                if test.group(1) in unfinished:
+                    unfinished.remove(test.group(1))
             else:
                 unfinished.append(test.group(1))
     return Section(
