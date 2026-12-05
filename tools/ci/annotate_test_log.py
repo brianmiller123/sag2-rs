@@ -36,8 +36,8 @@ Reported, in this order:
   name, `exit code`, `STATUS_…`, a `0x…` status, `os error`, a stack overflow,
   an access violation, out of memory, `killed`, `terminated`;
 * each failed test as `<label>: <test> — <location>: <message>`: the location
-  is the `panicked at <file>:<line>:<column>:` site and the message up to three
-  non-empty lines after it, 300 characters at most.
+  is the `panicked at <file>:<line>:<column>:` site and the message up to six
+  non-empty lines after it, 600 characters at most.
 
 The human line counts the test binaries (the sections), the passed, failed and
 ignored of their `test result:` lines, the tests that never finished, and the
@@ -60,8 +60,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 ERROR_CONTEXT = 3  # the lines reported after cargo's or rustc's error line
-MESSAGE_LINES = 3  # the non-empty lines reported after a panic site
-MESSAGE_CHARS = 300  # a failed test's message, before the label and the site
+MESSAGE_LINES = 6  # the non-empty lines reported after a panic site
+MESSAGE_CHARS = 600  # a failed test's message, before the label and the site
 MAX_MESSAGES = 10  # of each kind, errors then warnings
 MAX_CHARS = 3500  # an encoded message, after `%25` and `%0A`
 
@@ -73,6 +73,7 @@ RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ig
 TEST = re.compile(r"^test (.+?) \.\.\. ?(.*)$")
 STDOUT_BLOCK = re.compile(r"^---- (.+) stdout ----$")
 PANIC = re.compile(r"panicked at (.+?):(\d+):(\d+):")
+BOILERPLATE = re.compile(r"^\s*(note: run with `RUST_BACKTRACE|stack backtrace:)")
 ERROR_LINE = re.compile(r"^error(?::|\[[^\]]+\]:|$)")
 DEATH = re.compile(
     r"\bsignal:?\s*\d+"  # cargo: `(signal: 6, SIGABRT: process abort signal)`
@@ -187,8 +188,9 @@ def cut(text: str, limit: int) -> str:
 
 def failure_message(lines: list[str]) -> tuple[str, str]:
     """A failed test's `(location, message)` from its captured output: the
-    `panicked at <file>:<line>:<column>:` site and up to three non-empty lines
-    after it, or the first such lines when nothing panicked there."""
+    `panicked at <file>:<line>:<column>:` site and up to six non-empty lines
+    after it, the harness's backtrace note left out, or the first such lines
+    when nothing panicked there."""
     start = 0
     location = ""
     for index, line in enumerate(lines):
@@ -197,7 +199,11 @@ def failure_message(lines: list[str]) -> tuple[str, str]:
             location = f"{panic.group(1)}:{panic.group(2)}:{panic.group(3)}"
             start = index + 1
             break
-    kept = [line for line in lines[start:] if line.strip()][:MESSAGE_LINES]
+    kept = [
+        line
+        for line in lines[start:]
+        if line.strip() and not BOILERPLATE.match(line)
+    ][:MESSAGE_LINES]
     return location, cut("\n".join(kept), MESSAGE_CHARS)
 
 

@@ -375,26 +375,29 @@ class AnnotatorTest(unittest.TestCase):
             [
                 CARGO_ERROR,
                 "::error::sag2_json: tests::reports_a_mismatched_sum — src/lib.rs:15:9: "
-                "naïve café%0A50%25 of the cases%0Anote: run with `RUST_BACKTRACE=1` "
-                "environment variable to display a backtrace",
+                "naïve café%0A50%25 of the cases",
             ],
         )
 
-    def test_a_message_keeps_three_non_empty_lines_and_300_characters(self) -> None:
-        # Six non-empty lines after the panic site: three are kept, and the
-        # third only up to the message's 300 characters, the last of which
-        # marks the cut.  Two lines and two line breaks come first.
-        line = "assertion failed: " + "x" * 120
-        capture = failing().replace(PANIC_MESSAGE, "".join(f"{line}\n" for _ in range(6)))
-        third = line[: 300 - 1 - 2 * (len(line) + 1)]
+    def test_a_message_keeps_six_non_empty_lines_and_600_characters(self) -> None:
+        # Six non-empty lines after the panic site are kept and a seventh is
+        # not: a Rust assert's failed `assert_eq!` puts the interesting field
+        # four or five lines into its Debug dump.
+        lines = [f"assertion failed: line {number}" for number in range(7)]
+        capture = failing().replace(PANIC_MESSAGE, "\n".join(lines))
         self.assertEqual(
             self.annotations(capture),
             [
                 CARGO_ERROR,
-                "::error::sag2_json: tests::reports_a_mismatched_sum — src/lib.rs:15:9: "
-                f"{line}%0A{line}%0A{third}…",
+                "::error::sag2_json: tests::reports_a_mismatched_sum — "
+                "src/lib.rs:15:9: " + "%0A".join(lines[:6]),
             ],
         )
+        # A message cut at 600 characters marks the cut with an ellipsis.
+        capture = failing().replace(PANIC_MESSAGE, "assertion failed: " + "x" * 2000)
+        command = self.annotations(capture)[1]
+        self.assertEqual(len(command.split("src/lib.rs:15:9: ")[1]), 600)
+        self.assertTrue(command.endswith("…"))
 
     def test_an_undecodable_byte_is_replaced(self) -> None:
         capture = failing().encode("utf-8").replace(b"expected sum", b"expected\xffsum")
