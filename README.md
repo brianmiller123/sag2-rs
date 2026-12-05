@@ -716,7 +716,7 @@ the commit `golden/manifest.json` records, into the sibling `SAG-Benchmark`),
 `bench-determinism`, which rebuilds the synthetic 2000×400 corpus three times and compares the
 deterministic rows against `crates/sag2-bench/golden/synthetic-2000.tsv` through
 `tools/ci/compare_bench.py`, `differential-golden` (the Python suites and the two golden
-comparisons, under CPython 3.10.18), and `supply-chain`, which runs `cargo deny --locked check
+comparisons, under CPython 3.10.22), and `supply-chain`, which runs `cargo deny --locked check
 advisories licenses sources` against `deny.toml` and then `python3 tools/ci/third_party.py
 --check`.  Every job but `msrv` builds with Rust 1.100.0, every `uses:` is pinned to a commit
 SHA whose comment names its ref, and the workflow's token is read-only (`permissions:

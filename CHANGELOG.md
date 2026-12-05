@@ -16,6 +16,13 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ## [Unreleased]
 
+### Changed
+
+- The `differential-golden` job pins CPython 3.10.22 instead of 3.10.18: 3.10.18 has no build for
+  Ubuntu 26.04, where `ubuntu-latest` now points, and every CPython 3.10 release carries the
+  Unicode 13.0.0 database the job's interpreter needs.  `ci_check.py`'s `EXPECTED_PYTHON` stays
+  the golden's recorded exporter, 3.10.18 (`1111228`).
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

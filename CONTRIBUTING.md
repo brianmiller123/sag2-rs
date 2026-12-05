@@ -17,8 +17,9 @@ sections and collects the exact commands.
   the MSRV is a certification change. The installed MSRV toolchain is named `1.88` — never
   `+1.88.0`, which makes rustup install a second toolchain.
 - **Python**, for the differential checker, the comparators and the exporter only: the
-  `differential-golden` job pins CPython 3.10.18, and the exporter refuses an interpreter below
-  CPython 3.12. No gate runs Python: the `gates A-D` job installs none.
+  `differential-golden` job pins CPython 3.10.22 — a 3.10 like the certification host's 3.10.18,
+  which has no build for the runner's Ubuntu 26.04 — and the exporter refuses an interpreter
+  below CPython 3.12. No gate runs Python: the `gates A-D` job installs none.
 
 ## Setup
 
@@ -160,7 +161,7 @@ instruments have suites that need no build and no reference:
 ## The exporter's test
 
 `tools/test_export_golden_journal.py` is the exporter's test (`tools/export_golden.py`'s journal
-functions). No CI job runs it — the workflow's Python is 3.10.18 and the exporter needs CPython
+functions). No CI job runs it — the workflow's Python is 3.10.22 and the exporter needs CPython
 3.12 — so run it before a pull request that touches the exporter:
 
 ```sh

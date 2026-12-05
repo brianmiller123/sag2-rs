@@ -266,13 +266,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: '1.100.0'
-      # CPython 3.10.18 carries Unicode 13.0.0: the interpreter whose
-      # str.isalnum() tables decided the golden's classes.  ci_check.py pins
-      # both versions in EXPECTED_PYTHON and EXPECTED_UNICODE, so the job runs
-      # on that interpreter, not on the one the runner image happens to ship.
+      # The job's interpreter needs the Unicode 13.0.0 database of the golden's
+      # exporter, which every CPython 3.10 release carries.  3.10.18, the one
+      # the golden names, has no build for Ubuntu 26.04, where `ubuntu-latest`
+      # now points, and 3.10.22 is the last 3.10 release.  ci_check.py's
+      # EXPECTED_PYTHON stays the golden's recorded exporter, not the
+      # interpreter running the checker.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.10.18'
+          python-version: '3.10.22'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: build the port entry points (release)
         run: cargo build --release --locked -p sag2-cli -p sag2-bench
