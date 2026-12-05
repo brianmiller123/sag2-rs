@@ -19,10 +19,11 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 ### Added
 
 - The `test` job's `cargo test --workspace --locked` step captures its output and, when the step
-  fails or the job's new 30-minute limit stops it, `tools/ci/annotate_test_log.py` (with its suite
+  fails or its new 30-minute limit stops it, `tools/ci/annotate_test_log.py` (with its suite
   `tools/ci/test_annotate_test_log.py`) republishes what the capture knows as annotations on the
   job: each failing test with its panic site and message, or the tests that never finished.  A job
-  log needs admin rights on the repository, a check's annotations do not; the bound keeps a hung
+  log needs admin rights on the repository, a check's annotations do not; the bound fails the step
+  rather than the job, so the annotations still run, and the job's 35-minute backstop keeps a hung
   test well below GitHub's 360-minute wall (`6dab6e8`).
 
 ### Changed

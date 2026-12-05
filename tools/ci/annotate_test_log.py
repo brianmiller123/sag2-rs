@@ -136,12 +136,17 @@ def label_of(path: str) -> str:
     return re.sub(r"-[0-9a-f]+$", "", name)
 
 
-def split_sections(lines: list[str]) -> list[tuple[str, list[str]]]:
+def split_sections(
+    lines: list[str], captured: list[bool]
+) -> list[tuple[str, list[str]]]:
     """The capture by test binary and doc-test run: `(label, lines)` pairs,
-    the `Running` or `Doc-tests` line included; the prelude is left out."""
+    the `Running` or `Doc-tests` line included; the prelude is left out.  A
+    `Running` line a failing test printed is part of its capture, not a
+    boundary."""
     sections: list[tuple[str, list[str]]] = []
-    for line in lines:
-        running, doc = RUNNING.match(line), DOC_TESTS.match(line)
+    for index, line in enumerate(lines):
+        running = None if captured[index] else RUNNING.match(line)
+        doc = None if captured[index] else DOC_TESTS.match(line)
         if running:
             sections.append((label_of(running.group(1)), []))
         elif doc:
@@ -291,8 +296,10 @@ def failure_entries(section: Section) -> list[str]:
 
 def report(lines: list[str]) -> Report:
     """The human line's numbers and the entries the annotations carry."""
-    sections = [parse_section(label, body) for label, body in split_sections(lines)]
     _, captured = stdout_blocks(lines)
+    sections = [
+        parse_section(label, body) for label, body in split_sections(lines, captured)
+    ]
     errors = error_lines(lines, captured)
     deaths = process_deaths(lines, captured)
     return Report(
@@ -312,7 +319,7 @@ def report(lines: list[str]) -> Report:
 def message(entry: str) -> str:
     """An entry as one message: no line break, no bare `%`, at most `MAX_CHARS`
     characters; a cut entry is shortened to the edge of its last `%XX` escape."""
-    text = entry.replace("%", "%25").replace("\n", "%0A")
+    text = entry.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     if len(text) <= MAX_CHARS:
         return text
     kept = text[: MAX_CHARS - 1]

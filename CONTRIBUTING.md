@@ -69,10 +69,10 @@ cargo +1.100.0 test --locked -p sag2-index --features lindera --test expansion_w
 The `test` job runs the first on Linux, macOS and Windows and the `async` one on Linux only
 (`ci.yml`'s `if: runner.os == 'Linux'`); the `multilingual fixture` job runs the fixture
 `crates/sag2-index/tests/multilingual.rs` and the two lindera targets. The `test` job captures
-its `cargo test` output and, when the step fails or the job's 30-minute limit stops it,
-republishes what the capture knows as annotations on the job — each failing test with its panic
-site and message, or the tests that never finished (`tools/ci/annotate_test_log.py`): a job log
-needs admin rights on the repository, a check's annotations do not.
+its `cargo test` output and, when the step fails or its 30-minute limit stops it, republishes what
+the capture knows as annotations on the job — each failing test with its panic site and message,
+or the tests that never finished (`tools/ci/annotate_test_log.py`): a job log needs admin rights on
+the repository, a check's annotations do not.
 
 ### Format and lint
 

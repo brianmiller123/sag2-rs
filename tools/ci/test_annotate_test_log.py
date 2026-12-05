@@ -470,6 +470,57 @@ class AnnotatorTest(unittest.TestCase):
                           "captured output"],
         )
 
+    def test_a_running_line_a_failing_test_printed_is_not_a_section(self) -> None:
+        # A CLI test that prints cargo-like output used to split the section in
+        # two and replace the panic site with its own first line.
+        nested = f"     Running unittests src/lib.rs ({CORE})"
+        capture = "\n".join(
+            [
+                RUNNING,
+                "",
+                "running 2 tests",
+                "test tests::passes ... ok",
+                "test tests::prints_a_run ... FAILED",
+                "",
+                "failures:",
+                "",
+                "---- tests::prints_a_run stdout ----",
+                "simulating a nested run:",
+                nested,
+                "thread 'tests::prints_a_run' (9) panicked at src/lib.rs:40:9:",
+                "assertion failed: the nested line is output",
+                "",
+                "failures:",
+                "    tests::prints_a_run",
+                "",
+                "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; "
+                "0 filtered out; finished in 0.00s",
+                "",
+                "error: test failed, to rerun pass `--lib`",
+                "",
+            ]
+        )
+        code, output = self.annotate(capture)
+        self.assertEqual(code, 0)
+        self.assertIn("TEST LOG: test binaries: 1, passed: 1, failed: 1", output)
+        self.assertIn(
+            "::error::sag2_json: tests::prints_a_run — src/lib.rs:40:9: "
+            "assertion failed: the nested line is output",
+            output,
+        )
+        self.assertIn(CARGO_ERROR, output)
+
+    def test_a_carriage_return_inside_a_line_is_escaped(self) -> None:
+        capture = failing().replace(
+            PANIC_MESSAGE, "progress 50%\rrestart\rassertion failed"
+        )
+        commands = self.annotations(capture)
+        entry = [command for command in commands if "reports_a_mismatched_sum" in command]
+        self.assertEqual(len(entry), 1)
+        self.assertIn("progress 50%25%0Drestart%0Dassertion failed", entry[0])
+        for command in commands:
+            self.assertNotIn("\r", command)
+
     def test_a_stdout_that_is_not_utf8_still_prints_the_message(self) -> None:
         # The real script as a process, with a one-byte stdout encoding as a
         # Windows pipe has: the message must come out as UTF-8, not as an error.

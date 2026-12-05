@@ -68,9 +68,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # The longest observed step is 138 s with a warm cache; 30 bounds a hung
-    # test well below GitHub's implicit 360-minute wall.
-    timeout-minutes: 30
+    # The step bound fails the step, so the annotations below still run; the job
+    # bound backs it up without letting a hung test reach GitHub's 360-minute wall.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -81,10 +81,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # `bash` on every runner and the capture through `tee`, so the step
       # below reads one shape on Linux, macOS and Windows; `pipefail` keeps
-      # the step's status cargo's.
+      # the step's status cargo's.  The longest observed step is 138 s with a
+      # warm cache; the bound fails this step rather than the job, so a hung
+      # test still leaves its partial capture to the annotations below.
       - name: cargo test --workspace --locked
         id: test
         shell: bash
+        timeout-minutes: 30
         env:
           TEST_LOG: ${{ runner.temp }}/cargo-test.log
         run: |
@@ -101,7 +104,7 @@ jobs:
           TEST_LOG: ${{ runner.temp }}/cargo-test.log
         run: |
           if [ ! -f "$TEST_LOG" ]; then
-            echo "no capture at $TEST_LOG"
+            echo "::warning::no capture at $TEST_LOG"
             exit 0
           fi
           for candidate in python3 python 'py -3'; do
@@ -110,7 +113,7 @@ jobs:
               exit 0
             fi
           done
-          echo "no CPython 3.8 or newer answers python3, python or py -3" >&2
+          echo "::warning::no CPython 3.8 or newer answers python3, python or py -3"
       - name: async feature (linux)
         if: runner.os == 'Linux'
         run: cargo test -p sag2 --features async --locked
