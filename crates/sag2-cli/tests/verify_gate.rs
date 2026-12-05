@@ -7,11 +7,12 @@
 //! the `verify` unit tests and by the committed golden replay.
 //!
 //! The suite builds its goldens with `std::os::unix::fs::symlink` (the
-//! committed golden is 80 MB, and every case needs it), so it is compiled off
-//! Windows; the golden was recorded on the Linux certification host, and the
-//! replay runs where it can.
+//! committed golden is 80 MB, and every case needs it) and drives the real
+//! `verify`, which recomputes the scores the golden recorded under glibc's
+//! `log`; another libm lands one ULP away, so the suite runs where the golden
+//! was recorded and is compiled off Windows.
 
-#![cfg(unix)]
+#![cfg(all(unix, target_os = "linux", target_env = "gnu"))]
 
 use std::fs;
 use std::path::Path;

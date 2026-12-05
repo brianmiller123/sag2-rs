@@ -188,6 +188,36 @@ python3.12 -m unittest discover -s tools -p 'test_*.py'
 Under CPython 3.10 the discovery prints `OK (skipped=1)`: the exporter test skips itself there,
 so a green 3.10 run is not evidence.
 
+## CI
+
+`.github/workflows/ci.yml` runs `fmt`, `clippy`, the supply chain, the feature matrix, `msrv`,
+`gates A-D`, `differential golden`, `bench determinism` and the three-OS `test` matrix (Ubuntu,
+macOS and Windows, `cargo test --workspace --locked`, 30-minute bound).  A failing test is
+reported as a check-run annotation, because a job log needs repository admin rights.
+
+Platform rules, in one place:
+
+- **The golden's score bits belong to the platform that recorded them.** `verify` compares the
+  `bm25_score_bits` the Rust port computes with the golden's, and the golden was exported on a
+  glibc Linux host — the reference's `log`, then the port's, is glibc's.  Another libm lands one
+  ULP away, and the comparator reports a bit difference as a `flip`, which fails a gate.  So the
+  golden replays run on `target_env = "gnu"` Linux: `gates A-D`, `differential golden`, the
+  `verify` unit tests and `verify_gate` take that condition.  `cargo test -p sag2-cli --bin
+  sag2-cli -- verify::` and `--test verify_gate` are the Linux proof; `-- --ignored` opens the
+  unit tests elsewhere to show the flips.
+- **`differential golden` pins CPython 3.10.x.** Every 3.10 release carries Unicode 13.0.0, the
+  database of the golden's exporter, and `tools/differential/ci_check.py`'s `EXPECTED_PYTHON`
+  records the exporter's 3.10.18; the job uses `3.10.22` because `actions/python-versions` has no
+  3.10.18 build for Ubuntu 26.04.  A native macOS or Windows job cannot run the comparison for the
+  same `log` reason as above; a container or a Linux runner is what makes it portable.
+- **Windows compiles what it can run.** The suites that need `std::os::unix::fs::symlink`
+  (`gate_b`'s expansion replay, the walk and dictionary tests) are `cfg(unix)`, so the Windows job
+  builds and runs the rest instead of failing the build; `verify_gate` is narrower (it also needs
+  the recording platform, above), so it compiles nowhere off glibc Linux either.
+- **The Windows archiver is the toolchain's.** `sag2-rank-sys`'s build script calls GNU `ar`,
+  `llvm-ar` or MSVC `lib.exe` with each one's own syntax, and names the archive `libsag_rank.a`
+  or `sag_rank.lib`; MSVC needs the `.lib` name to link.
+
 ## Supply chain
 
 Every dependency change carries its records; the `supply-chain` job checks them with

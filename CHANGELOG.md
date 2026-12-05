@@ -59,7 +59,9 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   `-1.9432647329575299`), and the comparator records any bit difference as a failure.  The four
   carry `#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), ignore = "…")]`; the gates
   run on Linux only and are untouched, the four still run there, and `-- --ignored` runs one on
-  either unix host, where the suite compiles (`b5401cb`).
+  either unix host, where the suite compiles (`b5401cb`).  `verify_gate` drives the same `verify`
+  over the same golden and takes the same condition — the suite runs where the golden was recorded
+  (`c8a1cdee96`).
 
 ## [0.3.0] - 2026-12-05
 
