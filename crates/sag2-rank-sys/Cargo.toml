@@ -10,5 +10,14 @@ readme = "README.md"
 keywords = ["sqlite", "fts5", "bm25", "ffi"]
 categories.workspace = true
 
+[lib]
+# The lib has no tests, and its test harness cannot link: the build script
+# pulls the whole `sag_rank` archive into every target of this package, the
+# archive's objects reference the SQLite API this crate deliberately does not
+# depend on, and MSVC's `link.exe` reports them (LNK1120; GNU ld lets the test
+# binary link with the undefined symbols).  The downstream proof that the
+# archive links against SQLite is the `sag2-linktest` package.
+test = false
+
 [build-dependencies]
 cc = "1.2"

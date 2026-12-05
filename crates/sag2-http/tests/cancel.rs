@@ -18,13 +18,16 @@ use sag2_http::{Cancel, HttpTransport, RequestJournal};
 
 /// Latches once the server has received `requests` requests and `settle` has
 /// passed after that: `cancel` is the channel's [`Cancel::cancel`] or the
-/// handle a transport's [`Transport::canceller`] returns.
+/// handle a transport's [`Transport::canceller`] returns.  Returns the
+/// moment the latch was set: a loaded runner may wake this thread late, and
+/// the tests compare the request's end against the latch, not against the
+/// schedule they hoped for.
 fn cancel_after(
     server: Arc<MockServer>,
     requests: usize,
     settle: Duration,
     cancel: impl Fn() + Send + 'static,
-) -> JoinHandle<()> {
+) -> JoinHandle<Instant> {
     std::thread::spawn(move || {
         wait_for(
             PATIENCE,
@@ -33,7 +36,14 @@ fn cancel_after(
         );
         std::thread::sleep(settle);
         cancel();
+        Instant::now()
     })
+}
+
+/// How long the request kept running after the latch: the cut is this small
+/// however late the cancelling thread itself woke.
+fn after_latch(started: Instant, latched: Instant, elapsed: Duration) -> Duration {
+    elapsed.saturating_sub(latched.saturating_duration_since(started))
 }
 
 /// Yields until `condition` holds; fails the test after `limit`.
@@ -97,15 +107,16 @@ fn a_cancel_during_a_delay_returns_before_the_delay_ends() {
         .expect_err("a cancelled request has no response");
     let elapsed = started.elapsed();
 
-    cancelling.join().expect("the cancelling thread");
+    let latched = cancelling.join().expect("the cancelling thread");
     assert!(matches!(error, JudgeError::Cancelled), "{error:?}");
     assert_eq!(server.requests().len(), 3, "no fourth attempt was sent");
     // The delays after the first two attempts (1 s and 2 s) ran in full; the
     // one after the third (4 s) did not.
     assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
     assert!(
-        elapsed < Duration::from_secs(6),
-        "the delay after the third attempt was not cut: {elapsed:?}"
+        after_latch(started, latched, elapsed) < Duration::from_secs(2),
+        "the delay after the third attempt was not cut: {elapsed:?} elapsed, \
+         {latched:?} the latch"
     );
 }
 
@@ -274,15 +285,16 @@ fn a_canceller_during_a_delay_returns_before_the_delay_ends() {
     let elapsed = started.elapsed();
     judge.end_round();
 
-    cancelling.join().expect("the cancelling thread");
+    let latched = cancelling.join().expect("the cancelling thread");
     assert!(matches!(error, JudgeError::Cancelled), "{error:?}");
     assert_eq!(server.requests().len(), 3, "no fourth attempt was sent");
     // The delays after the first two attempts (1 s and 2 s) ran in full; the
     // one after the third (4 s) did not.
     assert!(elapsed >= Duration::from_secs(3), "{elapsed:?}");
     assert!(
-        elapsed < Duration::from_secs(6),
-        "the delay after the third attempt was not cut: {elapsed:?}"
+        after_latch(started, latched, elapsed) < Duration::from_secs(2),
+        "the delay after the third attempt was not cut: {elapsed:?} elapsed, \
+         {latched:?} the latch"
     );
 }
 
