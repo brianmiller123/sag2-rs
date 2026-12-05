@@ -60,9 +60,28 @@ validate-report` was not run; the CLI is not installed on this machine.
 
 ## Publish
 
-One crate at a time with `cargo publish -p <crate> --locked --registry crates-io` (the machine's cargo
-config replaces crates.io with a mirror, which cannot be uploaded to), waiting for the mirror between
-crates because dependency resolution goes through it:
+Published to crates.io on 2026-12-05, one crate at a time with `cargo publish -p <crate> --locked
+--registry crates-io` (the machine's cargo config replaces crates.io with a mirror, which cannot be
+uploaded to), waiting for the mirror between crates because dependency resolution goes through it.
 
-`sag2-json`, `sag2-rank-sys`, `sag2-core`, `sag2-index`, `sag2`, `sag2-http`, `sag2-mcp`, `sag2-server`,
-then `sag2-cli`.
+| Order | Crate | Published (+08:00) | Attempts | Package, compressed |
+|---|---|---|---|---|
+| 1 | `sag2-json` | 09:54:15 | 1 | 2.2 MiB |
+| 2 | `sag2-rank-sys` | 09:54:20 | 1 | 180 KiB |
+| 3 | `sag2-core` | 09:54:29 | 1 | 2.6 MiB |
+| 4 | `sag2-index` | 09:55:21 | 1 | 261 KiB |
+| 5 | `sag2` | 09:55:35 | 1 | 84 KiB |
+| 6 | `sag2-http` | 09:55:51 | 1 | 66 KiB, first release |
+| 7 | `sag2-mcp` | 09:55:57 | 1 | 19 KiB, first release |
+| 8 | `sag2-server` | 09:56:06 | 1 | 24 KiB, first release |
+| 9 | `sag2-cli` | 09:57:08 | 1 | 129 KiB |
+
+Times are the `created_at` stamps of the 0.3.0 versions on crates.io. Every upload passed cargo's own
+verification build on the first attempt; the mirror picked up each crate within about 20 seconds.
+
+`sag2-cli`, before its upload: packaged from `main`, unpacked as `sag2-cli-0.3.0` outside the repository,
+dependencies resolved from the registry. `cargo test --no-run` exit 0 (four test executables);
+`options::tests` 9 passed, including `the_packaged_skill_documents_flags_the_cli_has`. Every unit test of
+the binary there gives 36 passed and 11 failed: the `verify::gate_b`, `gate_c` and `gate_d` tests read the
+repository's `golden/` directory at run time. That predates this release and is not fixed; the package
+compiles, and those tests need the repository.
