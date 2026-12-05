@@ -435,11 +435,15 @@ impl Judge for StoppableJudge {
         let _ = self.entered.send(());
         if !self.answering.load(Ordering::SeqCst) {
             let ended = self.ended.lock().expect("round ends");
-            let already_stopped = matches!(ended.try_recv(), Ok(RoundEnd::Stopped));
-            let end = if already_stopped {
-                RoundEnd::Stopped
-            } else {
-                ended.recv().unwrap_or_default()
+            // `try_recv` yields whatever a `send` put there, `Released`
+            // included: a `Released` the test sent between `entered` and this
+            // line is this round's end, and dropping it would leave the `recv`
+            // below waiting for a second value that never comes.
+            let first = ended.try_recv();
+            let already_stopped = matches!(first, Ok(RoundEnd::Stopped));
+            let end = match first {
+                Ok(end) => end,
+                Err(_) => ended.recv().unwrap_or_default(),
             };
             match end {
                 RoundEnd::Stopped => {
