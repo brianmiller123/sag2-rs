@@ -37,7 +37,7 @@ sha2 = "0.10"
 log = { workspace = true, features = ["std"] }
 # `o200k_base` is embedded in the crate (`include_str!`), so the token budget
 # needs no network or data file (design §2.4 `tiktoken`).
-tiktoken-rs = { version = "0.6", optional = true }
+tiktoken-rs = { version = "0.12", optional = true }
 # `spawn_blocking` and the bounded-concurrency `Semaphore` are all the async
 # feature uses; no reactor, no executor and no I/O driver.
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
