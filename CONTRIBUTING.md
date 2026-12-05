@@ -111,10 +111,12 @@ comment. The inventory is `grep -rn 'ignore =' crates`, and today it is:
   `compare_queries_records_each_seeded_difference` and
   `compare_expansion_hits_records_each_seeded_difference` (`crates/sag2-cli/src/verify/gate_b.rs`),
   and `compare_index_records_each_seeded_difference` (`gate_d.rs`).  The golden's score bits come
-  from the `log` of the certification host's libm; another platform's libm lands one ULP away,
-  and the comparator records that as a difference, so the four carry
-  `#[cfg_attr(not(target_os = "linux"), ignore = "…")]` and run where the golden was recorded.
-  `-- --ignored` runs one anywhere, and shows the flips.
+  from the `log` of the glibc Linux host that recorded it; another libm lands one ULP away, and the
+  comparator records that as a difference, so the four carry
+  `#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), ignore = "…")]` and run where the
+  golden was recorded.  `gate_b_expansion_records_each_seeded_difference` also symlinks the golden
+  and is `#[cfg(unix)]`, so it is absent on Windows.  `-- --ignored` runs one on either unix host,
+  where the target compiles, and shows the flips.
 
 No other test carries `#[ignore]`, conditionally or not.  A feature-gated target runs only with its feature — the
 `async` tests (`crates/sag2/tests/async_api.rs` is gated on `async` and `tiktoken`) and the

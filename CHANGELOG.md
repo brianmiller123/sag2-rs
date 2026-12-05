@@ -42,16 +42,24 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   archiver (`LNK1181`, the build script's `exit code: 1181`), so nothing downstream of the crate —
   and no Windows test — had ever built (`a345d78`).
 
+- The workspace's tests compile on Windows: `verify_gate` builds every golden with
+  `std::os::unix::fs::symlink` (the committed golden is 80 MB) and the suite never built there,
+  which the archiver failure above had hidden; the file is now compiled off Windows
+  (`#![cfg(unix)]`), as is `gate_b`'s expansion replay, the one other test that symlinks
+  (`c8a1cdee96`).
+
 ### Certification instrument
 
 - The four `verify` unit tests that replay the golden through a live engine
   (`gate_b`'s `gate_b_expansion_records_each_seeded_difference`,
   `compare_queries_records_each_seeded_difference`, `compare_expansion_hits_records_each_seeded_difference`
-  and `gate_d`'s `compare_index_records_each_seeded_difference`) skip off Linux: the golden's
-  BM25 score bits are the certification host's `log`, another libm lands one ULP away, and the
-  comparator records any bit difference — on macOS they failed with
-  `-1.9432647329575299` where the golden says `…297`.  The gates themselves run on Linux only and
-  are untouched; the four still run there, and anywhere on request (`-- --ignored`).
+  and `gate_d`'s `compare_index_records_each_seeded_difference`) run only where the golden's score
+  bits were recorded — glibc Linux, whose `log` the reference used.  Another libm lands one ULP
+  away (the replay on macOS arm64 reads `-1.9432647329575297` where the golden has
+  `-1.9432647329575299`), and the comparator records any bit difference as a failure.  The four
+  carry `#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), ignore = "…")]`; the gates
+  run on Linux only and are untouched, the four still run there, and `-- --ignored` runs one on
+  either unix host, where the suite compiles (`b5401cb`).
 
 ## [0.3.0] - 2026-12-05
 
