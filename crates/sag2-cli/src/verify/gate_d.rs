@@ -2268,6 +2268,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the golden's `log`-derived score bits are the certification host's; \
+                  another libm lands one ULP away and the comparator records it"
+    )]
     fn compare_index_records_each_seeded_difference() {
         let (_directory, index, _, line) = built("C5");
         type Seed = fn(&mut IndexGolden) -> Vec<Recorded>;

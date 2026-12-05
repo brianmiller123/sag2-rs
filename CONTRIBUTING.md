@@ -89,7 +89,7 @@ cargo +1.100.0 clippy -p sag2 --no-default-features --all-targets --locked -- -D
 
 A test carries `#[ignore = "<reason>"]` only when the checkout cannot supply what it needs, or
 when it measures instead of checking; the reason is written in the attribute, never only in a
-comment. The inventory is `grep -rn '#\[ignore' crates`, and today it is:
+comment. The inventory is `grep -rn 'ignore =' crates`, and today it is:
 
 - `a_real_dictionary_segments_into_words` and `a_real_dictionary_drives_the_profile_pipeline`
   (`crates/sag2-core/tests/lindera_dictionary.rs`), and
@@ -106,7 +106,17 @@ comment. The inventory is `grep -rn '#\[ignore' crates`, and today it is:
 
 - `chunk_grouping_timing` (`crates/sag2-core/src/chunk.rs`) is a measurement, not a check.
 
-No other test carries `#[ignore]`.  A feature-gated target runs only with its feature — the
+- four `verify` unit tests replay the golden through a live engine:
+  `gate_b_expansion_records_each_seeded_difference`,
+  `compare_queries_records_each_seeded_difference` and
+  `compare_expansion_hits_records_each_seeded_difference` (`crates/sag2-cli/src/verify/gate_b.rs`),
+  and `compare_index_records_each_seeded_difference` (`gate_d.rs`).  The golden's score bits come
+  from the `log` of the certification host's libm; another platform's libm lands one ULP away,
+  and the comparator records that as a difference, so the four carry
+  `#[cfg_attr(not(target_os = "linux"), ignore = "…")]` and run where the golden was recorded.
+  `-- --ignored` runs one anywhere, and shows the flips.
+
+No other test carries `#[ignore]`, conditionally or not.  A feature-gated target runs only with its feature — the
 `async` tests (`crates/sag2/tests/async_api.rs` is gated on `async` and `tiktoken`) and the
 `lindera` ones.  The Japanese segmentation tests need no dictionary: `lindera_dictionary` and
 `expansion_words` compile the committed source in `crates/sag2-core/tests/data/ipadic-mini/`

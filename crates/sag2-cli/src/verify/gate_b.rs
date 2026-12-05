@@ -1534,6 +1534,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the golden's `log`-derived score bits are the certification host's; \
+                  another libm lands one ULP away and the comparator records it"
+    )]
     fn gate_b_expansion_records_each_seeded_difference() {
         let records = expansion_records();
         let root = tempfile::tempdir().expect("expansion golden directory");
@@ -1789,6 +1794,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the golden's `log`-derived score bits are the certification host's; \
+                  another libm lands one ULP away and the comparator records it"
+    )]
     fn compare_queries_records_each_seeded_difference() {
         let (_directory, replay) = replayed();
         let compared = |record: &serde_json::Value| {
@@ -1863,6 +1873,11 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "the golden's `log`-derived score bits are the certification host's; \
+                  another libm lands one ULP away and the comparator records it"
+    )]
     fn compare_expansion_hits_records_each_seeded_difference() {
         let (_directory, replay) = replayed();
         let compared = |record: &serde_json::Value| {

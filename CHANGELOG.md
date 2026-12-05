@@ -42,6 +42,17 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   archiver (`LNK1181`, the build script's `exit code: 1181`), so nothing downstream of the crate —
   and no Windows test — had ever built (`a345d78`).
 
+### Certification instrument
+
+- The four `verify` unit tests that replay the golden through a live engine
+  (`gate_b`'s `gate_b_expansion_records_each_seeded_difference`,
+  `compare_queries_records_each_seeded_difference`, `compare_expansion_hits_records_each_seeded_difference`
+  and `gate_d`'s `compare_index_records_each_seeded_difference`) skip off Linux: the golden's
+  BM25 score bits are the certification host's `log`, another libm lands one ULP away, and the
+  comparator records any bit difference — on macOS they failed with
+  `-1.9432647329575299` where the golden says `…297`.  The gates themselves run on Linux only and
+  are untouched; the four still run there, and anywhere on request (`-- --ignored`).
+
 ## [0.3.0] - 2026-12-05
 
 ### Added
