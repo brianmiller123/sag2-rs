@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -422,6 +422,23 @@ fn serve(mut stream: TcpStream, state: &State) {
                 b"the script has no step left",
                 0,
             );
+        }
+    }
+    finish(&mut stream);
+}
+
+/// Ends the connection the way a caller sees a complete response, not a reset:
+/// Windows discards the receive buffer of a socket that is dropped with unread
+/// data and answers the peer with `RST`, so the client would read the answer as
+/// a cut-off body and retry (one test then finds two attempt files).  Half-close
+/// and read what the client still sends, up to its own close.
+fn finish(stream: &mut TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let mut sink = [0u8; 1024];
+    while let Ok(read) = stream.read(&mut sink) {
+        if read == 0 {
+            break;
         }
     }
 }
