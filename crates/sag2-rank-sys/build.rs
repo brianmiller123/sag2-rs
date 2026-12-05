@@ -59,12 +59,32 @@ fn main() {
     // `-l static=sag_rank`, the GNU toolchains `libsag_rank.a`.
     let mut archiver = build
         .try_get_archiver()
-        .expect("no archiver available for the sag_rank static archive")
-        .arg("crs")
-        .arg(&archive)
-        .args(&objects)
-        .status()
-        .expect("failed to spawn the archiver");
+        .expect("no archiver available for the sag_rank static archive");
+    let msvc = {
+        let stem = std::path::Path::new(archiver.get_program())
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+            || stem == "lib"
+            || stem == "llvm-lib"
+    };
+    let archive = out_dir.join(if msvc {
+        "sag_rank.lib"
+    } else {
+        "libsag_rank.a"
+    });
+    let _ = std::fs::remove_file(&archive);
+    let status = if msvc {
+        archiver
+            .arg("/NOLOGO")
+            .arg(format!("/OUT:{}", archive.display()))
+            .args(&objects)
+            .status()
+    } else {
+        archiver.arg("crs").arg(&archive).args(&objects).status()
+    }
+    .expect("failed to spawn the archiver");
     assert!(status.success(), "archiver failed: {status}");
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
