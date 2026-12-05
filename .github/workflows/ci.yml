@@ -294,7 +294,10 @@ jobs:
     # interpreter and Unicode versions that decided them.  The checker runs no
     # reference implementation: it validates the committed golden and compares
     # a fresh `sag2-cli build` against it.  SQLite is bundled and lock-pinned,
-    # so the runner image cannot change the engine.
+    # so the runner image cannot change the engine.  The BM25 score bits are
+    # the reference's `log`, glibc's: another libm lands one ULP away and the
+    # comparison records it, so a native macOS or Windows job cannot do this
+    # (CONTRIBUTING, "CI").
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
