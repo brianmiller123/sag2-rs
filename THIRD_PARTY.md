@@ -207,18 +207,18 @@ The licence is the expression the crate's manifest declares.
 | rustls-webpki | 0.103.17 | ISC | crates.io | https://github.com/rustls/webpki |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 | crates.io | https://github.com/dtolnay/rustversion |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | crates.io | https://github.com/dtolnay/ryu |
-| sag2 | 0.2.1 | MIT | path | this repository |
-| sag2-bench | 0.2.1 | MIT | path | this repository |
-| sag2-cli | 0.2.1 | MIT | path | this repository |
-| sag2-core | 0.2.1 | MIT | path | this repository |
-| sag2-http | 0.2.1 | MIT | path | this repository |
-| sag2-index | 0.2.1 | MIT | path | this repository |
-| sag2-json | 0.2.1 | MIT | path | this repository |
-| sag2-linktest | 0.2.1 | MIT | path | this repository |
-| sag2-mcp | 0.2.1 | MIT | path | this repository |
-| sag2-rank-sys | 0.2.1 | MIT | path | this repository |
-| sag2-server | 0.2.1 | MIT | path | this repository |
-| sag2-unicode-tool | 0.2.1 | MIT | path | this repository |
+| sag2 | 0.3.0 | MIT | path | this repository |
+| sag2-bench | 0.3.0 | MIT | path | this repository |
+| sag2-cli | 0.3.0 | MIT | path | this repository |
+| sag2-core | 0.3.0 | MIT | path | this repository |
+| sag2-http | 0.3.0 | MIT | path | this repository |
+| sag2-index | 0.3.0 | MIT | path | this repository |
+| sag2-json | 0.3.0 | MIT | path | this repository |
+| sag2-linktest | 0.3.0 | MIT | path | this repository |
+| sag2-mcp | 0.3.0 | MIT | path | this repository |
+| sag2-rank-sys | 0.3.0 | MIT | path | this repository |
+| sag2-server | 0.3.0 | MIT | path | this repository |
+| sag2-unicode-tool | 0.3.0 | MIT | path | this repository |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | crates.io | https://github.com/bluss/scopeguard |
 | serde | 1.0.229 | MIT OR Apache-2.0 | crates.io | https://github.com/serde-rs/serde |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | crates.io | https://github.com/serde-rs/serde |

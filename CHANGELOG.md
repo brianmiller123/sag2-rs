@@ -16,7 +16,7 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
 
 ## [Unreleased]
 
-## [0.2.1] - 2026-12-04
+## [0.3.0] - 2026-12-05
 
 ### Added
 
