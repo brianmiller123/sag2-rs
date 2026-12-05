@@ -48,6 +48,12 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   (`#![cfg(unix)]`), as is `gate_b`'s expansion replay, the one other test that symlinks
   (`c8a1cdee96`).
 
+- `sag2-rank-sys`'s lib test target is off (`[lib] test = false`): the build script puts the whole
+  `sag_rank` archive on every target of the package, the archive references the SQLite API the
+  crate deliberately does not depend on, and MSVC's `link.exe` reports those unresolved symbols
+  (LNK1120) where GNU ld lets the test binary link.  The lib has no tests; the link proof stays
+  `sag2-linktest` (`2ff2698aae`).
+
 ### Certification instrument
 
 - The four `verify` unit tests that replay the golden through a live engine
@@ -62,6 +68,13 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   either unix host, where the suite compiles (`b5401cb`).  `verify_gate` drives the same `verify`
   over the same golden and takes the same condition — the suite runs where the golden was recorded
   (`c8a1cdee96`).
+
+- Two `sag2-http` delay-cut tests measured the request against the schedule they hoped for: a
+  loaded macOS runner woke the cancelling thread after the 4 s window, the request ended at
+  7.31 s, and the pass failed although the product had honoured the latch.  `cancel_after` now
+  returns the moment the latch was set, and the tests bound the request's end against it (under
+  2 s), so a late canceller is no longer an accusation; 40 local runs of the pair stay at 3.1 s
+  (`2ff2698aae`).
 
 ## [0.3.0] - 2026-12-05
 
