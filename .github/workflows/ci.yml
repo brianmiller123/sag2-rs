@@ -275,7 +275,7 @@ jobs:
             --golden "$golden" --actual "$actual" --log "$log"
       - name: keep the TSV and the harness verdict for diagnosis
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-determinism-tsv
           path: |
@@ -366,14 +366,14 @@ jobs:
             --work "$RUNNER_TEMP/differential-source-golden"
       - name: keep the index, dumps and report for diagnosis
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: differential-golden
           path: ${{ runner.temp }}/differential-golden
           if-no-files-found: warn
       - name: keep the contentless index, dumps and report for diagnosis
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: differential-source-golden
           path: ${{ runner.temp }}/differential-source-golden
