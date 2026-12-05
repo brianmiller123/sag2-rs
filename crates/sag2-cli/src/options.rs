@@ -240,6 +240,7 @@ impl SearchRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     const USAGE: &str = "sag2-cli search --index <path> --query <text>";
 
@@ -373,52 +374,40 @@ mod tests {
         assert!(empty.query.is_empty());
     }
 
-    /// Loads `skills/sag2/references/parameters.md` from the workspace root
-    /// when `manifest_dir` is the monorepo's `crates/sag2-cli` checkout.
-    ///
-    /// Returns `Ok(None)` when the monorepo marker is absent (such as an
-    /// unpacked `.crate` archive, which does not ship `skills/`), and `Err`
-    /// when the marker is present but the reference file is missing.
-    fn packaged_skill_parameters(manifest_dir: &Path) -> Result<Option<String>, String> {
-        let Some(workspace_root) = manifest_dir
-            .file_name()
-            .filter(|name| *name == "sag2-cli")
-            .and_then(|_| manifest_dir.parent())
-            .filter(|parent| parent.file_name().is_some_and(|name| name == "crates"))
-            .and_then(Path::parent)
-        else {
-            return Ok(None);
-        };
-        let Ok(workspace_manifest) = std::fs::read_to_string(workspace_root.join("Cargo.toml"))
-        else {
-            return Ok(None);
-        };
-        if !workspace_manifest.contains("[workspace]")
-            || !workspace_manifest.contains("\"crates/sag2-cli\"")
-        {
-            return Ok(None);
-        }
-        let parameters = workspace_root
-            .join("skills")
-            .join("sag2")
-            .join("references")
-            .join("parameters.md");
-        std::fs::read_to_string(&parameters)
-            .map(Some)
-            .map_err(|error| format!("failed to read {}: {error}", parameters.display()))
+    /// What the skill flag guard did in a crate directory.
+    #[derive(Debug, PartialEq, Eq)]
+    enum SkillFlagGuard {
+        /// A package copy, which ships without the skill: nothing was checked,
+        /// and the guard passes.
+        Skipped,
+        /// The reference was read, and every flag it names is in the usage.
+        Checked,
     }
 
-    /// Checks every `--flag` named in `skills/sag2/references/parameters.md`
-    /// against `usage` when running inside the monorepo checkout.
+    /// The skill flag guard over the crate directory `manifest_dir`: every
+    /// `--flag` that `skills/sag2/references/parameters.md` names must appear
+    /// in `usage`.
     ///
-    /// Returns `Ok(false)` when `manifest_dir` has no monorepo marker
-    /// (pass-through for a packaged crate) and `Ok(true)` once checked.
-    fn check_packaged_skill_flags(manifest_dir: &Path, usage: &str) -> Result<bool, String> {
-        let Some(parameters) = packaged_skill_parameters(manifest_dir)? else {
-            return Ok(false);
-        };
+    /// The skill belongs to the repository, not to the crate, so the reference
+    /// is read two directories above a checkout's `crates/sag2-cli`.  The one
+    /// place without it is a package copy — the directory cargo names
+    /// `sag2-cli-<version>` under `target/package/` and `registry/src/` —
+    /// which is skipped.  Everywhere else a reference that cannot be read is
+    /// an error: the guard does not go green because a checkout moved or lost
+    /// the file.
+    fn check_packaged_skill_flags(
+        manifest_dir: &Path,
+        usage: &str,
+    ) -> Result<SkillFlagGuard, String> {
+        const PACKAGE_COPY: &str = concat!("sag2-cli-", env!("CARGO_PKG_VERSION"));
+        if manifest_dir.file_name() == Some(OsStr::new(PACKAGE_COPY)) {
+            return Ok(SkillFlagGuard::Skipped);
+        }
+        let reference = manifest_dir.join("../../skills/sag2/references/parameters.md");
+        let text = std::fs::read_to_string(&reference)
+            .map_err(|error| format!("failed to read {}: {error}", reference.display()))?;
         let mut unknown = Vec::new();
-        for token in parameters.split_whitespace() {
+        for token in text.split_whitespace() {
             let flag = token.trim_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
             let named = flag
                 .strip_prefix("--")
@@ -428,7 +417,7 @@ mod tests {
             }
         }
         if unknown.is_empty() {
-            Ok(true)
+            Ok(SkillFlagGuard::Checked)
         } else {
             Err(format!(
                 "skills/sag2/references/parameters.md names flags the CLI usage does not: {unknown:?}"
@@ -436,43 +425,86 @@ mod tests {
         }
     }
 
+    /// `crates/sag2-cli` under `root`, created: a checkout's crate directory,
+    /// two levels below its repository root.
+    fn checked_out_crate(root: &Path) -> PathBuf {
+        let crate_dir = root.join("crates").join("sag2-cli");
+        std::fs::create_dir_all(&crate_dir).expect("create crates/sag2-cli");
+        crate_dir
+    }
+
+    /// `skills/sag2/references/parameters.md` under `root`, holding `text`.
+    fn skill_reference(root: &Path, text: &str) {
+        let reference = root.join("skills/sag2/references/parameters.md");
+        std::fs::create_dir_all(reference.parent().expect("the references directory"))
+            .expect("create skills/sag2/references");
+        std::fs::write(reference, text).expect("write parameters.md");
+    }
+
     /// The packaged skill is agent-facing documentation of this contract: every
     /// flag its parameter reference names must be one the commands' usage
     /// lists, so an interface change cannot leave the skill describing a flag
-    /// that no longer exists.
+    /// that no longer exists.  Only a package copy of this crate, which ships
+    /// without the skill, passes without checking.
     #[test]
     fn the_packaged_skill_documents_flags_the_cli_has() {
         let usage = format!("{}\n{}", crate::build::USAGE, crate::search::USAGE);
-        if let Err(message) =
-            check_packaged_skill_flags(Path::new(env!("CARGO_MANIFEST_DIR")), &usage)
-        {
-            panic!("{message}");
-        }
+        check_packaged_skill_flags(Path::new(env!("CARGO_MANIFEST_DIR")), &usage)
+            .expect("the skill names only flags the CLI usage has");
     }
 
-    /// Outside the monorepo (an unpacked `.crate` has neither the workspace
-    /// manifest nor `skills/`), the skill flag guard passes through instead of
-    /// failing to compile or panicking. Inside a checkout carrying the
-    /// workspace marker, a missing skill file still fails.
+    /// A package copy — the directory cargo unpacks the crate into — is the
+    /// one place the guard skips, because the skill is not shipped with it.
     #[test]
-    fn the_skill_flag_guard_passes_through_without_the_monorepo_marker() {
-        let unpacked = tempfile::tempdir().expect("temp dir for unpacked crate");
+    fn a_package_copy_passes_the_skill_flag_guard_through() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let name = format!("sag2-cli-{}", env!("CARGO_PKG_VERSION"));
+        let package_copy = root.path().join(name);
         assert_eq!(
-            check_packaged_skill_flags(unpacked.path(), USAGE),
-            Ok(false),
-            "an unpacked crate without a workspace root or skills/ must pass through"
+            check_packaged_skill_flags(&package_copy, USAGE),
+            Ok(SkillFlagGuard::Skipped)
         );
+    }
 
-        let checkout = tempfile::tempdir().expect("temp dir for monorepo checkout");
-        let crate_dir = checkout.path().join("crates").join("sag2-cli");
-        std::fs::create_dir_all(&crate_dir).expect("create crates/sag2-cli");
-        std::fs::write(
-            checkout.path().join("Cargo.toml"),
-            "[workspace]\nmembers = [\"crates/sag2-cli\"]\n",
-        )
-        .expect("write workspace manifest");
-        let error = check_packaged_skill_flags(&crate_dir, USAGE)
-            .expect_err("a monorepo checkout missing parameters.md must fail");
-        assert!(error.contains("parameters.md"), "unexpected error: {error}");
+    /// In a checkout the guard reads the reference, and a flag it names that
+    /// the usage lacks fails it, naming the flag.
+    #[test]
+    fn a_skill_flag_the_usage_lacks_fails_the_guard() {
+        let root = tempfile::tempdir().expect("temp dir");
+        skill_reference(
+            root.path(),
+            "search --index <path> --query <text> --no-such-flag <x>",
+        );
+        let error = check_packaged_skill_flags(&checked_out_crate(root.path()), USAGE)
+            .expect_err("--no-such-flag is not in the usage");
+        assert!(
+            error.contains("--no-such-flag"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// In a checkout a reference that names only flags the usage has is
+    /// checked, and passes.
+    #[test]
+    fn a_skill_reference_the_usage_covers_is_checked() {
+        let root = tempfile::tempdir().expect("temp dir");
+        skill_reference(root.path(), "search --index <path> --query <text>");
+        assert_eq!(
+            check_packaged_skill_flags(&checked_out_crate(root.path()), USAGE),
+            Ok(SkillFlagGuard::Checked)
+        );
+    }
+
+    /// In a checkout without the reference there is nothing to check the
+    /// skill against, so the guard fails, naming the file.
+    #[test]
+    fn a_checkout_without_the_skill_reference_fails_the_guard() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let error = check_packaged_skill_flags(&checked_out_crate(root.path()), USAGE)
+            .expect_err("the checkout has no parameters.md");
+        assert!(
+            error.contains("failed to read") && error.contains("parameters.md"),
+            "unexpected error: {error}"
+        );
     }
 }
