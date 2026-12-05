@@ -68,6 +68,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # The longest observed step is 138 s with a warm cache; 30 bounds a hung
+    # test well below GitHub's implicit 360-minute wall.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -76,7 +79,38 @@ jobs:
         with:
           toolchain: '1.100.0'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --workspace --locked
+      # `bash` on every runner and the capture through `tee`, so the step
+      # below reads one shape on Linux, macOS and Windows; `pipefail` keeps
+      # the step's status cargo's.
+      - name: cargo test --workspace --locked
+        id: test
+        shell: bash
+        env:
+          TEST_LOG: ${{ runner.temp }}/cargo-test.log
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked 2>&1 | tee "$TEST_LOG"
+      # A job log needs admin rights on the repository; a check's annotations
+      # do not, so a failed or stopped step republishes what the capture knows
+      # (`tools/ci/annotate_test_log.py`).  The interpreter is the runner
+      # image's; the job installs none.
+      - name: failing tests as annotations
+        if: failure() || cancelled()
+        shell: bash
+        env:
+          TEST_LOG: ${{ runner.temp }}/cargo-test.log
+        run: |
+          if [ ! -f "$TEST_LOG" ]; then
+            echo "no capture at $TEST_LOG"
+            exit 0
+          fi
+          for candidate in python3 python 'py -3'; do
+            if $candidate -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+              $candidate tools/ci/annotate_test_log.py "$TEST_LOG"
+              exit 0
+            fi
+          done
+          echo "no CPython 3.8 or newer answers python3, python or py -3" >&2
       - name: async feature (linux)
         if: runner.os == 'Linux'
         run: cargo test -p sag2 --features async --locked
@@ -283,6 +317,11 @@ jobs:
       # the malformed-payload exits and the rejection probes.
       - name: mutation tests for the checker and the golden
         run: python3 tools/differential/test_ci_check.py
+      # The `test` job's log annotator (`tools/ci/annotate_test_log.py`) and
+      # its suite.  It needs no binary and no reference either; that job only
+      # runs the script, on the interpreter its runner image ships.
+      - name: test log annotator tests
+        run: python3 tools/ci/test_annotate_test_log.py
       # The comparators the checker replays, one suite each.  Neither needs a
       # binary or the reference checkout.
       - name: query comparator regressions
