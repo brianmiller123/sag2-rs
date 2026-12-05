@@ -1612,12 +1612,15 @@ fn build_with_source_dir_makes_a_contentless_index_the_file_tools_can_read() {
     .expect("the stored source dir opens the index");
     let resolved = fs::canonicalize(&tree).expect("canonical source tree");
     assert_eq!(opened.source_dir(), Some(resolved.as_path()));
+    // The signature is JSON text: a raw `contains` of a Windows path can never
+    // match, because its backslashes are escaped there.  Compare the element.
+    let recorded: serde_json::Value =
+        serde_json::from_str(opened.signature()).expect("the signature is JSON");
     assert!(
-        opened
-            .signature()
-            .contains(resolved.to_str().expect("utf-8 tree")),
-        "the signature records the resolved tree: {}",
-        opened.signature()
+        recorded.as_array().is_some_and(|parts| parts
+            .iter()
+            .any(|part| part.as_str() == Some(resolved.to_str().expect("utf-8 tree")))),
+        "the signature records the resolved tree: {recorded}"
     );
 
     let materialised = directory.path().join("materialised.sqlite");

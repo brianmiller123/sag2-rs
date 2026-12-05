@@ -559,6 +559,9 @@ mod tests {
         );
     }
 
+    // APFS refuses a non-UTF-8 name (`EILSEQ`), so the fixture cannot exist on
+    // macOS; the refusal is exercised where the filesystem allows the name.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_non_utf8_path_is_refused_not_dropped() {
         let temporary = tempfile::tempdir().expect("temp dir");
