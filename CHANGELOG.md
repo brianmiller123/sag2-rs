@@ -54,6 +54,13 @@ scale, not a guarantee. The deterministic quantities (`documents`, `chunks`,
   (LNK1120) where GNU ld lets the test binary link.  The lib has no tests; the link proof stays
   `sag2-linktest` (`2ff2698aae`).
 
+- The Windows suite's first real run found three platform fixtures: `build_search` looked for the
+  resolved path inside the signature's JSON text, whose backslashes are escaped, and now compares
+  the parsed element; the non-UTF-8 name fixture is `cfg(not(target_os = "macos"))`, because APFS
+  answers `EILSEQ` to the write; and the mock server half-closes and drains each connection,
+  because Windows answers a socket dropped with unread data with `RST`, which the transport reads
+  as a cut-off body and retries (`486e2faf24`, `f76432be10`).
+
 ### Certification instrument
 
 - The four `verify` unit tests that replay the golden through a live engine
