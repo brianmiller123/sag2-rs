@@ -5,6 +5,13 @@
 //! and exit `3`; a gate run against a perturbed copy of the committed golden
 //! must exit `2` and name the difference.  The comparison itself is covered by
 //! the `verify` unit tests and by the committed golden replay.
+//!
+//! The suite builds its goldens with `std::os::unix::fs::symlink` (the
+//! committed golden is 80 MB, and every case needs it), so it is compiled off
+//! Windows; the golden was recorded on the Linux certification host, and the
+//! replay runs where it can.
+
+#![cfg(unix)]
 
 use std::fs;
 use std::path::Path;

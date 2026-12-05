@@ -2269,7 +2269,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(all(target_os = "linux", target_env = "gnu")),
         ignore = "the golden's `log`-derived score bits are the certification host's; \
                   another libm lands one ULP away and the comparator records it"
     )]
